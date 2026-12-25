@@ -73,8 +73,8 @@ interferes, check for `.agent-box-move-*`, `.agent-box-edit-*` and
 checkout and review inputs.
 
 The runner checks exit status, model, tool calls and answer before accepting it; a
-reviewer must give a verdict. A missing CLI or account can select a fallback; an
-invalid profile selection stops routing so you can fix it.
+reviewer must give a verdict. A failed run moves to the next
+candidate by the [shared rules](workflow.md#models-and-routing).
 
 ## Native scout
 

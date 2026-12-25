@@ -2911,44 +2911,112 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
             return scoped
 
 
+# Another candidate can fix these without anyone looking at the failed run.
+PROVIDER_UNAVAILABLE = PREWORK_RETRY | REVIEW_UNAVAILABLE
+# So many unusable answers point at the assignment; a long list would repeat them at full price.
+REJECTED_ANSWER_LIMIT = 3
+WRITE_EVIDENCE = ("confirmed_updates", "outstanding_updates", "unconfirmed_write")
+
+
+def checkout_state(root):
+    """The commit and uncommitted files, including another edit to a file that was already changed.
+
+    ``None`` means unknown, which never equals a known state.
+    """
+    files = {}
+    try:
+        for name in gw.changed_files(root):
+            info = None
+            with contextlib.suppress(OSError):
+                info = os.lstat(Path(root) / name)
+            files[name] = info and (info.st_mtime_ns, info.st_size)
+        return gw.head_sha(root), gw.worktree_changes(root), files
+    except (AgentBoxError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def successor_note(category, before, after):
+    """Tell a worker that it continues work another model had to leave."""
+    note = (f"\n\nA previous worker on this assignment stopped before finishing ({category}). "
+            "Continue from the current files instead of starting over: check what is already done, "
+            "keep what is right and finish the rest.")
+    if after is None:
+        return note + " Its changes could not be listed; inspect the checkout first.\n"
+    if before is not None and before[0] != after[0]:
+        note += f" The checkout moved from commit {before[0]} to {after[0]}."
+    if after[1]:
+        note += (" These uncommitted changes are in the checkout. Some may predate that worker: "
+                 f"{gw.change_sample(after[1])}")
+    return note + "\n"
+
+
+def previous_writes_note(writes):
+    """Give a new sync agent the exact tracker writes of the runs before it."""
+    return ("\nAn earlier sync run for this task stopped after possible tracker writes. Recorded writes: "
+            + json.dumps(writes, ensure_ascii=False)
+            + "\nconfirmed_updates are saved and journaled: do not repeat them. outstanding_updates may lack their "
+              "journal comment. unconfirmed_write may or may not have landed. Reread those tasks with their comments "
+              "before writing, then make only the missing changes and comments. Report Sync: UPDATED only if you wrote "
+              "something in this run.\n")
+
+
+def unjournaled_updates(writes):
+    """Tasks whose description may be saved without its journal comment after these runs, in order."""
+    tasks = {}
+    for entry in writes:
+        for item in entry.get("confirmed_updates", ()):
+            tasks.pop(item["task"], None)
+        tasks.update(dict.fromkeys(item["task"] for item in entry.get("outstanding_updates", ())))
+        # An update without a reply may have landed; only the reread can tell.
+        if (pending := entry.get("unconfirmed_write", {})).get("action") == "update":
+            tasks[pending["task"]] = None
+    return list(tasks)
+
+
+def write_evidence(category, evidence):
+    """The bounded part of a failed sync run that the next one must know."""
+    return {"stopped": category, **{key: evidence[key] for key in WRITE_EVIDENCE if evidence.get(key)}}
+
+
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
             on_sync_checkpoint=None, work_fds=()):
+    """Run the candidates in order until one answers.
+
+    A failed model ends the work only when another one could not safely
+    continue: the user cancelled, a worker used its whole time limit, or it
+    finished with edits but no usable answer, which the coordinator must read.
+    The decision follows the candidate that ran, never the rest of the list.
+    """
     from .role_tools import role_prompt, uses_scope
-    scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
-    failures = []
+    from .text_delivery import check_size
+    managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     candidates = [selected, *selected["fallbacks"]]
-    prework_only = selected.get("prework_only") or any(c["provider"] == "freehand" for c in candidates)
-    worker_granted = role == "worker" and bool((assignment or {}).get("writes"))
-    # Requiring evidence delivery does not change the retry policy for
-    # read-only reviews on an ordinary Codex / Claude list. Worker tool mode
-    # follows explicit grants, so only granted workers are strictly scoped.
-    strict = (worker_granted if role == "worker" else
-              scoped_prompt is not None if role != "reviewer" else
-              any(c.get("scope_required") or c["provider"] in SCOPED_PROVIDERS for c in candidates))
-    for candidate in candidates:
+    failures, previous_writes = [], []
+    unjournaled = (assignment or {}).get("unjournaled", ())
+    rejected, note, left_edits = 0, "", ""
+    # Only a successor needs to know what a worker changed.
+    before = current = checkout_state(root) if role == "worker" and len(candidates) > 1 else None
+    for index, candidate in enumerate(candidates, 1):
         try:
             diagnostics = {"usage": None}
             def completed(report):
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
-            candidate_scoped = uses_scope(candidate, role, assignment) or (role != "worker" and scoped_prompt is not None)
-            candidate_assignment = dict(assignment or {})
-            if role == "worker" and candidate["provider"] == "freehand" and not candidate_assignment.get("writes"):
-                candidate_assignment["writes"] = ["./"]
-            # The same grant applies before and after every provider switch.
-            if candidate_scoped:
-                candidate = dict(candidate, assignment=candidate_assignment)
-                if role != "worker" or worker_granted:
-                    candidate["scope_required"] = True
-                if prework_only:
-                    candidate["prework_only"] = True
-                base = read_paths[0] if (assignment or {}).get("pages_only") else root
-                delivery = (role_prompt(role, base, prompt, candidate_assignment)
-                            if role == "worker" and not worker_granted else scoped_prompt)
-            else:
-                if prework_only:
-                    candidate = dict(candidate, prework_only=True)
-                delivery = prompt
+            delivery = prompt + note
+            if uses_scope(candidate, role, assignment):
+                # The same grant applies before and after every provider switch.
+                grant = dict(assignment or {})
+                if role == "worker" and candidate["provider"] == "freehand" and not grant.get("writes"):
+                    grant["writes"] = ["./"]
+                candidate = dict(candidate, assignment=grant)
+                delivery = role_prompt(role, read_paths[0] if grant.get("pages_only") else root, delivery, grant)
+            if note:
+                try:
+                    check_size(len(delivery.encode("utf-8")) + prompt_overhead([candidate]), config,
+                               f"{role} continuation")
+                except AgentBoxError as exc:
+                    raise ProviderFailures(f"The next {role} cannot be told what the previous one left: {exc}",
+                                           failures) from None
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"work_fds": work_fds} if work_fds else {}),
@@ -2961,98 +3029,81 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                              "category": exc.category, **exc.diagnostic})
             if role == "sync" and (artifact := failures[-1].pop("artifact", None)):
                 failures[-1]["diagnostic"] = str(private_path(artifact))
+            if role == "reviewer" and exc.category == "invalid-report":
+                failures[-1]["stage"] = exc.stage
+            if role == "sync" and not exc.before_work and not exc.sync_read_only:
+                previous_writes.append(write_evidence(exc.category, exc.diagnostic))
+                if assignment:
+                    earlier = {"outstanding_updates": [{"task": ident} for ident in unjournaled]}
+                    assignment = {**assignment, "unjournaled": unjournaled_updates([earlier, *previous_writes])}
+                note = previous_writes_note(previous_writes)
+                if on_sync_checkpoint:
+                    on_sync_checkpoint({"previous_writes": list(previous_writes)})
+                if "unconfirmed_write" in previous_writes[-1]:
+                    # Its tracker process can outlive the agent. A new run waits for the
+                    # task lock that process holds; this launch already has the lock.
+                    raise ProviderFailures("The sync agent may have written tasks: its last tracker write is unconfirmed "
+                                           "and may still be running", failures) from None
+            # Nothing was written while every failed attempt was read-only.
+            failure = NoSyncProvider if role == "sync" and not previous_writes else ProviderFailures
             if exc.category == "interrupted":
-                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
                 raise failure(
                     f"Managed {role} was interrupted by a signal; no provider fallback runs"
                     + ("; reconcile files and task progress before retrying" if role == "worker" else ""),
                     failures) from None
-            if role == "reviewer" and exc.category == "invalid-report":
-                failures[-1]["stage"] = exc.stage
-            if prework_only and not exc.before_work:
-                # Even read-only retries need positive evidence of rejection
-                # before a Freehand assignment can change providers.
-                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
-                detail = f": {exc}" if role == "worker" and exc.category == "timeout" else "."
-                raise failure(f"Managed {role} failed ({exc.category}) without a confirmed pre-work rejection{detail} "
-                              "No provider fallback", failures) from None
-            if role == "reviewer" and not prework_only:
-                # A read-only reviewer can switch even after starting work, with the same evidence grants.
-                if exc.category in REVIEW_UNAVAILABLE:
-                    continue
-                if exc.category == "invalid-report" and exc.stage == "verdict":
-                    continue
-            # Scope applies to the assignment, even when only a backup needs the tool server.
-            retryable = exc.category in PREWORK_RETRY
-            before_work = exc.before_work
-            settings_error = (f"Managed {role} failed before work started ({exc.category}). "
-                              "Correct the candidate settings before rerunning." if before_work else None)
-            if role == "sync":
-                if exc.sync_read_only and not before_work:
-                    if exc.category in ("configuration", "unsupported"):
-                        raise NoSyncProvider(f"Managed sync failed ({exc.category}). "
-                                             "Correct the candidate settings before rerunning.", failures) from None
-                    continue
-                if not before_work:
-                    raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
-                if not retryable:
-                    raise NoSyncProvider(settings_error, failures) from None
-                continue
-            if strict or exc.category == "denied":
-                if before_work and retryable:
-                    continue
-                if role == "worker" and exc.category == "timeout":
-                    raise ProviderFailures(f"Managed worker failed (timeout): {exc} No provider fallback",
-                                           failures) from None
-                raise ProviderFailures(settings_error or f"Managed {role} failed ({exc.category}) without a confirmed "
-                                       "pre-work rejection; no provider fallback", failures) from None
-            if role == "reviewer" and exc.category != "authentication":
-                raise ProviderFailures(settings_error or "Reviewer failure does not permit provider fallback", failures) from None
-            # An ungranted worker (including agy and mcode) may fall back on
-            # unavailable/model-unavailable/quota only while the tree is clean.
-            # Dirty trees and other failures stop so edits are reconciled first.
-            if (role == "worker" and exc.category not in ("unavailable", "model-unavailable", "quota")
-                    and not (before_work and exc.category == "authentication")):
-                if exc.category == "timeout":
-                    raise ProviderFailures(f"Worker failed (timeout): {exc} Reconcile files and task progress "
-                                           "before retrying", failures) from None
-                raise ProviderFailures(settings_error or f"Worker failed ({exc.category}); reconcile files and task progress "
-                                       "before retrying", failures) from None
-            if role == "worker" and not before_work and not gw._worktree_clean(root):
-                raise ProviderFailures("Worker left changes before failure; reconcile before retrying",
-                                       failures) from None
+            if role == "worker" and not exc.before_work:
+                last = index == len(candidates)
+                after = None if last else checkout_state(root)
+                # Edits of an earlier worker are already handed over; only this one's can need a check.
+                kept = after is None or after != current
+                current = after
+                cut_off = exc.category in PROVIDER_UNAVAILABLE | {"provider-error"}
+                if last or exc.time_limit or kept and not cut_off:
+                    raise failure(f"Managed worker failed ({exc.category}): {exc} Any edits it made are kept in the checkout. "
+                                  f"Check them, then continue with a new worker or finish yourself{left_edits}", failures) from None
+                if kept:
+                    note = successor_note(exc.category, before, after)
+                    left_edits = ". Edits of an earlier worker are kept in the checkout; check them before you continue"
+            if not exc.before_work and exc.category not in PROVIDER_UNAVAILABLE:
+                rejected += 1
+                if rejected == REJECTED_ANSWER_LIMIT and index < len(candidates):
+                    raise failure(f"{REJECTED_ANSWER_LIMIT} {role} runs ended without a usable answer; "
+                                  f"read the failures before starting more models{left_edits}", failures) from None
+    if role == "sync" and previous_writes:
+        raise ProviderFailures("The sync agent may have written tasks", failures)
     if role == "sync":
         raise NoSyncProvider("No available plan sync provider", failures)
-    raise ProviderFailures("No provider produced a valid answer", failures)
+    raise ProviderFailures(f"No provider produced a valid answer{left_edits}", failures)
 
 
-def managed_review_route(selected, *, final_stage=False):
-    """Do not spend a round when none of its configured CLI routes can start."""
-    candidates, failures = [], []
-    unavailable = FINAL_REVIEWER_UNAVAILABLE if final_stage else REVIEW_UNAVAILABLE
-    for index, candidate in enumerate([selected, *selected["fallbacks"]]):
+def startable_route(selected, native_route=lambda candidate: None, *, check=True):
+    """Find the first candidate that can start, on the session's own subagent or managed.
+
+    Returns the remaining chain, its native route if any, and why earlier
+    candidates were skipped. ``check=False`` leaves local launch checks to the
+    managed run unless a later candidate could run natively. An exhausted
+    chain returns no route, so nothing is spent on it.
+    """
+    chain = [selected, *selected["fallbacks"]]
+    if route := native_route(selected):
+        return selected, route, []
+    if not check and not any(native_route(candidate) for candidate in chain[1:]):
+        return selected, None, []
+    failures = []
+    for index, candidate in enumerate(chain):
+        remaining = {**candidate, "fallbacks": chain[index + 1:]}
+        if index and (route := native_route(candidate)):
+            return remaining, {**route, "fallbacks": remaining["fallbacks"]}, failures
         try:
             preflight(candidate)
-            candidates.append(candidate)
         except ProviderFailure as exc:
-            missing_login = (candidate["provider"] == "freehand" and not candidate.get("api_provider")
-                             and exc.category == "authentication" and exc.before_work)
-            if index == 0 and exc.category not in unavailable and not missing_login:
-                raise AgentBoxError(f"Managed review preflight failed; correct the route before review: {exc}") from None
-            failures.append({"provider": candidate.get("provider"), "category": exc.category,
+            failures.append({"provider": candidate["provider"], "category": exc.category,
                              **({"model": candidate["model"]} if candidate.get("model") else {}),
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
                              "stage": "preflight", "reason": str(exc)})
-    if not candidates:
-        if final_stage:
-            raise ProviderFailures("No managed review route can start", failures)
-        raise AgentBoxError("No managed review route can start: " + json.dumps(failures))
-    route = {**candidates[0], "fallbacks": candidates[1:]}
-    if selected.get("prework_only") or any(f["provider"] == "freehand" for f in failures):
-        route["prework_only"] = True
-    if selected.get("scope_required") or any(f["provider"] in SCOPED_PROVIDERS for f in failures):
-        route["scope_required"] = True
-    return route, failures
+        else:
+            return remaining, None, failures
+    return None, None, failures
 
 
 def file_identity(value):
@@ -4983,6 +5034,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         if native and not route:
             raise native_model_refusal(args.model, args.role, selected, managed, args.provider)
 
+    skipped = []
     guidance = repository_instructions(root, config.workflow, config=config)
     checkout = str(root) if managed_storage_key(root) is not None else None
     assignment_scope = ""
@@ -5022,8 +5074,12 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
         selected = candidates(config, args.role, tier)
-        route = None if args.managed or writes else launch_native_route(
-            config, args.role, tier, task.id, selected, brief=args.brief)
+        route = None
+        if not (args.managed or writes):
+            startable, route, skipped = startable_route(
+                selected, lambda candidate: launch_native_route(
+                    config, args.role, tier, task.id, candidate, brief=args.brief), check=False)
+            selected = startable or selected
     assignment = {"writes": writes}
     overhead = 0
     if route:
@@ -5039,8 +5095,8 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
             try:
                 preflight(candidate)
                 break
-            except ProviderFailure as exc:
-                if exc.category not in PREWORK_RETRY or candidate is chain[-1]:
+            except ProviderFailure:
+                if candidate is chain[-1]:
                     raise
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
                                    scout_fds=scout_fds, budget=budget)
@@ -5057,7 +5113,8 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
                    "managed_retry": managed, "message": bootstrap(args.role, artifact),
-                   "result_command": "agent-box workflow delegate-result"}
+                   "result_command": "agent-box workflow delegate-result",
+                   **({"failures": skipped} if skipped else {})}
         if handoff["profile"] == UNPINNED_DELEGATE_PROFILES[args.role]:
             handoff["spawn_options"] = {"model": selected["model"], "reasoning_effort": selected["effort"]}
             handoff["instructions"] = ("Start in fresh context and pass both spawn_options explicitly. "
@@ -5083,7 +5140,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
                              work_fds=work_fds)
             slots.close()
         except ProviderFailures as exc:
-            exc.failures = [diagnostic_path(item) for item in exc.failures]
+            exc.failures = skipped + [diagnostic_path(item) for item in exc.failures]
             raise
         report = output["report"]
         raw = report.encode("utf-8")
@@ -5104,7 +5161,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
     diagnostics = output["diagnostics"]
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
-            "failures": [diagnostic_path(item) for item in output["failures"]],
+            "failures": skipped + [diagnostic_path(item) for item in output["failures"]],
             "usage": diagnostics["usage"], "response_path": response_path,
             **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics", "warnings") if diagnostics.get(key)},
             **({"refused_commands": diagnostics["refused_commands"]} if "refused_commands" in diagnostics else {}),
@@ -5293,9 +5350,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         spawn_options = ({"model": expected["model"], "reasoning_effort": expected["effort"]}
                          if expected and expected["profile"] == PROJECT_REVIEWER_PROFILE else None)
         configured = config.workflow.models_for("reviewer", tier)[1]
-        # Lists with Freehand switch only before work starts, which managed_retry covers.
-        fallback = (expected and not final_reviewer and chosen is None and len(configured) > 1
-                    and not any(model["provider"] == "freehand" for model in configured))
+        fallback = expected and not final_reviewer and chosen is None and len(configured) > 1
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
                 "launch": "native", "route": route,
                 **full_review_reason,
@@ -5447,27 +5502,29 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             if chosen is not None and final_reviewer is None:
                 raise unavailable_choice(exc) from None
             raise
-        if not managed:
+        def native_route(candidate):
+            if managed:
+                return None
             exact = chosen or final_reviewer
             route = (reviewer_execution(config, task, exact, named=named_flags) if exact else
-                     launch_native_route(config, "reviewer", tier, task.id, selected, authors))
-            profile = route["native"].get(selected["provider"]) if route else None
-            if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):
-                round_evidence()
-                require_review_budget(task, read_review_budget(root, binding, task, limit))
-                return selected, route, []
+                     launch_native_route(config, "reviewer", tier, task.id, candidate, authors))
+            profile = route["native"].get(candidate["provider"]) if route else None
+            supported = profile != PROJECT_REVIEWER_PROFILE or (candidate["model"], candidate["effort"]) in supported_spawns
+            return route if profile and supported else None
+
+        if not managed and not native_route(selected):
             agent_proxy_environment(config, os.environ)
-        try:
-            selected, failures = managed_review_route(selected, final_stage=final_reviewer is not None)
-        except ProviderFailures as exc:
-            item = exc.failures[0]
-            raise unavailable_final(item["category"], item.get("reason") or exc.message, exc.failures) from None
-        except AgentBoxError as exc:
-            if chosen is not None and final_reviewer is None:
-                raise unavailable_choice(exc) from None
-            raise
+        startable, route, failures = startable_route(selected, native_route)
+        if startable is None:
+            if final_reviewer is not None:
+                raise unavailable_final(failures[0]["category"], failures[0]["reason"], failures)
+            if chosen is not None:
+                raise unavailable_choice(ProviderFailure(failures[0]["reason"], failures[0]["category"]))
+            raise ProviderFailures("No configured reviewer can start; no round started", failures)
         round_evidence()
-        return selected, None, failures
+        if route:
+            require_review_budget(task, read_review_budget(root, binding, task, limit))
+        return startable, route, failures
 
     def completed(value):
         # The runner reports a verdict before its own cleanup, so a later crash cannot lose it.
@@ -5491,6 +5548,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 expected = {key: selected[key] for key in ("provider", "model", "effort")}
                 expected["profile"] = route["native"][selected["provider"]]
                 output = open_native(route, expected, prepared=(descriptor, prompt, manifest_sha256))
+                if preflight_failures:
+                    output["failures"] = preflight_failures
                 return output
             required_reads = {}
             assignment = {"review_head": saved["head"], "required_reads": required_reads}

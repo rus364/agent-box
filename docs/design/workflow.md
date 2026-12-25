@@ -168,8 +168,8 @@ while existing managed worktrees remain usable.
   that restart tool servers or close inherited descriptors. A new server
   cannot acquire the grant after the launcher exits. Tracker updates and
   comments hold the locks until their subprocess exits.
-  When a failed worker could have
-  edited files, the [model routing rules](#model-routing) require a clean tree before retrying.
+  The [model routing rules](#model-routing) decide which failed workers hand
+  their edits to the next candidate.
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
   and discarded the saved candidates. Off does not stop workers from taking
@@ -209,14 +209,14 @@ while existing managed worktrees remain usable.
   therefore run natively although static inspection reported `managed`. The
   handoff names `profile`, `message` and `result_command`. MiniMax scouts require
   the complete foreground `task_call` to identify and verify the child result.
-  Every worker or scout handoff supplies `managed_retry` with `--managed`
+  Every handoff supplies `managed_retry` with `--managed`
   and the original `--model` if given. Run it as printed if the spawn tool
   lacks the requested arguments or spawning fails before work starts. If a
   native reviewer starts and then becomes unavailable, the coordinator runs `fallback_command`
   (`--managed --round=ROUND`) to skip that candidate. The command checks
   the pending native scope and retains list order after filtering without
   spending another balancing turn. A pinned final stage and a model the user
-  named have no other candidate, and lists with Freehand switch only before work.
+  named have no other candidate.
   Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
   launches derive Codex's native capacity from the effective scout limit:
@@ -335,11 +335,17 @@ the private tracker receipts. It records `tracker-pending` and
 can retract the first attempt. Each completed write adds a digest of the action
 and destination to `tracker-attempted`. A failed call matching a completed
 write, or one that cannot be distinguished from it, prevents acceptance.
-A pending write blocks another dispatch, and a confirmed write still prevents
-automatic replay after a later failure.
-If the launcher dies before checking, missing receipts prove nothing.
-A pending Plan sync receipt still guards replay once
-the lock is free. Submit the original native answer with `--result` while the
+A pending write blocks another dispatch in the same turn. Confirmed and
+outstanding writes go to the next agent, in this launch or a later one. That
+agent may journal an outstanding update once it has reread the task. An
+unconfirmed write ends the launch, since its tracker child can still run while
+this launch holds the task lock. A later run gets that lock only after the
+child exits.
+If the launcher dies before checking, missing receipts prove nothing, so the
+next agent rereads the tasks before writing.
+A native sync agent holds no lock. Its pending receipt refuses a plain rerun,
+while `--managed` states that it did not start or has stopped.
+Submit the original native answer with `--result` while the
 task's checkout is still at its dispatch head or the recorded commit. Otherwise,
 verify the affected tracker text and record recovery with `--reconcile`.
 
@@ -382,14 +388,15 @@ verify the affected tracker text and record recovery with `--reconcile`.
   callers before configuration, tracker access or locks. Managed Antigravity
   exposes only its assigned scope tools. The coordinator passes a task
   reference and scope, never assembled texts.
-- Managed sync advances past an unavailable candidate before launch, a
-  verified initial provider rejection or a failed read-only attempt. The
-  runner rejects an unfinished response and checks for possible writes before
-  switching. An unfinished scoped read alone allows fallback. When Codex
-  completed its turn, the answer counts and the read stays a diagnostic. Exhaustion
-  leaves the original event and commit REQUIRED with the latest failure
-  evidence. Configuration errors and handled interruptions stop selection.
-  Possible tracker writes require reconciliation.
+- Managed sync continues on the next candidate after any failure except a
+  cancellation, three unusable answers or an unconfirmed tracker write. After
+  possible writes the next agent gets the recorded updates. The stopped run is
+  kept in the record as `previous_writes` and `previous_run`. If the new run
+  cannot start, the stopped record is restored with `last_attempt`, so repeated
+  failures lose nothing. When Codex
+  completed its turn, the answer counts and an unfinished read stays a diagnostic.
+  Exhaustion without possible writes leaves the original event and commit
+  REQUIRED with the latest failure evidence.
   Receipts and queued requests live under `families/<key>/plan-sync` in the
   workflow state. They are keyed by Git common directory, tracker binding
   (including recursive scope and GitHub repository) and task ID. Rebinding
@@ -406,8 +413,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   Both paths checkpoint the private report as RUNNING until the outcome and
   its delivery can be saved together. Interrupted summaries remain recoverable
   through `--reconcile`, including a request to retry with REQUIRED.
-  Pending, ERROR and BLOCKED results cannot be silently overwritten by a new
-  run. Repeating a completed after event at the same head requests nothing.
+  A new run over a RUNNING, ERROR or BLOCKED result continues from its recorded
+  writes and keeps its request if it cannot start. Refusing that rerun only
+  moved the same check to the coordinator. Repeating a completed after event at the same head requests nothing.
 
 ## Review rounds
 
@@ -674,20 +682,17 @@ records the verdict without provider usage or reviewer wall time.
   Codex must end its first turn with a recognized provider error and no agent
   items or final answer. [Plan sync](#plan-sync) also uses the tracker receipts
   to determine whether a failed attempt was read-only.
-- Freehand in the effective list after worker grant filtering restricts
-  fallback for every role to confirmed unavailability or rejection before
-  work. CLI, reserve and preflight filtering preserve that rule.
-- A managed worker can advance past a verified initial rejection even with
-  pre-existing edits. After possible work, an unscoped worker can switch on
-  unavailability, model unavailability or quota failure with a clean tree.
-  Other failures stop for reconciliation.
-- A managed reviewer on an effective list without Freehand can advance within
-  the round on unavailability, quota or timeout, including after read-only
-  work begins. An invalid answer permits fallback after any eligible repair.
-  Each fallback starts with the original assignment and evidence grants.
-  Authentication keeps the route's existing retry checks. Unknown errors,
-  permission denials, evidence violations and unsupported settings stop the run.
-  A valid verdict never triggers fallback.
+- The candidate that ran decides what happens next, never the other entries of
+  its list. An earlier rule restricted a whole list once it contained a
+  scoped CLI, so one entry stopped the work of all others.
+- Scouts and reviewers only read, so any failure moves to the next candidate
+  with the original assignment and evidence grants. A valid verdict never does.
+- A worker that lost its provider after editing hands over: the next one gets
+  the changed files and commits and continues. A timeout stops the list because
+  another full limit rarely finishes an oversized assignment. Edits with an
+  invalid answer or a denied operation stop it for the coordinator's check.
+- Three runs that end without a usable answer stop the list. The assignment is
+  then the likely cause, and each further model would spend the same again.
 - Cancellation stops the provider group and the candidate chain. A handled
   review stop clears the reservation and leaves the abandoned round available
   for diagnosis.

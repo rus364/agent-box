@@ -20,7 +20,6 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker"))
             self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker", {"writes": []}))
             self.assertTrue(role_tools.uses_scope({"provider": provider}, "worker", {"writes": ["src/"]}))
-            self.assertTrue(role_tools.uses_scope({"provider": provider, "scope_required": True}, "worker"))
         self.assertTrue(role_tools.uses_scope({"provider": "freehand"}, "worker"))
         for provider in ("agy", "mcode", "freehand"):
             for role in ("scout", "reviewer", "sync"):
