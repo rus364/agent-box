@@ -10,7 +10,7 @@ Before coordinating, read `agent-box workflow behavior --role coordinator`. Assi
 ## Start
 
 1. `agent-box tracker get REFERENCE` (`--context` when linked evidence matters); use its canonical `id` everywhere. `tracker ready` only chooses work.
-2. `agent-box workflow inspect ID` is authoritative for config, branch, acceptance and budget. Only you run `workflow begin ID`: it starts a Backlog or Ready task and continues your own In progress one (heed its warning about another session). It stops over uncommitted or new files on the task branch: if that work is yours, add `--resume`, which a parent In review also needs. Ask before starting a task the user deferred.
+2. `agent-box workflow inspect ID` is authoritative for config, branch, acceptance and budget. Only you run `workflow begin ID`: it starts a Backlog or Ready task and continues your own In progress one (heed its warning about another session). It stops over uncommitted or new files on the task branch, or when earlier work has no branch here: if that work is yours and safe, add `--resume`, which a parent In review also needs. Ask before starting a task the user deferred.
 3. With tracked edits here, or in another task's worktree, begin uses a task worktree (needs `workflow.worktrees`). Edit and run Git in the path inspect reports.
 4. Worktrees off: one task at a time. On: `workflow begin ID --worktree` for each unblocked requested task up to `configuration.parallel_tasks` (tasks waiting for subtasks do not count), and continue another while one waits. The limit is advice; the user may exceed it.
 5. Handle a plan sync request with ab-sync, then reread the task and its references and resolve contradictions.

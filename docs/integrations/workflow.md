@@ -175,8 +175,9 @@ read.
   `outdated`. With review disabled, an integrated head needs your approval after
   validation.
 - **Validation** needs a clean checkout. In a clean managed worktree it first
-  merges a conflict-free moved base (the parent branch for a subtask, the
-  default branch for a parent) and tests the merged head. In your own checkout,
+  merges a conflict-free moved base (the parent branch for a subtask; with
+  local landing, the default branch for a parent) and tests the merged head. It
+  stops if the merge would replace an ignored local file. In your own checkout,
   or on conflicts, merge the base yourself. It is the one full project run per
   head; use focused tests while fixing. A rerun withdraws the earlier success
   until it passes. Exit 0 records success if tracked files, head and base stay

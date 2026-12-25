@@ -692,7 +692,7 @@ class NoCodeChildFinishTests(LandingCase):
                 self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
     def test_stale_ready_snapshot_with_prior_work_cannot_invent_origin(self):
-        """Continuing earlier work must not record it as a new start; leaving In review stays deliberate."""
+        """Resuming earlier work must not record it as a new start; without its branch even begin needs --resume."""
         for state, ident in (("In progress", "9"), ("In review", "10")):
             with self.subTest(state=state):
                 self.child = replace(self.child, id=ident, state=state)
@@ -701,10 +701,9 @@ class NoCodeChildFinishTests(LandingCase):
                 current = self.child
                 if state == "In progress":
                     workflow.save_evidence(self.root, self.child, {"branch_root": ident})
-                if state == "In review":
-                    with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
-                        self.begin_ready_child(snapshot_state="Ready")
-                self.begin_ready_child(snapshot_state="Ready", resume=state == "In review")
+                with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
+                    self.begin_ready_child(snapshot_state="Ready")
+                self.begin_ready_child(snapshot_state="Ready", resume=True)
                 self.assertEqual(current.state, state)
                 self.assertEqual(self.child.state, "In progress")
                 self.assertNotIn("child_start", workflow.read_evidence(self.root, self.child))

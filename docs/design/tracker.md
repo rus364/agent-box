@@ -50,7 +50,7 @@ is kept, and why.
   local lock. Assignment plus column is not a distributed lock. `tracker claim`
   needs `--resume` for the caller's own In progress task because it cannot see
   the checkout; `workflow begin` checks locks and checkout itself and continues
-  with a warning unless work there is uncommitted.
+  with a warning unless work there is uncommitted or the task's branch is gone.
 - **Closing unimplemented work** judges every named task before moving any, and
   asks origin itself for `ab/<id>-` branches because `refs/remotes/*` is only as
   fresh as the last fetch. An unfetched commit asks for a fetch.

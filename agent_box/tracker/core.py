@@ -634,8 +634,12 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
 
 
 def checklist_revision(body: str) -> str:
-    """Identify the numbered items alone, so an unrelated edit or a ticked box does not make them stale."""
-    texts = [item["text"] for item in checkboxes(body)]
+    """Identify the numbered items with their details, so an unrelated edit or a ticked box does not make them stale."""
+    items = checkboxes(body)
+    ends = [item["offset"] for item in items[1:]] + [len(body)]
+    # Wrapped lines and nested bullets belong to the requirement; the next heading ends it.
+    texts = [[item["text"], re.split(r"^#{1,6}[ \t]", body[item["offset"] + len(item["line"]):end], maxsplit=1,
+                                     flags=re.MULTILINE)[0].strip()] for item, end in zip(items, ends)]
     return "checklist-" + hashlib.sha256(json.dumps(texts).encode()).hexdigest()[:16]
 
 
@@ -674,6 +678,18 @@ def check_transition(adapter, task, state):
         check(task, state)
 
 
+def start_path(adapter, task):
+    """The states that lead to In progress; some boards let a Backlog task start only through Ready."""
+    try:
+        check_transition(adapter, task, "In progress")
+        return ("In progress",)
+    except TrackerError as exc:
+        if task.state != "Backlog" or exc.category != "configuration":
+            raise
+    check_transition(adapter, task, "Ready")
+    return ("Ready", "In progress")
+
+
 def check_readiness(adapter, project):
     """A lifecycle that reads every task as Unknown is a setup error, not an empty queue."""
     check = getattr(adapter, "check_readiness", None)
@@ -690,7 +706,7 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
     if task.state not in START_STATES:
         return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
                 fresh_start(task, resume, allow_claimed))
-    check_transition(adapter, task, "In progress")
+    path = start_path(adapter, task)
     try:
         assigned = adapter.update(task, {"assignees": [user]})
         if assigned.assignees != [user]:
@@ -703,7 +719,9 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
                            f"The move to In progress was not attempted. {error}",
                            error.category, error.retryable) from exc
     with after_write(f"Task {task.id} was assigned. Check its state before continuing."):
-        task = adapter.set_state(assigned, "In progress")
+        task = assigned
+        for state in path:
+            task = adapter.set_state(task, state)
         if task.assignees != [user] or task.state != "In progress":
             raise TrackerError("Claim was not confirmed", "conflict")
     return task, True

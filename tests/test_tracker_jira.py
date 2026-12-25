@@ -332,6 +332,32 @@ class JiraContractTests(unittest.TestCase):
                     cli.dispatch(cli.parser().parse_args(command))
                 self.assertEqual(fixture.writes, [])
 
+    def test_backlog_task_starts_through_ready_when_the_board_requires_it(self):
+        """A workflow that opens In progress only from Ready must not send the user to make that move by hand."""
+        for ready_available in (True, False):
+            tracker, fixture = adapter()
+            fixture.issues["TEST-1"]["fields"]["status"] = {"id": "Backlog", "name": "Backlog"}
+            request = fixture.request
+
+            def staged(method, path, *args, **kwargs):
+                if method == "GET" and path == "/issue/TEST-1/transitions":
+                    current = fixture.issues["TEST-1"]["fields"]["status"]["id"]
+                    target = {"Backlog": "Ready" if ready_available else "Done", "Ready": "In progress"}[current]
+                    return {"transitions": [{"id": target, "to": {"id": target}}]}
+                return request(method, path, *args, **kwargs)
+
+            with self.subTest(ready_available=ready_available), patch.object(fixture, "request", side_effect=staged):
+                if not ready_available:
+                    with self.assertRaisesRegex(TrackerError, "available Jira transition"):
+                        claim(tracker, "TEST-1")
+                    self.assertEqual(fixture.writes, [])
+                    continue
+                task, started = claim(tracker, "TEST-1")
+                self.assertTrue(started)
+                self.assertEqual((task.state, task.assignees), ("In progress", ["alice"]))
+                self.assertEqual([body["transition"]["id"] for method, path, body in fixture.writes
+                                  if path.endswith("/transitions")], ["Ready", "In progress"])
+
     def test_ready_excludes_the_mapped_done_status_in_jql(self):
         """Cloud must not hydrate every completed issue to find the open ones."""
         tracker, fixture = adapter(cloud=True)

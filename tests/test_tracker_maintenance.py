@@ -16,7 +16,7 @@ from agent_box import git_workflow as gw, workflow_state
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker import cli, extensions, vikunja_api
-from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError, checkboxes
+from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError, checkboxes, checklist_revision
 from agent_box.tracker.vikunja import VikunjaAdapter
 from tracker_fixtures import NativeClient, NormalizationClient, board, task
 from workflow_fixtures import clone, origin_path, repository
@@ -199,13 +199,24 @@ class MaintenanceTests(unittest.TestCase):
         self.client.tasks[5]['description'] = '## Abnahme\n- [ ] erste Prüfung\n- [ ] zweite Prüfung\n- [ ] dritte Prüfung\n'
         self.client.revisions['/tasks/5'] = 'rev-1'
         listing = self.run_cli('checklist', '5')
-        self.assertEqual(listing['revision'], 'rev-1')
         self.assertEqual([item['index'] for item in listing['items']], [1, 2, 3])
-        updated = self.run_cli('check', '5', '1', '3', '--revision', 'rev-1')
+        # A comment or another field moves the task revision, but not the numbered items.
+        self.client.revisions['/tasks/5'] = 'rev-2'
+        updated = self.run_cli('check', '5', '1', '3', '--revision', listing['revision'])
         self.assertEqual([item['checked'] for item in checkboxes(updated.description)], [True, False, True])
         self.assertEqual([path for path, _ in self.client.writes], ['/tasks/5'])
-        undone = self.run_cli('check', '5', '1', '--revision', 'rev-1', '--undo')
+        undone = self.run_cli('check', '5', '1', '--revision', listing['revision'], '--undo')
         self.assertEqual([item['checked'] for item in checkboxes(undone.description)], [False, False, True])
+
+    def test_the_checklist_revision_covers_the_whole_requirement_and_nothing_else(self):
+        """A reworded detail can change what a ticked item claims; other parts of the task cannot."""
+        body = "## Goal\nText\n\n## Acceptance\n- [ ] first\n  wrapped detail\n  - nested case\n- [ ] second\n\n## Notes\nMore\n"
+        revision = checklist_revision(body)
+        for old, new in (("Text", "Other"), ("More", "Less"), ("- [ ] second", "- [x] second")):
+            self.assertEqual(checklist_revision(body.replace(old, new)), revision, new)
+        for old, new in (("wrapped detail", "another detail"), ("nested case", "harder case"), ("second", "third"),
+                         ("- [ ] second\n", "")):
+            self.assertNotEqual(checklist_revision(body.replace(old, new)), revision, new)
 
     def test_a_checklist_read_before_someone_else_edited_it_changes_nothing(self):
         """Without the item text quoted back, the revision is what proves the read is current."""
@@ -220,7 +231,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_an_edit_needs_a_revision_the_provider_actually_returned(self):
         """Without an ETag the comparison would pass on two empty strings and prove nothing."""
         self.client.tasks[5]["description"] = "- [ ] erste Prüfung\n"
-        with self.assertRaisesRegex(TrackerError, "no revision"):
+        with self.assertRaisesRegex(TrackerError, "reread tracker checklist"):
             self.run_cli("check", "5", "1", "--revision", "")
         self.assertEqual(self.client.writes, [])
 

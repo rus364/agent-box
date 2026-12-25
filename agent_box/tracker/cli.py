@@ -22,7 +22,7 @@ from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
                    InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness, checklist_revision,
                    check_transition, checkboxes, claim, error_detail, evidence_fields, ready_tasks, root_task,
-                   set_checkboxes, sync_progress, task_context, write_batch)
+                   set_checkboxes, start_path, sync_progress, task_context, write_batch)
 from .registry import make_adapter
 
 
@@ -77,7 +77,7 @@ def parser():
     for name in ("get", "comments", "checklist", "claim", "update", "state", "check", "comment", "tier", "relation", "normalized"):
         description = {"get": "Read a full task, including requirements, relations and comments",
                        "comments": "Read task comments",
-                       "checklist": "Read the task revision and its checklist indices and text",
+                       "checklist": "Read the checklist: its revision, item indices and text",
                        "claim": "Claim an eligible task and enter In progress",
                        "update": "Update selected task fields",
                        "state": "Move tasks to a lifecycle state (In progress runs claim outside staging)",
@@ -108,7 +108,7 @@ def parser():
             cmd.add_argument("--reason", help="Close tasks that were never implemented, journaling this reason")
         elif name == "check":
             cmd.add_argument("index", type=int, nargs="+")
-            cmd.add_argument("--revision", required=True, help="Task revision printed by tracker checklist")
+            cmd.add_argument("--revision", required=True, help="Revision printed by tracker checklist")
             cmd.add_argument("--undo", action="store_true")
         elif name == "comment":
             cmd.add_argument("--file", required=True, help="UTF-8 text file, or - for stdin")
@@ -395,7 +395,7 @@ def claim_tasks(root, adapter, tasks, *, resume=False):
             user = str(adapter.identity()["id"])
             for task in by_id.values():
                 check_claim(task, user, adapter.get, resume)
-                check_transition(adapter, task, "In progress")
+                start_path(adapter, task)
         return write_batch(by_id, lambda task: claim(adapter, task.id, resume)[0])
 
 
