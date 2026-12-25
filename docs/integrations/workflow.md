@@ -620,9 +620,8 @@ replaces the global one whole.
 Use `agy` in worker, scout, reviewer and Plan sync lists, tiers and pins.
 Managed runs require Antigravity CLI 1.5.30 or newer on the host or in the
 workspace image. Each run starts a fresh private profile. Agent-box installs
-no native Antigravity workflow roles. Keep native child agents out of workflow
-writes and review when coordinating from Antigravity. For the single-model
-and Orchestrator comparison and the native probe results, see
+no native Antigravity workflow roles. For using Antigravity's own helpers and
+Orchestrator while coordinating, and for the native probe results, see
 [Antigravity orchestration](antigravity.md#orchestration-in-antigravity).
 The built-in picker queries `agy models` for the selected account or billing
 mode and groups the listed levels under one model; choose an effort from that

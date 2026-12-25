@@ -20,6 +20,14 @@ from agent_box.config import Config
 from agent_box.paths import HOST_LAUNCHER
 
 
+def process_ended(pid):
+    """A process that exits between opening and reading its stat raises ProcessLookupError."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
 class RemoteControlTests(unittest.TestCase):
     def test_nested_launch_snapshot_preserves_remote_choices_without_other_host_integrations(self):
         """A new nested launcher must see its captured opt-in settings."""
@@ -551,13 +559,9 @@ else:
                 parent, child = map(int, pids.read_text().split())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(parent, 0)
-                stat_path = Path(f'/proc/{child}/stat')
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
-                    try:
-                        if stat_path.read_text().rsplit(')', 1)[1].split()[0] == 'Z':
-                            break
-                    except FileNotFoundError:
+                    if process_ended(child):
                         break
                     time.sleep(.02)
                 else:
@@ -1658,8 +1662,7 @@ class CodexLifecycleTests(unittest.TestCase):
             self.assert_gone(server['pid'])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                stat_path = Path(f'/proc/{descendant}/stat')
-                if not stat_path.exists() or stat_path.read_text().split()[2] == 'Z':
+                if process_ended(descendant):
                     break
                 time.sleep(.02)
             else:

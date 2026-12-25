@@ -257,6 +257,158 @@ class TelegramControlTests(unittest.TestCase):
         bot.request = request
         bot.poll()
 
+    def private_chat(self):
+        for entry in self.service.registrations.values():
+            entry.credentials = ("fake", str(entry.control_user))
+
+    def test_a_group_keeps_its_command_list(self):
+        """Commands picked from a group's list carry a bot name and mix with other bots' commands."""
+        def request(_token, method, body, **_kwargs):
+            self.assertEqual(method, "getUpdates")
+            if body["timeout"]:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+
+    def test_connecting_replaces_the_chat_command_list_exactly(self):
+        """Telegram stores the list, so connecting must replace foreign and retired commands with the handled ones."""
+        writes = []
+
+        def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                writes.append(body)
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            if body["timeout"]:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.private_chat()
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [{
+            "scope": {"type": "chat", "chat_id": 202},
+            "commands": [
+                {"command": "menu", "description": "Choose an agent-box session"},
+                {"command": "usage", "description": "Show remaining limits of all agents"},
+                {"command": "help", "description": "Show agent-box Telegram help"},
+            ],
+        }])
+
+    def test_closing_before_connect_does_not_write_the_command_list(self):
+        """Session control can stop while getUpdates is in flight; the poller must leave the list alone."""
+        writes = []
+
+        def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                writes.append(body)
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            self.service.stopped.set()
+            return {"result": []}
+
+        self.private_chat()
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [])
+
+    def test_connected_bot_writes_the_command_list_once_across_polls(self):
+        """The list stays on Telegram's servers, so later polls must not keep replacing it."""
+        writes = 0
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal writes, polls
+            if method == "setMyCommands":
+                writes += 1
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 4:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.private_chat()
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, 1)
+        self.assertEqual(polls, 4)
+
+    def test_failed_command_write_retries_on_reconnect_while_commands_are_answered(self):
+        """A rejected menu write must neither stop updates nor wait for a restart to retry."""
+        calls = []
+        commands = []
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal polls
+            calls.append(method)
+            if method == "setMyCommands":
+                commands.append(body)
+                return None if len(commands) == 1 else {"result": True}
+            if method == "sendMessage":
+                self.assertEqual(body["text"], control.HELP)
+                return {"result": {"message_id": 71}}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 1:
+                return {"result": []}
+            if polls == 2:
+                return {"result": [self.update("/help", chat=202)]}
+            if polls == 3:
+                return None
+            if polls == 4:
+                return {"result": []}
+            self.service.stopped.set()
+            return {"result": []}
+
+        self.private_chat()
+        self.bot.request = request
+        with mock.patch.object(self.service.stopped, "wait", return_value=False):
+            self.bot.poll()
+        self.assertEqual(calls, [
+            "getUpdates", "setMyCommands",
+            "getUpdates", "sendMessage",
+            "getUpdates",
+            "getUpdates", "setMyCommands",
+            "getUpdates",
+        ])
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertEqual(commands[0]["scope"], {"type": "chat", "chat_id": 202})
+
+    def test_changed_chat_identity_publishes_its_command_list_again(self):
+        """A bot that starts serving another chat must replace that chat's list too."""
+        writes = []
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal polls
+            if method == "setMyCommands":
+                writes.append(body["scope"])
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 2:
+                with self.service.lock:
+                    for entry in self.service.registrations.values():
+                        entry.credentials = ("fake", "203")
+                        entry.control_user = 203
+            elif polls == 4:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.private_chat()
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [
+            {"type": "chat", "chat_id": 202},
+            {"type": "chat", "chat_id": 203},
+        ])
+        self.assertEqual(polls, 4)
+
     def test_conflicting_identity_suspends_polling_until_one_identity_remains(self):
         """An in-flight update cannot act during a conflict, and the new identity discards backlog."""
         queued = self.update("/help", date=int(time.time()) + 2)
@@ -1340,7 +1492,7 @@ class TelegramControlTests(unittest.TestCase):
         for last_moment in (False, True):
             with self.subTest(last_moment=last_moment):
                 draft = self.draft_frame("follow-up", CLAUDE_BUSY)
-                frames = [(screen, CLAUDE_BUSY)] * 2 + [(draft_screen, draft if last_moment else CODEX_DIALOG)]
+                frames = [(screen, CLAUDE_BUSY)] * 2 + [(draft_screen, draft)] * last_moment + [(draft_screen, CODEX_DIALOG)]
                 results = [b"", b"sent\n", b""] + ([b"changed\n"] if last_moment else [])
                 with (mock.patch.object(control, "capture", side_effect=frames),
                       mock.patch.object(control, "_tmux", side_effect=results) as tmux):
@@ -1373,11 +1525,27 @@ class TelegramControlTests(unittest.TestCase):
                 frames += [(screen, draft), (screen, CLAUDE_BUSY)] if delivered else [(screen, draft)] * (control.EDITOR_READS - 2)
                 results = [b"", b"sent\n", b""] + ([b"sent\n"] if delivered else [])
                 with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control, "REDRAW_TIMEOUT", 4 if delivered else 0),
                       mock.patch.object(control, "_tmux", side_effect=results) as tmux):
                     self.handle(value)
                 self.assertEqual(tmux.call_count, len(results))
                 self.assertEqual(self.requests("sendMessage")[-1]["text"],
                                  "Delivered." if delivered else control.UNSENT_DRAFT)
+
+    def test_a_slow_redraw_does_not_leave_the_reply_unsent(self):
+        """A busy computer draws the paste late or moves the cursor before Enter. Neither needs the owner's help."""
+        self.bot.selected = self.one
+        screen = self.screen(cursor_y="2")
+        draft = self.draft_frame("follow-up", CLAUDE_EDITOR)
+        late = [(screen, CLAUDE_EDITOR)] * (control.EDITOR_READS * 3)
+        for name, frames, enters in (("late paste", [*late, (screen, draft)], [b"sent\n"]),
+                                     ("moved cursor", [(screen, draft)] * 2, [b"changed\n", b"sent\n"])):
+            frames = [(screen, CLAUDE_EDITOR)] * 2 + frames + [(screen, CLAUDE_EDITOR)]
+            with (self.subTest(name), mock.patch.object(control, "capture", side_effect=frames),
+                  mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", *enters]) as tmux):
+                self.handle("follow-up")
+                self.assertEqual(sum("send-keys" in str(call) for call in tmux.call_args_list), len(enters))
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
 
     def test_an_ignored_enter_is_reported_instead_of_repeated(self):
         """Only an empty editor proves the send. A false "Delivered" hides the text, a second Enter may approve."""
@@ -1390,7 +1558,7 @@ class TelegramControlTests(unittest.TestCase):
             frames = iter([(screen, CLAUDE_EDITOR)] * 2 + [(screen, draft)])
             with (self.subTest(after=after),
                   mock.patch.object(control, "capture", side_effect=lambda *_a, **_k: next(frames, (screen, after))),
-                  mock.patch.object(control, "SUBMIT_TIMEOUT", 0.1),
+                  mock.patch.object(control, "REDRAW_TIMEOUT", 0.1),
                   mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", b"sent\n"]) as tmux):
                 self.handle("follow-up")
                 self.assertEqual(sum("send-keys" in str(call) for call in tmux.call_args_list), 1)

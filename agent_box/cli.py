@@ -44,7 +44,7 @@ def usage_text() -> None:
   agent-box config proposal [apply | discard]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
   agent-box usage --panel
-  agent-box notify test | menu
+  agent-box notify test
   agent-box links open URL
   agent-box build | update | rebuild
   agent-box uninstall [--purge] [--yes]
@@ -102,7 +102,6 @@ Configuration:
   config apply            Apply the saved file after editing it by hand
   usage                   Remaining subscription limits (--panel for widgets)
   notify test             Send a test Telegram notification
-  notify menu             Install commands in your private Telegram chat
 
 Installation:
   build                   Build the workspace image; update refreshes its tools,
@@ -214,14 +213,14 @@ def usage_command(args: list[str]) -> None:
 
 def notify_command(args: list[str]) -> None:
     if not args:
-        die("notify action required; expected test, menu, claude, codex, agy, or freehand")
+        die("notify action required; expected test, claude, codex, agy, or freehand")
     action, rest = args[0], args[1:]
-    if action in {"test", "menu"}:
+    if action == "test":
         if rest:
-            die(f"agent-box notify {action} takes no arguments")
+            die("agent-box notify test takes no arguments")
         from . import runtime
         if runtime.inside_box():
-            die(f"Run agent-box notify {action} on the host")
+            die("Run agent-box notify test on the host")
         if os.environ.get(notify_module.NOTIFY_OFF_ENV):
             die("Telegram notifications are disabled in this shell")
         config = load_config()
@@ -230,16 +229,6 @@ def notify_command(args: list[str]) -> None:
         if credentials is None:
             die("Telegram notifications are not configured; run 'agent-box config'")
         proxy = notify_module.telegram_proxy(config.agents.proxy, os.environ)
-        if action == "menu":
-            user = settings.control_user
-            if user is None or credentials[1] != str(user):
-                die("Telegram menu requires enabled session control and matching private chat and user IDs")
-            try:
-                notify_module.telegram_install_menu(credentials, proxy=proxy)
-            except AgentBoxError as exc:
-                die(str(exc))
-            print("agent-box: Telegram menu installed")
-            return
         if not notify_module.telegram_send("🧪 <b>agent-box</b>\nTest notification", credentials=credentials, proxy=proxy):
             die("Telegram test failed")
         print("agent-box: test notification sent")
@@ -275,7 +264,7 @@ def notify_command(args: list[str]) -> None:
         parser.add_argument("--message")
         notify_module.notify_agy(**vars(parser.parse_args(rest)))
     else:
-        die(f"unsupported notify action '{action}'; expected test, menu, claude, codex, agy, or freehand")
+        die(f"unsupported notify action '{action}'; expected test, claude, codex, agy, or freehand")
 
 
 # -- config ----------------------------------------------------------------

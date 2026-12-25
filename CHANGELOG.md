@@ -6,6 +6,12 @@
   shows one row per model from `agy models` and offers only the levels listed
   for that model. Saved IDs with a level keep working, and manual IDs still
   offer every level when no catalog is available.
+- **The bot's command list updates itself.** When session control connects in a
+  private chat, the bot sets the list to `/menu`, `/usage` and `/help` and
+  removes entries left by other tools. `agent-box notify menu` is gone.
+  [Telegram session control](docs/integrations/telegram.md#session-control)
+- A Telegram reply is sent even if the session draws the pasted text up to
+  4 seconds late, for example on a busy computer.
 
 ## 0.6.2
 
