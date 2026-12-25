@@ -604,8 +604,8 @@ class RecordedSourceTests(unittest.TestCase):
                         self.assertEqual(role_tools.history(checkout, {"entry": entry}, review_head="0" * 40),
                                          role_tools.OTHER_WORKTREE_HINT)
 
-    def test_worker_scope_notice_appends_once_and_updates_freehand_receipt(self):
-        """Scoped workers without a hook receive the wrap-up notice once and keep a matching Freehand receipt."""
+    def test_worker_scope_notice_appends_once_and_its_loss_keeps_the_report(self):
+        """Scoped workers without a hook receive the wrap-up notice once, and Freehand may cut it off."""
         import time
         from agent_box import freehand_result
 
@@ -637,12 +637,11 @@ class RecordedSourceTests(unittest.TestCase):
             receipts = (private / "freehand-replies").read_bytes()
             lines = receipts.splitlines()
             self.assertEqual(len(lines), 2)
-            first_receipt = json.loads(lines[0])
-            self.assertIn("Time limit notice:", first_receipt[1])
-            self.assertIsNone(json.loads(lines[1])[1])
+            # A CLI that cuts a long reply loses the notice, never the report.
+            self.assertEqual([json.loads(line)[1] for line in lines], [None, None])
             self.assertTrue(freehand_result._confirmed(
                 io.BytesIO(lines[0] + b"\n"), *calls[0], replies[0]["content"][0]["text"]))
-            self.assertFalse(freehand_result._confirmed(
+            self.assertTrue(freehand_result._confirmed(
                 io.BytesIO(lines[0] + b"\n"), *calls[0], "1\thello\n"))
 
             scout_sent = private / "scout-notice.sent"

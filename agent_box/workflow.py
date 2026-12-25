@@ -4611,7 +4611,10 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         assignment_scope = f"\n{action} `{checkout}`.\n"
     if writes:
         assignment_scope += f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n"
-    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + assignment_scope
+    # Only managed workers have a run limit. Counting its line before the route is known keeps the stated cut sufficient.
+    limit = config.workflow.timeout_seconds if args.role == "worker" and not native else None
+    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering,
+                            timeout_seconds=limit) + assignment_scope
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
     from .text_summary import compact, refuse_unsummarizable
@@ -4630,11 +4633,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
             config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
     overhead = 0
-    timeout_seconds = config.workflow.timeout_seconds if not route and args.role == "worker" else None
     if not route:
-        if timeout_seconds is not None:
-            fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering,
-                                    timeout_seconds=timeout_seconds) + assignment_scope
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
@@ -4651,7 +4650,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
                                    scout_fds=scout_fds, budget=budget)
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering,
-                             timeout_seconds=timeout_seconds)
+                             timeout_seconds=None if route else limit)
     prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
     if route:

@@ -482,9 +482,10 @@ class ExternalProcessTests(unittest.TestCase):
                     self.assertNotIn("-o", command)
                     codex_reply(kwargs['stdout'], report)
                 else:
-                    kwargs['stdout'].write(json.dumps({'result': report, 'is_error': False}))
+                    kwargs['stdout'].write(json.dumps({'type': 'result', 'result': report, 'is_error': False}))
                 return Mock(returncode=0)
             with self.subTest(cli=cli), patch('agent_box.config.effective_config', return_value=config), \
+                    patch.object(provider_runner, '_claude_stream_communicate'), \
                     patch.object(provider_runner.subprocess, 'Popen', side_effect=popen):
                 result = provider_runner.run({'provider': cli, 'api_provider': 'deepseek', 'model': 'external-small',
                                               'effort': 'default'}, 'worker', Path.cwd(), 'Do work')

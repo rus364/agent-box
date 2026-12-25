@@ -1885,7 +1885,7 @@ def serve(config, work_fds=()):
                 # The aggregate read marker can already exist even when the CLI truncates this reply.
                 # Empty replies also need evidence to distinguish them from lost output.
                 text = result["content"][0]["text"]
-                receipt = [call_digest(name, args), text if evidence_read or not text.strip() else notice]
+                receipt = [call_digest(name, args), text if evidence_read or not text.strip() else None]
                 with open_private_file(failed.with_name("freehand-replies"), append=True) as stream:
                     stream.write(json.dumps(receipt).encode() + b"\n")
 

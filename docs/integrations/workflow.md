@@ -410,7 +410,8 @@ limit and receive no limit line. Every managed worker receives one wrap-up
 notice 10 minutes before the limit (or one sixth of the limit when shorter),
 telling it to stop starting new work, leave edited files consistent and
 return its final report. Notices arrive only between tool calls or model
-invocations, so a long command or reasoning step delays delivery:
+invocations, so a long command or reasoning step delays delivery. If a CLI
+update breaks one of these ways, the run continues without the notice:
 
 - **Codex:** a `PostToolUse` command hook trusted by its SHA-256 hash only (user hooks stay untrusted).
 - **Claude Code:** a second user message on `--input-format stream-json --output-format stream-json --verbose` (stdin closes after `result`).
