@@ -1137,6 +1137,37 @@ for _ in range(500):
                         freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd, {"inspect_path"}, metadata)
                     self.assertEqual(caught.exception.category, "denied")
 
+    def test_a_refused_model_call_names_the_provider_status_instead_of_a_usage_mismatch(self):
+        """Freehand announces the call it could not make but leaves it out of its usage."""
+        cwd = self.base / "work"
+        path = str(self.base / "profile/sessions/turn")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        call = dict(type="model_call", turn=1)
+
+        def failure(code, *, calls=1, counted=0, status="error", exit_code=1):
+            usage = dict(input_tokens=0, output_tokens=0, cached_tokens=0, cache_write_tokens=0, tool_calls=0,
+                         model_calls=counted, cost_usd=0.0)
+            result = dict(type="result", session=path, model=ROUTE["model"], status=status, usage=usage,
+                          summary=f"api.example answered HTTP {code}: Request refused")
+            stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in (
+                session, *(dict(call, turn=turn) for turn in range(1, calls + 1)), result)))
+            with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                freehand_result.final_message(stream, exit_code, "", ROUTE["model"], cwd, set(), {})
+            return caught.exception
+
+        refused = failure(400)
+        self.assertEqual((refused.category, refused.before_work), ("provider-error", False))
+        self.assertIn("HTTP 400", str(refused))
+        self.assertIn("HTTP 400", refused.reason)
+        self.assertNotIn("Request refused", str(refused))
+        for code, category in ((401, "authentication"), (429, "quota"), (503, "unavailable")):
+            with self.subTest(code=code):
+                self.assertEqual((failure(code).category, failure(code).before_work), (category, True))
+                self.assertFalse(failure(code, calls=2, counted=1).before_work)
+        # Two missing calls, or one missing from an answer Freehand calls done, still contradict the stream.
+        for mismatch in (failure(400, calls=2), failure(400, status="done", exit_code=0)):
+            self.assertEqual((mismatch.category, mismatch.stage), ("invalid-report", "stream"))
+
     def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):
         """An error code alone cannot establish that a request failed before any billable activity."""
         with self.assertRaises(provider_runner.ProviderFailure) as caught:

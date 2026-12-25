@@ -238,6 +238,28 @@ class AntigravityResultTests(unittest.TestCase):
                 if label == "matched":
                     self.assertEqual(failure.exception.category, category)
 
+    def test_an_exhausted_subscription_window_is_a_quota_failure_at_any_point(self):
+        """The CLI words this refusal differently; as provider-error it hid the reset and stopped fallback."""
+        error = ("Individual quota reached. Please upgrade your subscription to increase your limits. "
+                 "Resets in 1h55m46s.")
+        diagnostic = "error: " + error + "\nAGY_ERROR: " + json.dumps(dict(
+            short_error=f"RESOURCE_EXHAUSTED (code 429): {error}", status="RESOURCE_EXHAUSTED", error_code=429,
+            code_kind="http", retryable=True, error_id="fixture"))
+        first_error = dict(state="DONE", step_type="error_message", step_index=1)
+        used = USAGE | {"output_tokens": 1}
+        for label, turns, usage, stderr, category, before_work in (
+                ("before work", 1, USAGE, diagnostic, "quota", True),
+                ("after activity", 1, used, diagnostic, "quota", False),
+                ("later turn", 3, used, diagnostic, "quota", False),
+                ("no evidence", 1, USAGE, "", "provider-error", False),
+                ("other text", 1, USAGE, diagnostic.replace("(code 429): Individual", "(code 429): Other"),
+                 "provider-error", False)):
+            result = dict(status="ERROR", response="", error=error, num_turns=turns, usage=usage, finished_reason="error")
+            with self.subTest(label), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                agy_result.final_message(events(steps=[first_error], result=result), 3, stderr, ROUTE["model"],
+                                         "/private/work", set(), {})
+            self.assertEqual((failure.exception.category, failure.exception.before_work), (category, before_work))
+
     def test_an_unknown_event_rules_out_a_pre_work_restart(self):
         """A stream the parser cannot fully read proves the CLI ran, so no restart skips the dirty-tree check."""
         detail = ("agent executor error: generating and executing: Error 429, Message: Test, "

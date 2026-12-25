@@ -11,7 +11,8 @@ from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, 
                               note_tool_issue, note_unknown_event, response_metadata, tool_failure_reason)
 
 
-_HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|status code)[: ]+(\d{3})\b", re.I)
+_HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|status code|\S+ answered HTTP)[: ]+(\d{3})\b",
+                   re.I)
 # Freehand 0.1.6 appends one trailing status line to every tool output, including empty replies.
 _EXIT_STATUS_LINE = re.compile(r"(?:\A|\r?\n)\[exit (\d+), [0-9]+(?:\.[0-9]+)?s\]\r?\n?\Z")
 _KNOWN_ACTIVITY = frozenset(("text", "thinking", "reasoning", "context_edit"))
@@ -27,14 +28,17 @@ def _strip_exit_status(output):
     return output[:match.start()], int(match[1])
 
 
-def _rejection(status, exit_code, summary, stderr):
-    codes = {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
+def _http_codes(summary, stderr):
+    return {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
+
+
+def _rejection(status, exit_code, codes):
     if status == "error" and exit_code == 2 and codes and codes <= {401, 403}:
         return "authentication"
     if status == "stopped_usage_limit" and exit_code == 1 and codes == {429}:
         return "quota"
     if status == "error" and exit_code == 1 and len(codes) == 1:
-        return HTTP_REJECTIONS.get(codes.pop())
+        return HTTP_REJECTIONS.get(next(iter(codes)))
     return None
 
 
@@ -296,22 +300,26 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 on_denied_report(summary)
             raise ProviderFailure("Freehand reported a denied or incomplete operation. Inspect effects", "denied",
                                   reason=tool_failure_reason(metadata))
-    if usage["model_calls"] != calls or usage["tool_calls"] != tools:
+    failed = bool(exit_code or status != "done")
+    # Freehand announces every model call but counts only answered ones, so a refused last call is not in usage.
+    if usage["model_calls"] not in ({calls, calls - 1} if failed else {calls}) or usage["tool_calls"] != tools:
         invalid("stream", "Freehand usage does not match the event stream", event=result)
-    if exit_code or status != "done":
+    if failed:
         if exit_code in (129, 130, 137, 143):
             raise ProviderFailure("Freehand was interrupted", "interrupted")
         # Fallback needs a clean rejection even when cost is only an estimate.
         cost = usage.get("cost_usd", 0)
         initial = (not tools and not activity and calls <= 1 and turn in (None, 1)
                    and not any(usage[key] for key in counters) and type(cost) in (int, float) and cost == 0)
-        category = _rejection(status, exit_code, summary, stderr)
+        codes = _http_codes(summary, stderr)
+        category = _rejection(status, exit_code, codes)
         if initial and category:
             raise ProviderFailure(f"Freehand rejected the initial request ({category})", category,
                                   stage="initial-rejection")
         if category == "authentication":
             raise ProviderFailure("Freehand authentication failed during the run", category)
-        raise ProviderFailure(f"Freehand failed (exit {exit_code})")
+        reason = "the provider answered HTTP " + ", ".join(map(str, sorted(codes))) if codes else None
+        raise ProviderFailure(f"Freehand failed ({reason + ', ' if reason else ''}exit {exit_code})", reason=reason)
     if not calls or not summary.strip() or result.get("error"):
         invalid("response", "incomplete Freehand response")
     try:
