@@ -942,8 +942,9 @@ SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 ### Base moves and fixes
 
 Run `workflow validate` again. In a managed worktree it merges a conflict-free
-base first: the parent branch for a subtask, the default branch for a parent
-task. In your own checkout, or on conflicts, merge the base yourself via
+base first: the parent branch for a subtask, and with local landing the default
+branch for a parent task. In GitHub mode the pull request decides whether a
+parent needs its base. In your own checkout, or on conflicts, merge the base yourself via
 [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work), then validate.
 When the tree matches Git's clean merge and neither side changed the same
 file, `review.carried` identifies the original round or user approval.
@@ -1454,7 +1455,7 @@ path. The preview can be unavailable when Git reports external attributes,
 custom merge settings, or missing objects. When the preview is clean,
 `workflow validate` merges the base into a clean managed worktree, names the
 merge in its result and validates the merged code. For a subtask the base is
-its parent branch. Commits reach your own checkout only when you merge them
+its parent branch; a parent task in GitHub mode is left alone. Commits reach your own checkout only when you merge them
 there. For conflicts or an unavailable preview, merge the base in the task
 worktree and follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work).
 After validation follow the [review decision](#base-moves-and-fixes) before

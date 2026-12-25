@@ -521,6 +521,15 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertRaisesRegex(AgentBoxError, "From a clean .*, merge .*, then run agent-box workflow validate"):
             self.dispatch("validate", sibling.id, "--", "true")
         self.assertEqual(gw.head_sha(sibling_root), before)
+        # The merge would replace an ignored file of the same name for good.
+        exclude = self.root / ".git/info/exclude"
+        exclude.write_text("first.txt\n")
+        (sibling_root / "first.txt").write_text("local settings\n")
+        with self.assertRaisesRegex(AgentBoxError, "overwritten by .*first.txt"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual((sibling_root / "first.txt").read_text(), "local settings\n")
+        (sibling_root / "first.txt").unlink()
+        exclude.write_text("")
         hook = self.root / ".git/hooks/pre-merge-commit"
         hook.parent.mkdir(exist_ok=True)
         hook.write_text("#!/bin/sh\nexit 1\n")
@@ -1084,6 +1093,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         parent_branch = gw.branch_name(self.parent)
         with self.assertRaisesRegex(AgentBoxError, r"have diverged.*Conflicting paths:.*ab-work step 2"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
+        with self.assertRaisesRegex(AgentBoxError, "Conflicting paths:"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual(gw.head_sha(sibling_root), sibling_head)
+        gw.require_clean(sibling_root)
         sibling_branch = gw.branch_name(sibling)
         ordinary = gw.base_change(sibling_root, sibling_branch, parent_branch, sibling_head, first_head, sibling.id)
         self.assertIn(f"From a clean {sibling_branch}, merge {parent_branch} and handle conflicts via ab-work step 2",

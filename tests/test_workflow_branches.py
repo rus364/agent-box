@@ -110,6 +110,13 @@ class ParentSubtaskBranchTests(unittest.TestCase):
                 with self.assertRaisesRegex(workflow.AgentBoxError, "tracked"):
                     workflow.begin(root, adapter, child, resume=False)
                 gw.git(root, "reset", "--hard")
+                # Evidence without a branch means the work is lost or elsewhere; a new branch would hide that.
+                gw.git(root, "switch", "ab/7-parent")
+                gw.git(root, "branch", "-D", "ab/8-child")
+                workflow.save_evidence(root, child, {"validation": {}})
+                with self.assertRaisesRegex(workflow.TrackerError, "already In progress.*--resume"):
+                    workflow.begin(root, adapter, child, resume=False)
+                self.assertEqual(gw.task_branches(root, "8"), [])
                 for task, reason in ((replace(child, assignees=["2"]), "assigned to another user"),
                                      (replace(child, state="In review"), "already In review")):
                     adapter.get.side_effect = {"7": parent, "8": task}.__getitem__

@@ -54,7 +54,7 @@ from .review_navigation import (
 )
 from .routing import SCOPED_PROVIDERS, applicable_windows, eligible_weights, reserve_excluded, select
 from .sessions import SESSION_MARKERS
-from .tracker.core import (START_STATES, TrackerError, check_claim, check_transition, claim, checkboxes, root_task,
+from .tracker.core import (START_STATES, TrackerError, check_claim, claim, checkboxes, root_task, start_path,
                            completion_reasons, blocking_reasons, ready_tasks)
 from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, compact_time, finite, usage_snapshot
@@ -3893,8 +3893,9 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
+        # Without a branch there is no work to continue, and a new one would hide that it is lost.
         continued = (not resume and task.state == "In progress" and task.assignees == [str(adapter.identity()["id"])]
-                     and not fresh_claim(task, current["branch"] if is_child else existing, read_evidence(root, task)))
+                     and bool(current["branch"] if is_child else existing))
         if continued and not worktree and (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id)):
             # New files here can be another session's unfinished work, which only --resume claims.
             if changes := gw.worktree_changes(root):
@@ -3930,7 +3931,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
         check_claim(task, str(adapter.identity()["id"]), adapter.get, resume,
                     resume_command="workflow begin", allow_claimed=claimed)
         if task.state in (*START_STATES, "In review"):
-            check_transition(adapter, task, "In progress")
+            start_path(adapter, task)
         if task_branch == branch:
             raise AgentBoxError("Subtask branch cannot be the parent branch")
         if current["branch"]:
@@ -6235,7 +6236,8 @@ def main(argv):
         print(json.dumps(payload, ensure_ascii=False))
         return 2
     except TrackerError as exc:
-        print(json.dumps({"error": str(exc), "category": exc.category, "retryable": exc.retryable}))
+        print(json.dumps({"error": "\n".join([str(exc), *getattr(exc, "__notes__", ())]), "category": exc.category,
+                          "retryable": exc.retryable}))
         return 2
     except (AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"error": "\n".join([str(exc), *getattr(exc, "__notes__", ())])}))

@@ -385,9 +385,11 @@ def merge_base(root, change):
     """Merge the exact previewed base commit into the exact previewed task head."""
     if current_branch(root) != change["branch"] or head_sha(root) != change["head"]:
         raise AgentBoxError("The task branch moved while its base was checked; retry the command")
+    # Git honors --no-overwrite-ignore only for fast-forwards; a real merge replaces ignored files silently.
+    check_switch_files(root, change["base_head"], change["base"])
     message = f"Merge branch '{change['base']}' into {change['branch']}"
     try:
-        git(root, "merge", "--no-ff", "--no-autostash", "--no-overwrite-ignore", "-m", message, change["base_head"], timeout=300)
+        git(root, "merge", "--no-ff", "--no-autostash", "-m", message, change["base_head"], timeout=300)
     except AgentBoxError as exc:
         # A rejecting hook leaves the staged merge behind; the caller required a clean checkout, so nothing else is lost.
         if (git_dir(root) / "MERGE_HEAD").exists():
@@ -1143,8 +1145,8 @@ def check_branch_start(root, branch, *, resume, existing_only=False, verified_he
     return local, remote
 
 
-def check_switch_files(root, target):
-    """Name files, ignored ones included, that git switch would refuse to overwrite, before anything is claimed."""
+def check_switch_files(root, target, source="the task branch"):
+    """Name files, ignored ones included, that taking the target's files would overwrite, before anything changes."""
     def names(*args):
         return [os.fsdecode(name) for name in git(root, *args, raw=True).split(b"\0") if name]
 
@@ -1164,7 +1166,7 @@ def check_switch_files(root, target):
                 blocked.update(names("ls-files", "--others", "-z", "--", f":(literal){name}")[:1])
     if blocked:
         shown = ", ".join(map(ascii, sorted(blocked)[:5])) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
-        raise AgentBoxError(f"Files in this checkout would be overwritten by the task branch: {shown}. "
+        raise AgentBoxError(f"Files in this checkout would be overwritten by {source}: {shown}. "
                             "Move them away and retry")
 
 

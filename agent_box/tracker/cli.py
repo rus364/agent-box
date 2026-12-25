@@ -22,7 +22,7 @@ from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
                    InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness, checklist_revision,
                    check_transition, checkboxes, claim, error_detail, evidence_fields, ready_tasks, root_task,
-                   set_checkboxes, sync_progress, task_context, write_batch)
+                   set_checkboxes, start_path, sync_progress, task_context, write_batch)
 from .registry import make_adapter
 
 
@@ -395,7 +395,7 @@ def claim_tasks(root, adapter, tasks, *, resume=False):
             user = str(adapter.identity()["id"])
             for task in by_id.values():
                 check_claim(task, user, adapter.get, resume)
-                check_transition(adapter, task, "In progress")
+                start_path(adapter, task)
         return write_batch(by_id, lambda task: claim(adapter, task.id, resume)[0])
 
 
