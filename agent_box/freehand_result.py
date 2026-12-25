@@ -313,13 +313,15 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                    and not any(usage[key] for key in counters) and type(cost) in (int, float) and cost == 0)
         codes = _http_codes(summary, stderr)
         category = _rejection(status, exit_code, codes)
+        # The status is the only trace of the refusal: scoped runs keep no stream.
+        answered = "the provider answered HTTP " + ", ".join(map(str, sorted(codes))) if codes else ""
+        detail = f": {answered}" if answered else ""
         if initial and category:
-            raise ProviderFailure(f"Freehand rejected the initial request ({category})", category,
-                                  stage="initial-rejection")
+            raise ProviderFailure(f"Freehand rejected the initial request ({category}){detail}", category,
+                                  stage="initial-rejection", reason=answered)
         if category == "authentication":
-            raise ProviderFailure("Freehand authentication failed during the run", category)
-        reason = "the provider answered HTTP " + ", ".join(map(str, sorted(codes))) if codes else None
-        raise ProviderFailure(f"Freehand failed ({reason + ', ' if reason else ''}exit {exit_code})", reason=reason)
+            raise ProviderFailure(f"Freehand authentication failed during the run{detail}", category, reason=answered)
+        raise ProviderFailure(f"Freehand failed (exit {exit_code}){detail}", reason=answered)
     if not calls or not summary.strip() or result.get("error"):
         invalid("response", "incomplete Freehand response")
     try:

@@ -1163,7 +1163,11 @@ for _ in range(500):
         for code, category in ((401, "authentication"), (429, "quota"), (503, "unavailable")):
             with self.subTest(code=code):
                 self.assertEqual((failure(code).category, failure(code).before_work), (category, True))
-                self.assertFalse(failure(code, calls=2, counted=1).before_work)
+                later = failure(code, calls=2, counted=1)
+                self.assertFalse(later.before_work)
+                for refused in (failure(code), later):
+                    self.assertIn(f"HTTP {code}", str(refused))
+                    self.assertIn(f"HTTP {code}", refused.reason)
         # Two missing calls, or one missing from an answer Freehand calls done, still contradict the stream.
         for mismatch in (failure(400, calls=2), failure(400, status="done", exit_code=0)):
             self.assertEqual((mismatch.category, mismatch.stage), ("invalid-report", "stream"))
