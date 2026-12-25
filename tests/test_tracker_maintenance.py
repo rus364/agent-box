@@ -16,7 +16,7 @@ from agent_box import git_workflow as gw, workflow_state
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker import cli, extensions, vikunja_api
-from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError, checkboxes
+from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError, checkboxes, checklist_revision
 from agent_box.tracker.vikunja import VikunjaAdapter
 from tracker_fixtures import NativeClient, NormalizationClient, board, task
 from workflow_fixtures import clone, origin_path, repository
@@ -207,6 +207,16 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual([path for path, _ in self.client.writes], ['/tasks/5'])
         undone = self.run_cli('check', '5', '1', '--revision', listing['revision'], '--undo')
         self.assertEqual([item['checked'] for item in checkboxes(undone.description)], [False, False, True])
+
+    def test_the_checklist_revision_covers_the_whole_requirement_and_nothing_else(self):
+        """A reworded detail can change what a ticked item claims; other parts of the task cannot."""
+        body = "## Goal\nText\n\n## Acceptance\n- [ ] first\n  wrapped detail\n  - nested case\n- [ ] second\n\n## Notes\nMore\n"
+        revision = checklist_revision(body)
+        for old, new in (("Text", "Other"), ("More", "Less"), ("- [ ] second", "- [x] second")):
+            self.assertEqual(checklist_revision(body.replace(old, new)), revision, new)
+        for old, new in (("wrapped detail", "another detail"), ("nested case", "harder case"), ("second", "third"),
+                         ("- [ ] second\n", "")):
+            self.assertNotEqual(checklist_revision(body.replace(old, new)), revision, new)
 
     def test_a_checklist_read_before_someone_else_edited_it_changes_nothing(self):
         """Without the item text quoted back, the revision is what proves the read is current."""

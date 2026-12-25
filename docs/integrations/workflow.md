@@ -941,10 +941,10 @@ SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
 ### Base moves and fixes
 
-Merge the base in the task worktree. Use the parent branch for a subtask and
-the current default branch for a parent task. Handle conflicts via
-[ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work).
-Run `agent-box workflow inspect TASK` and validate the resulting head.
+Run `workflow validate` again. In a managed worktree it merges a conflict-free
+base first: the parent branch for a subtask, the default branch for a parent
+task. In your own checkout, or on conflicts, merge the base yourself via
+[ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work), then validate.
 When the tree matches Git's clean merge and neither side changed the same
 file, `review.carried` identifies the original round or user approval.
 This includes threshold acceptance. No new round or attempt is needed.

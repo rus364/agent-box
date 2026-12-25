@@ -634,8 +634,12 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
 
 
 def checklist_revision(body: str) -> str:
-    """Identify the numbered items alone, so an unrelated edit or a ticked box does not make them stale."""
-    texts = [item["text"] for item in checkboxes(body)]
+    """Identify the numbered items with their details, so an unrelated edit or a ticked box does not make them stale."""
+    items = checkboxes(body)
+    ends = [item["offset"] for item in items[1:]] + [len(body)]
+    # Wrapped lines and nested bullets belong to the requirement; the next heading ends it.
+    texts = [[item["text"], re.split(r"^#{1,6}[ \t]", body[item["offset"] + len(item["line"]):end], maxsplit=1,
+                                     flags=re.MULTILINE)[0].strip()] for item, end in zip(items, ends)]
     return "checklist-" + hashlib.sha256(json.dumps(texts).encode()).hexdigest()[:16]
 
 

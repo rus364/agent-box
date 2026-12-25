@@ -55,7 +55,7 @@ the contract is kept and why.
 
 ## Writes
 
-- **No automatic retries.** Reads report network failures as `transport`. A
+- **No write retries.** Reads report a lasting network failure as `transport`. A
   lost write reply, gateway failure or invalid success response is
   `unknown-outcome` with `retryable: false`. Authentication and revision
   conflicts keep their categories. `retryable` describes the failed request;

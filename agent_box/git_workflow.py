@@ -389,7 +389,8 @@ def merge_base(root, change):
     try:
         git(root, "merge", "--no-ff", "--no-autostash", "--no-overwrite-ignore", "-m", message, change["base_head"], timeout=300)
     except AgentBoxError as exc:
-        if worktree_operation(root) == "merge":
+        # A rejecting hook leaves the staged merge behind; the caller required a clean checkout, so nothing else is lost.
+        if (git_dir(root) / "MERGE_HEAD").exists():
             git(root, "merge", "--abort")
         raise AgentBoxError(f"Could not merge {change['base']} into {change['branch']}; the branch is unchanged. {exc}") from None
     return {"base": change["base"], "base_head": change["base_head"], "head": head_sha(root)}
@@ -426,9 +427,9 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
     elif fetched_base:
         message += "Check live origin and reconcile the local base before reviewing the parent. Run " + recheck
     elif status == "clean":
-        message += f"Run agent-box workflow validate {task_id} -- {shlex.join(command) if command else 'COMMAND ARGS'}. "
-        message += (f"It merges {base} first. " if worktree is not None else
-                    f"In a managed task worktree it merges {base} first; elsewhere merge it from a clean {branch} yourself. ")
+        validate = f"agent-box workflow validate {task_id} -- {shlex.join(command) if command else 'COMMAND ARGS'}"
+        message += (f"Run {validate}. It merges {base} first. " if worktree is not None else
+                    f"From a clean {branch}, merge {base}, then run {validate}. ")
         message += f"Then follow the review requirement from agent-box workflow inspect {task_id}"
         message += f" and retry agent-box workflow finish {task_id}." if worktree is not None else "."
     elif worktree is not None:
