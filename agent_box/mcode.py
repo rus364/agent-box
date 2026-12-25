@@ -289,6 +289,11 @@ def auth_source_status(profile, *, protected_sources=(), reserved_destinations=(
         return None, f"cannot resolve profile directory ({detail})"
     if resolved_home.exists() and not resolved_home.is_dir():
         return None, "profile path is not a directory"
+    try:
+        if resolved_home.exists() and resolved_home.stat().st_uid != os.getuid():
+            return None, "profile directory is not owned by the current user"
+    except OSError as exc:
+        return None, f"cannot inspect profile directory ({exc.strerror or exc})"
     auth = resolved_home / "auth"
     try:
         if auth.is_symlink():
@@ -350,38 +355,12 @@ def _valid_region_preferences(raw):
             and prefs["regions"].get("prod") in ("en", "cn"))
 
 
-def _write_owned_file_at(dir_fd, name, data, mode=0o600):
-    """Atomically write a file strictly inside an already-opened directory fd."""
-    import contextlib
-    import secrets
-
-    for _ in range(16):
-        tmp_name = f".agent-box.tmp.{secrets.token_hex(8)}"
-        try:
-            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
-            break
-        except FileExistsError:
-            continue
-    else:
-        raise OSError("could not allocate temporary file")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        raise
-
-
 def sync_region_preferences(mcode_root, extra_profiles=()):
     """Copy validated host region preferences without overwriting a box-local choice."""
     import hashlib
     import json
     from . import paths
-    from .atomicio import read_owned_file
+    from .atomicio import read_owned_file, write_owned_file
     from .workflow_state import open_directory
 
     root = Path(mcode_root)
@@ -418,8 +397,8 @@ def sync_region_preferences(mcode_root, extra_profiles=()):
                         box_raw = read_owned_file(dest_fd, "mcode-region.json")
                         marker_raw = read_owned_file(dest_fd, REGION_SYNC_MARKER)
                         if box_raw is None:
-                            _write_owned_file_at(dest_fd, "mcode-region.json", host_raw, 0o600)
-                            _write_owned_file_at(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
+                            write_owned_file(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            write_owned_file(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
                             continue
                         box_digest = hashlib.sha256(box_raw).hexdigest()
                         if box_digest == host_digest:
@@ -430,8 +409,8 @@ def sync_region_preferences(mcode_root, extra_profiles=()):
                         except (ValueError, UnicodeError, RecursionError):
                             recorded = None
                         if recorded == box_digest:
-                            _write_owned_file_at(dest_fd, "mcode-region.json", host_raw, 0o600)
-                            _write_owned_file_at(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
+                            write_owned_file(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            write_owned_file(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
         except (OSError, ValueError, AgentBoxError):
             continue
 

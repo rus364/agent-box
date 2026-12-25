@@ -4219,21 +4219,35 @@ def balance_changes_opener(settings, path, models):
     return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
 
 
-def _workspace_mcode_region(mcode_state_root, profile):
-    """Read a validated region preference from the private workspace copy without following symlinks."""
-    from . import mcode
+def _workspace_mcode_file(mcode_state_root, profile, *names):
+    """Read a file from the private workspace profile without following links the box may have made."""
     from .atomicio import read_owned_file
 
-    try:
-        with (open_directory(Path(mcode_state_root)) as root_fd,
-              open_directory(profile, parent=root_fd) as profile_fd,
-              open_directory("preferences", parent=profile_fd) as prefs_fd):
-            raw = read_owned_file(prefs_fd, "mcode-region.json")
-    except (OSError, ValueError, AgentBoxError):
-        return None
-    if raw is None or not mcode._valid_region_preferences(raw):
-        return None
-    return json.loads(raw)["regions"]["prod"]
+    with contextlib.ExitStack() as opened:
+        directory = opened.enter_context(open_directory(Path(mcode_state_root)))
+        for name in (profile, *names[:-1]):
+            try:
+                directory = opened.enter_context(open_directory(name, parent=directory))
+            except FileNotFoundError:
+                return None
+        return read_owned_file(directory, names[-1])
+
+
+def _check_workspace_mcode_login(directory, env, mcode_state_root):
+    """Judge what the box will see: its own settings and region with the shared host ``auth/``."""
+    from . import mcode, mcode_account, paths, runtime
+
+    profile = paths.mcode_profile_name(directory)
+    if not profile:
+        raise AgentBoxError("The selected MiniMax directory is not a forwarded profile")
+    if mcode_account.billing_key(_workspace_mcode_file(mcode_state_root, profile, "config.yaml") or b"", env):
+        return
+    if runtime._mcode_auth_source(profile)[0] is None:
+        raise mcode_account.MissingProfiles(mcode.auth_unavailable_error(profile))
+    raw = _workspace_mcode_file(mcode_state_root, profile, "preferences", "mcode-region.json")
+    if not env.get("MAVIS_REGION") and raw is not None and mcode._valid_region_preferences(raw):
+        env = {**env, "MAVIS_REGION": json.loads(raw)["regions"]["prod"]}
+    mcode_account.login(directory, env, allow_expired=True)
 
 
 def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
@@ -4271,19 +4285,12 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
                 try:
                     env = mcode_account.configured_environment(config)
                     directory = mcode_account.profile_directory(env)
-                    raw, _ = read_shared_file(directory / "config.yaml")
-                    if not mcode_account.billing_key(raw or b"", env):
-                        try:
+                    if mcode_state_root is not None:
+                        _check_workspace_mcode_login(directory, env, mcode_state_root)
+                    else:
+                        raw, _ = read_shared_file(directory / "config.yaml")
+                        if not mcode_account.billing_key(raw or b"", env):
                             mcode_account.login(directory, env, allow_expired=True)
-                        except AgentBoxError:
-                            if mcode_state_root is None or mcode_account.selected_region(directory, env) is not None:
-                                raise
-                            # After a login inside the box, mcode-region.json exists only in the workspace copy.
-                            profile = paths.mcode_profile_name(directory)
-                            region = _workspace_mcode_region(mcode_state_root, profile) if profile else None
-                            if region is None:
-                                raise
-                            mcode_account.login(directory, {**env, "MAVIS_REGION": region}, allow_expired=True)
                 except mcode_account.MissingProfiles as exc:
                     reason = str(exc)
                     fix = ""
@@ -4320,7 +4327,9 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
                                 settings_doc = parsed
                     # Key billing ignores the OAuth login, whatever its sync reported.
                     if settings_doc.get("modelProvider") == "gemini":
-                        resolved_agy_status = "ok" if agy.native_api_key(config, os.environ, bundled=agy.in_managed_workspace()) else "api-key"
+                        # A host launch checks for the box, which gets the key only when it is forwarded.
+                        in_box = agy_state_root is not None or agy.in_managed_workspace()
+                        resolved_agy_status = "ok" if agy.native_api_key(config, os.environ, bundled=in_box) else "api-key"
                     elif agy_login_status is not None:
                         resolved_agy_status = agy_login_status
                     elif token_raw and agy.parse_login(token_raw) is not None:

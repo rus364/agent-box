@@ -1064,9 +1064,10 @@ def _requested_mcode_profiles(config: Config) -> tuple[str, ...]:
 
 def _mcode_auth_source(profile: str):
     source, reason = mcode.auth_source_status(profile)
-    if source is None or not (paths.mcode_profile_home(profile) / "auth").is_symlink():
+    home = paths.mcode_profile_home(profile)
+    if source is None or not (home.is_symlink() or (home / "auth").is_symlink()):
         return source, reason
-    # Only a symlink can point outside the profile, and collecting the boundaries slows every launch.
+    # Only a symlink can point elsewhere, and collecting the boundaries slows every launch.
     protected, destinations, _reservations, writable = _mount_boundary_policy(prune=False)
     return mcode.auth_source_status(
         profile,
@@ -4796,7 +4797,7 @@ def _runtime_main(
                 if missing_state:
                     details = [*missing_state, *([f"MiniMax profile {named_missing}"] if named_missing else [])]
                     message = (
-                        f"This box was created before automatic login forwarding ({', '.join(details)} missing). "
+                        f"This box lacks forwarded login mounts ({', '.join(details)}). "
                         f"Save active sessions, run `{stop}`, then relaunch with `{relaunch}`."
                     )
                 else:

@@ -173,6 +173,23 @@ class LoginForwardingTests(unittest.TestCase):
                 spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
                 self.assertNotIn(default_auth, spec.binds)
 
+        # A symlinked profile directory gets the same checks for its own auth/.
+        default_auth.unlink()
+        default_home.rename(self.root / "real-profile")
+        for target, expected in ((protected, "overlaps private host state"), (self.root / "real-profile", None)):
+            with self.subTest(profile=target):
+                default_home.unlink(missing_ok=True)
+                default_home.symlink_to(target, target_is_directory=True)
+                source, reason = runtime._mcode_auth_source("default")
+                self.assertEqual(source, None if expected else target.resolve() / "auth")
+                self.assertIn(expected or "None", str(reason))
+        default_home.unlink()
+        (self.root / "real-profile").rename(default_home)
+        with mock.patch.object(mcode.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(mcode.auth_source_status("default"),
+                             (None, "profile directory is not owned by the current user"))
+        default_auth.symlink_to(protected)
+
         # Wrong owner is rejected.
         default_auth.unlink()
         default_auth.symlink_to(outside, target_is_directory=True)
@@ -611,6 +628,14 @@ class LoginForwardingTests(unittest.TestCase):
             issues = workflow.candidate_preflight_issues(config, agy_state_root=keyed)
         self.assertEqual(issues[0]["reason"], agy.STATE_UNAVAILABLE)
 
+        # A key exported only on the host never reaches the box, so the launch must say so.
+        with mock.patch.dict(os.environ, {agy.API_KEY_ENV: "synthetic"}):
+            issue, = workflow.candidate_preflight_issues(config, agy_state_root=keyed)
+            self.assertIn(agy.API_KEY_REQUIRED, issue["reason"])
+            config._env_forward = (agy.API_KEY_ENV,)
+            self.assertEqual(workflow.candidate_preflight_issues(config, agy_state_root=keyed), [])
+            del config._env_forward
+
         # Host launch joining an old box (config._agy_state_mounted is False) gives the same reason.
         config._agy_state_mounted = False
         warnings = workflow.candidate_warnings(config, agy_login_status="locked", agy_state_root=self.root / "empty-agy")
@@ -657,6 +682,22 @@ class LoginForwardingTests(unittest.TestCase):
 
         self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
         self.assertTrue(workflow.candidate_preflight_issues(config))
+
+        # Only the box's own settings count: a host API key is not mounted, an unforwarded auth/ is unusable.
+        workspace_config = mcode_root / "default" / "config.yaml"
+        keyed = "minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: synthetic\n"
+        (store.parents[2]).rename(default_home / "saved-auth")
+        (default_home / "config.yaml").write_text(keyed)
+        self.assertEqual(workflow.candidate_preflight_issues(config), [])
+        self.assertTrue(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root))
+        workspace_config.write_text(keyed)
+        self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
+        workspace_config.unlink()
+        (default_home / "config.yaml").unlink()
+        (default_home / "saved-auth").rename(store.parents[2])
+        with mock.patch.object(runtime, "_mcode_auth_source", return_value=(None, "protected")):
+            issue, = workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root)
+        self.assertEqual(issue["reason"], mcode.auth_unavailable_error("default"))
 
         # Symlinked workspace preferences/ must not be trusted.
         sym_root = self.root / "ws-mcode-sym"

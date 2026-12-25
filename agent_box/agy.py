@@ -502,7 +502,7 @@ def sync_host_login(workspace_root, *, timeout=LOGIN_LOOKUP_TIMEOUT, environ=Non
     on the host. Removes
     an untouched copy only when the host lookup clearly reports it missing.
     """
-    from .atomicio import atomic_write_bytes, atomic_write_json, read_owned_file
+    from .atomicio import json_bytes, read_owned_file, write_owned_file
     from .workflow_state import open_directory
 
     dest = paths.agy_oauth_paths(Path(workspace_root))[0]
@@ -549,8 +549,10 @@ def sync_host_login(workspace_root, *, timeout=LOGIN_LOOKUP_TIMEOUT, environ=Non
 
     def write_login():
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write_bytes(dest, host_raw, 0o600)
-        atomic_write_json(marker, new_marker, 0o600)
+        # The box can replace this directory, so write through the opened one.
+        with open_directory(dest.parent) as dir_fd:
+            write_owned_file(dir_fd, dest.name, host_raw)
+            write_owned_file(dir_fd, marker.name, json_bytes(new_marker))
 
     if box_raw is None:
         write_login()

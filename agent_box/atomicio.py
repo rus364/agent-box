@@ -1,11 +1,13 @@
 """Small atomic file I/O helpers shared across the package."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import json
 import os
 import re
+import secrets
 import signal
 import stat
 import tempfile
@@ -38,6 +40,22 @@ def read_owned_file(directory, name):
         if len(data) > limit or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
             raise ValueError
         return data
+
+
+def write_owned_file(dir_fd, name, data, mode=0o600):
+    """Atomically write a file strictly inside an already-opened directory fd."""
+    tmp_name = f".agent-box.tmp.{secrets.token_hex(8)}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        raise
 
 
 def read_shared_file(path, *, allow_link=False, preserve_special=False):
