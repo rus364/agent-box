@@ -126,7 +126,7 @@ evidence says otherwise. Open checks still need evidence before claiming parity.
 | Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Verified a Global Token Plan on the host. Live device login, other regions and box billing remain open. |
 | Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed stream fixtures cover denied tools, model changes, incomplete turns, exit failures and authentication, quota and model errors. Live host arithmetic passed. Provider failures used synthetic responses. |
 | Bypass permissions in a box | `agents.claude.bypass_permissions` (`--dangerously-skip-permissions`) | `agents.codex.bypass_permissions` (`--dangerously-bypass-approvals-and-sandbox`) | Set `permissionMode: bypassPermissions` in the private workspace profile or use `/permission full` in the TUI. For `mcode exec`, pass `--permission full`. | Accepted for 0.8.8, which has no interactive CLI bypass flag. Tests cover profile isolation from host `~/.minimax` and headless flag passthrough. Real `mcode` 0.8.8 PTY TUI confirmed `permissionMode: bypassPermissions` opens in `Full access` (vs default `Auto`) and `/permission` opens the mode selector. [MiniMax permission modes](https://code.minimax.io/docs/cli/workflows.md#permissions-and-execution). |
-| Share a workspace | Join compatible box | Join compatible box | Start with `mcode` or `--mcode-state` | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
+| Share a workspace | Join compatible box | Join compatible box | Every new box mounts the profiles | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
 | Select credentials and proxy | Explicit grants | Explicit grants | Explicit grants by name | Synthetic keys and changed, cleared and inherited proxies checked in direct and tmux launches. Live cloud, k3s and registry operations remain open. |
 | Load [skills](skills.md) and instructions | Skill links, CLAUDE.md | Shared tree, AGENTS.md | Shared tree, temporary links for custom roots, AGENTS.md | Real requests contained the fixture skill and project guidance, including a relocated skills directory with Claude links disabled. |
 | [Set up a project](../configuration.md#set-up-a-project-with-an-agent) | Ask in the session | Same | Same | Shared skill discovery was checked with a fixture. Live setup conversations remain unverified. |
@@ -272,27 +272,31 @@ Run `agent-box usage mcode` to let MiniMax Code renew an expired file login.
 Use `mcode login` if sign-in is required. Managed runs never copy the
 refresh token. Only Token Plan contributes subscription reserve windows.
 [Named connections](external-providers.md#launch) use their own endpoint and key.
-If a built-in MiniMax role or fallback can run in a box, pass
-`--mcode-state` at the first launch when the coordinator is another CLI
-or MiniMax on a named connection. Neither mounts built-in profiles by
-default. A running box without the mount needs a stop and relaunch.
+Every new box mounts the built-in profiles with the host login, whichever CLI
+coordinates. An older box without the mount needs a stop and relaunch.
 
-A fresh profile and working directory isolate each role from live sessions,
-project MCP servers and project hooks. MiniMax uses the supplied scope tools
-to read project text and review evidence. Reviewers and sync can list commits
-and inspect patches. A reviewer can pass `entry` to `history` to read a
-file at the recorded review head even if the checkout changes.
+A fresh profile isolates each role from live sessions and from your own MCP
+servers and hooks. MiniMax Code does not start MCP servers or hooks found in
+the project, and MCP calls stay denied. Without `--write-path`, a managed MiniMax worker runs
+`mcode exec --cwd CHECKOUT --permission full` with ordinary file and command
+tools, keeps the user's real `HOME` and tool/Git environment, and isolates
+only its profile via `MINIMAX_DATA_DIR`. Child agents, skills, web, MCP,
+advisor and goal tools stay denied. With `--write-path`, or for scouts,
+reviewers and sync, the role starts in a private working directory and uses
+the supplied scope tools to read project text and review evidence. Reviewers
+and sync can list commits and inspect patches. A reviewer can pass `entry` to
+`history` to read a file at the recorded review head even if the checkout
+changes.
 Source reads preserve line endings. A reviewer that encounters invalid UTF-8
 or lacks permission to traverse or read an assigned path must explain the
 limitation and return `INCONCLUSIVE`.
-Only workers can edit, save, move or remove regular files. Prefer
-`edit_file(entry, old, new)` for small changes with one exact match.
-`save_file` cannot replace a non-empty file with empty text.
-A managed MiniMax worker needs `--write-path PATH` for each assigned file
-or subtree relative to the checkout. Without grants, MiniMax worker
-candidates are skipped before selection, including on a
-[managed retry](workflow.md#models-and-routing). Codex and Claude retain
-their usual tools and native routing. End a new directory with `/`. Other
+For scoped workers, only the granted paths can be edited, saved, moved or
+removed as regular files. Prefer `edit_file(entry, old, new)` for small
+changes with one exact match. `save_file` cannot replace a non-empty file
+with empty text. Pass `--write-path PATH` only to restrict a worker to
+specific files or subtrees; without grants, MiniMax stays in the configured
+worker order and runs with ordinary tools, while Codex and Claude can still
+run natively. End a new directory with `/`. Other
 new paths grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
 prevents rollback, inspect both paths and any `.agent-box-move-*`,
@@ -325,7 +329,7 @@ Only sync can use the tracker tool for reads, revision-checked description
 updates and journal comments. Writes require an open task in the bound
 project and, for parent scope, the assigned tree. Its text goes directly to tracker stdin. The
 coordinator runs validation and owns Git changes. Shell commands, native
-edits, child tasks and other tools are unavailable to these roles.
+edits, child tasks and other tools are unavailable to scoped roles.
 
 The runner checks the process exit, stream identity, tool calls, selected
 model, terminal turn and answer before accepting Markdown. Reviewers must

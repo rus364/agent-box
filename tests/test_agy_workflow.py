@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -46,31 +47,44 @@ class AntigravityResultTests(unittest.TestCase):
             self.assertFalse(failure.exception.before_work)
 
     def test_only_a_clean_early_error_can_precede_a_completed_success(self):
-        """A recovered CLI request still needs a complete turn and successful tools."""
+        """A recovered error step and informational steps allow completion; unrecovered or tool errors fail."""
         early_error = dict(step_type="error_message", step_index=1, state="DONE", duration_seconds=0)
         active = dict(step_type="agent_response", step_index=2, state="ACTIVE", text_delta="OK")
         done = dict(active, state="DONE", text_delta="\n", usage=USAGE | {"output_tokens": 1})
         tool = dict(step_type="tool", step_index=3, state="ACTIVE", tool_name="call_mcp_tool",
                     tool_info=dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="read_file",
                                                                           Arguments={})))
+        tool_done = dict(tool, state="DONE")
         terminal = dict(status="SUCCESS", response="OK\n", num_turns=1, usage=done["usage"])
 
         def read(steps, result=terminal, exit_code=0):
             return agy_result.final_message(events(steps=steps, result=result), exit_code, "", ROUTE["model"],
                                             "/private/work", {"read_file"}, {})
 
-        self.assertEqual(read([early_error, active, done]), b"OK\n")
         for label, steps in (
-            ("no response", [early_error]),
-            ("incomplete response", [early_error, active]),
-            ("wrong completion index", [early_error, active, dict(done, step_index=3)]),
+            ("early error", [early_error, active, done]),
             ("usage before recovery", [dict(early_error, usage=done["usage"]), active, done]),
             ("partial text before recovery", [dict(early_error, text_delta="partial"), active, done]),
-            ("error after activity", [active, early_error, done]),
+            ("error after response activity", [active, early_error, done]),
+            ("error after tool activity", [tool, tool_done, early_error, active, done]),
+            ("error step without a final state", [dict(early_error, state="ERROR"), active, done]),
+            ("unknown informational step", [dict(step_type="system_message", state="DONE", step_index=1),
+                                            dict(step_type="future_info", state="DONE"), active, done]),
+        ):
+            with self.subTest(recovered=label):
+                self.assertEqual(read(steps), b"OK\n")
+        for label, steps in (
+            ("no response", [early_error]),
+            ("error after last response", [active, done, early_error]),
+            ("open error after last response", [active, done, dict(early_error, state="ACTIVE")]),
+            ("incomplete response", [early_error, active]),
+            ("wrong completion index", [early_error, active, dict(done, step_index=3)]),
             ("response error", [early_error, dict(active, state="ERROR"), done]),
             ("unfinished tool", [early_error, tool, done]),
             ("failed tool", [early_error, dict(tool, state="ERROR"), done]),
             ("child", [early_error, dict(tool, step_type="subagent"), done]),
+            ("unknown step with tool_name", [dict(step_type="future_tool", state="DONE", tool_name="x"), active, done]),
+            ("unknown step with tool_info", [dict(step_type="future_tool", state="DONE", tool_info={}), active, done]),
         ):
             with self.subTest(label=label), self.assertRaises(provider_runner.ProviderFailure) as failure:
                 read(steps)
@@ -220,6 +234,19 @@ class AntigravityResultTests(unittest.TestCase):
                 with self.assertRaises(provider_runner.ProviderFailure) as failure:
                     agy_result.final_message(stream, 1, "", ROUTE["model"], "/private/work", set(), {})
                 self.assertEqual((failure.exception.category, failure.exception.before_work), (category, total == 0))
+
+    def test_system_message_steps_without_tool_metadata_are_ignored(self):
+        """PreInvocation hooks emit informational system_message steps; ones carrying tool fields still fail."""
+        system = dict(step_type="system_message", step_index=1, state="DONE", text_delta="notice")
+        answer = dict(step_type="agent_response", step_index=2, state="DONE")
+        stream = events(steps=[system, answer], result=dict(status="SUCCESS", response="done", num_turns=1))
+        self.assertEqual(agy_result.final_message(stream, 0, "", ROUTE["model"], "/private/work", set(), {}), b"done")
+        for extra in ({"tool_name": "call_mcp_tool"}, {"tool_info": {}}):
+            with self.subTest(extra=extra):
+                bad = events(steps=[dict(system, **extra), answer],
+                             result=dict(status="SUCCESS", response="done", num_turns=1))
+                with self.assertRaisesRegex(provider_runner.ProviderFailure, "unrecognized Antigravity step"):
+                    agy_result.final_message(bad, 0, "", ROUTE["model"], "/private/work", set(), {})
 
 
 FAKE_AGY = r'''
@@ -570,3 +597,109 @@ class AntigravityManagedTests(unittest.TestCase):
             reply = workflow.execute(config, selected, "reviewer", self.repo, "review")
             self.assertEqual(reply["route"]["provider"], "claude")
             self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
+
+    def test_ordinary_worker_runs_in_checkout_with_tool_env_and_denies_delegation(self):
+        """Without --write-path, agy workers mirror real-home entries except .gemini and keep tool env."""
+        config = agy_config()
+        route = dict(ROUTE, model="actor", api_provider="lab")
+        real_home = self.base / "real-home"
+        real_home.mkdir()
+        (real_home / ".cargo").mkdir()
+        (real_home / ".config").mkdir()
+        (real_home / "work").mkdir()
+        (real_home / ".gitconfig").write_text("[user]\nname = Test\n")
+        (real_home / "dotlink").symlink_to(real_home / ".gitconfig")
+        real_gemini = real_home / ".gemini"
+        real_gemini.mkdir()
+        (real_gemini / "sentinel").write_text("private-real-gemini")
+        private = self.base / "private"
+        private.mkdir()
+        original = {
+            "PATH": str(self.base) + os.pathsep + os.defpath,
+            "CARGO_HOME": str(self.base / "cargo"),
+            "MISE_DATA_DIR": str(self.base / "mise"),
+            "UV_CACHE_DIR": str(self.base / "uv"),
+            "FOO_TOOL_HOME": str(self.base / "foo"),
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GOOGLE_API_KEY": "ambient-secret",
+            "DBUS_SESSION_BUS_ADDRESS": "ambient-dbus",
+            "ANTIGRAVITY_CONVERSATION_ID": "parent",
+            "REQUEST_METHOD": "GET",
+            "MCODE_TOKEN": "other-provider",
+        }
+        redactions = set()
+        with patch.object(paths, "HOST_HOME", real_home):
+            command, env, cwd, model, allowed, failed = agy_launch.managed(
+                route, "worker", config, private, original, self.repo, (), redactions=redactions)
+        self.assertEqual(cwd, self.repo)
+        self.assertIsNone(allowed)
+        self.assertIsNone(failed)
+        self.assertNotIn("--agent", command)
+        self.assertEqual(env["HOME"], str(private))
+        for name in (".cargo", ".config", "work", ".gitconfig", "dotlink"):
+            linked = private / name
+            self.assertTrue(linked.is_symlink(), f"{name} should be symlinked")
+            self.assertEqual(Path(os.readlink(linked)), real_home / name)
+        profile = private / paths.CONTAINER_AGY_ROOT.name
+        self.assertTrue(profile.is_dir())
+        self.assertFalse(profile.is_symlink())
+        self.assertFalse((profile / "sentinel").exists())
+        self.assertEqual(env["PATH"], str(self.base) + os.pathsep + os.defpath)
+        self.assertEqual(env["CARGO_HOME"], str(self.base / "cargo"))
+        self.assertEqual(env["MISE_DATA_DIR"], str(self.base / "mise"))
+        self.assertEqual(env["UV_CACHE_DIR"], str(self.base / "uv"))
+        self.assertEqual(env["FOO_TOOL_HOME"], str(self.base / "foo"))
+        self.assertEqual(env["GIT_AUTHOR_NAME"], "Test Author")
+        for stripped in ("GOOGLE_API_KEY", "DBUS_SESSION_BUS_ADDRESS", "ANTIGRAVITY_CONVERSATION_ID",
+                         "REQUEST_METHOD", "MCODE_TOKEN"):
+            self.assertNotIn(stripped, env)
+        # agy starts its command shell with umask 0. New project files must keep the user's mask.
+        shell = subprocess.run([env["SHELL"], "-c", "umask; echo ${BASH_ENV:-unset}; bash -c umask"],
+                               env=env, umask=0, text=True, capture_output=True, check=True).stdout.split()
+        current = os.umask(0o022)
+        os.umask(current)
+        self.assertEqual([int(shell[0], 8), shell[1], int(shell[2], 8)], [current, "unset", current])
+        self.assertIn("private-agy-key", redactions)
+        permissions = json.loads(paths.agy_settings_path(profile).read_text())["permissions"]
+        self.assertEqual(permissions["allow"], ["command(*)", "read_file(*)", "write_file(*)"])
+        for blocked in ("invoke_subagent(*)", "swarm(*)", "run_workflow(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
+            self.assertIn(blocked, permissions["deny"])
+        self.assertEqual(json.loads(paths.agy_mcp_path(profile).read_text()), {"mcpServers": {}})
+        self.assertFalse((paths.agy_config_dir(profile) / "agents/scope.md").exists())
+        # The wrap-up notice must reach a worker with ordinary tools too.
+        self.assertIn("PreInvocation", json.loads(paths.agy_hooks_path(profile).read_text())["agent-box-time"])
+
+    def test_ordinary_worker_stream_accepts_no_scope_agent_and_blocks_delegation_or_mcp(self):
+        """Ordinary Antigravity workers run tools without --agent scope and still fail on child or MCP calls."""
+        def stream_for(steps, result=None):
+            frames = [dict(event="init", conversation_id="turn", init=dict(model=ROUTE["model"], cwd=str(self.repo))),
+                      dict(event="step_update", step_update=dict(conversation_id="turn", step_type="user_input", state="DONE"))]
+            frames.extend(dict(event="step_update", step_update=dict(conversation_id="turn", **step)) for step in steps)
+            frames.append(dict(event="result", result=dict(result or {}, conversation_id="turn")))
+            return io.BytesIO("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+
+        valid = dict(status="SUCCESS", response="Done\n", num_turns=1, usage=USAGE | {"total_tokens": 9})
+        steps = [
+            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="run_command"),
+            dict(step_type="tool", state="ERROR", step_index=1, tool_name="run_command"),
+            dict(step_type="tool", state="ACTIVE", step_index=2, tool_name="edit_file"),
+            dict(step_type="tool", state="DONE", step_index=2, tool_name="edit_file"),
+            dict(step_type="agent_response", state="DONE", step_index=3, text_delta="Done\n"),
+        ]
+        meta = {}
+        self.assertEqual(agy_result.final_message(stream_for(steps, valid), 0, "", ROUTE["model"],
+                                                  self.repo, None, meta, ordinary=True), b"Done\n")
+        self.assertEqual(meta["usage"]["total_tokens"], 9)
+        self.assertIn({"category": "operation_failed"}, meta["provider_tool_issues"])
+        for forbidden in (
+            dict(step_type="subagent", state="ERROR", step_index=1, tool_name="invoke_subagent"),
+            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="invoke_subagent"),
+            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="call_mcp_tool"),
+            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="mcp__other__tool"),
+            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="run_command"),
+        ):
+            with self.subTest(forbidden=forbidden), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                agy_result.final_message(stream_for([forbidden], valid), 0, "", ROUTE["model"],
+                                         self.repo, None, {}, ordinary=True)
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertFalse(caught.exception.before_work)

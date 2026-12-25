@@ -14,6 +14,20 @@ from workflow_fixtures import repository
 
 
 class RecordedSourceTests(unittest.TestCase):
+    def test_uses_scope_follows_worker_grants_and_keeps_other_roles_scoped(self):
+        """Only granted workers and Freehand stay scoped for workers; other roles stay scoped for SCOPED_PROVIDERS."""
+        for provider in ("codex", "claude", "agy", "mcode"):
+            self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker"))
+            self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker", {"writes": []}))
+            self.assertTrue(role_tools.uses_scope({"provider": provider}, "worker", {"writes": ["src/"]}))
+            self.assertTrue(role_tools.uses_scope({"provider": provider, "scope_required": True}, "worker"))
+        self.assertTrue(role_tools.uses_scope({"provider": "freehand"}, "worker"))
+        for provider in ("agy", "mcode", "freehand"):
+            for role in ("scout", "reviewer", "sync"):
+                self.assertTrue(role_tools.uses_scope({"provider": provider}, role))
+        self.assertTrue(role_tools.uses_scope({"provider": "claude"}, "sync"))
+        self.assertTrue(role_tools.uses_scope({"provider": "codex"}, "reviewer", {"required_reads": {}}))
+        self.assertFalse(role_tools.uses_scope({"provider": "codex"}, "reviewer"))
     @staticmethod
     def calls(root, failed, role, calls, **assignment):
         config = dict(role=role, root=str(root), paths=[], failed=str(failed), protected=[], assignment=assignment)
@@ -589,3 +603,53 @@ class RecordedSourceTests(unittest.TestCase):
                         # A history entry with the same spelling must not fail a managed review either.
                         self.assertEqual(role_tools.history(checkout, {"entry": entry}, review_head="0" * 40),
                                          role_tools.OTHER_WORKTREE_HINT)
+
+    def test_worker_scope_notice_appends_once_and_updates_freehand_receipt(self):
+        """Scoped workers without a hook receive the wrap-up notice once and keep a matching Freehand receipt."""
+        import time
+        from agent_box import freehand_result
+
+        with tempfile.TemporaryDirectory() as temp:
+            private = Path(temp) / "private"
+            private.mkdir(mode=0o700)
+            root = Path(temp) / "repo"
+            root.mkdir()
+            (root / "a.txt").write_text("hello\n")
+            notice_state = private / "timeout-notice.json"
+            sent = private / "timeout-notice.sent"
+            now = time.monotonic()
+            notice_state.write_text(json.dumps({
+                "notice_at": now - 1, "deadline": now + 120, "sent_path": str(sent),
+            }))
+            failed = private / "tool-failed"
+            worker_cfg = dict(role="worker", root=str(root), paths=[], failed=str(failed),
+                              protected=[], evidence_protected=[], freehand=True,
+                              timeout_notice=str(notice_state), assignment={"writes": ["a.txt"]})
+            calls = [
+                ("inspect_path", {"entry": "a.txt"}),
+                ("save_file", {"entry": "a.txt", "text": "updated\n"}),
+            ]
+            replies = self.serve(worker_cfg, calls)
+            self.assertIn("Time limit notice:", replies[0]["content"][0]["text"])
+            self.assertNotIn("Time limit notice:", replies[1]["content"][0]["text"])
+            self.assertTrue(sent.exists())
+
+            receipts = (private / "freehand-replies").read_bytes()
+            lines = receipts.splitlines()
+            self.assertEqual(len(lines), 2)
+            first_receipt = json.loads(lines[0])
+            self.assertIn("Time limit notice:", first_receipt[1])
+            self.assertIsNone(json.loads(lines[1])[1])
+            self.assertTrue(freehand_result._confirmed(
+                io.BytesIO(lines[0] + b"\n"), *calls[0], replies[0]["content"][0]["text"]))
+            self.assertFalse(freehand_result._confirmed(
+                io.BytesIO(lines[0] + b"\n"), *calls[0], "1\thello\n"))
+
+            scout_sent = private / "scout-notice.sent"
+            notice_state.write_text(json.dumps({
+                "notice_at": now - 1, "deadline": now + 120, "sent_path": str(scout_sent),
+            }))
+            scout_cfg = dict(worker_cfg, role="scout")
+            scout_reply, = self.serve(scout_cfg, [("inspect_path", {"entry": "a.txt"})])
+            self.assertNotIn("Time limit notice:", scout_reply["content"][0]["text"])
+            self.assertFalse(scout_sent.exists())

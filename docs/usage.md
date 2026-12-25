@@ -93,7 +93,7 @@ agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
 ```
 
 On the host, `agent-box --host mcode` uses your installed CLI and its native
-account. From `agent-box --mcode-state shell`, the same command uses the current box's CLI
+account. From `agent-box shell`, the same command uses the current box's CLI
 and workspace profiles. A nested `agent-box --host mcode` keeps its parent
 profile unless you select another with `--profile`. An explicitly supplied
 data directory still takes precedence. Use `--env MCODE_PROVIDER_API_KEY` to forward an
@@ -546,7 +546,7 @@ demand, after expiry or HTTP 401 and at most once per call.
 
 MiniMax usage reads the selected profile's unexpired file login. On the host
 it uses the native account. For a workspace account, run the same command
-inside `agent-box --mcode-state shell`. Set `MINIMAX_PROFILE` for a named
+inside `agent-box shell`. Set `MINIMAX_PROFILE` for a named
 profile or `MINIMAX_DATA_DIR` for a custom directory. No extra mount is
 added. The command requests five-hour and weekly plan limits from the
 login region. An unlimited window shows ∞. The cache is separate for each
@@ -562,7 +562,7 @@ or revoked, run `mcode login` in the same profile. Check `fresh` and `error`
 in JSON.
 
 Antigravity usage reads the native Google OAuth subscription through
-`agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
+`agy usage --json`. Run it in a box for that workspace’s
 account. Live usage and its login checks use the same agent proxy settings
 as a regular launch, including a workspace shell’s proxy handoff.
 Plain and JSON output identify Gemini and third-party pools when

@@ -5,6 +5,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import hashlib
 import html
 import io
 import json
@@ -12,11 +13,13 @@ import math
 import os
 import re
 import select
+import shlex
 import signal
 import socket
 import stat
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,7 +30,7 @@ from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
 
 from . import pidfd
-from .atomicio import atomic_write_json
+from .atomicio import atomic_write_bytes, atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
 from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets,
@@ -35,6 +38,7 @@ from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, 
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome, recovery_path
 from .sessions import SESSION_ENV
+from .timeout_notice import format_limit, worker_wrap_up_notice
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
 
@@ -49,6 +53,230 @@ STREAM_LIMIT = 8 * 1024 * 1024
 CAPTURE_LIMIT = 128 * 1024 * 1024
 SYNC_EXECUTOR_ENV = "AGENT_BOX_SYNC_EXECUTOR"
 CLAUDE_NATIVE_OVERRIDE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_EFFORT_LEVEL")
+NOTICE_LEAD_SECONDS = 600
+
+
+def timeout_notice_lead(timeout):
+    """Warn ten minutes before the hard limit, or one sixth of the limit when shorter."""
+    return min(NOTICE_LEAD_SECONDS, timeout / 6)
+
+
+def timeout_notice_delay(timeout):
+    """Seconds after launch when a managed worker receives its wrap-up notice."""
+    return max(0.0, timeout - timeout_notice_lead(timeout))
+
+
+def worker_time_limit_note(timeout_seconds):
+    """State the run limit and required final report for managed workers."""
+    return (f"Run time limit: {format_limit(timeout_seconds)}. Before the limit ends, finish with a final "
+            "report listing finished work, remaining work and checks not run.")
+
+
+def timeout_error_message(timeout, *, role="worker"):
+    """Name the elapsed limit, setting, menu path and kept checkout edits."""
+    tail = ("Any file changes were kept in the checkout."
+            if role == "worker" else "Inspect work before retrying.")
+    return (f"Timed out after {format_limit(timeout)}. "
+            "Adjust workflow.timeout_seconds (agent-box config > Workflow > Delegation). "
+            + tail)
+
+
+def timeout_notice_command(private, root, fmt):
+    """Build an isolated hook command, freezing the script out of an editable checkout."""
+    import agent_box
+    hook_script = Path(agent_box.__path__[0]) / "timeout_notice.py"
+    if hook_script.parent.is_relative_to(Path(root).resolve()):
+        frozen_hook = private / "timeout_notice.py"
+        atomic_write_bytes(frozen_hook, hook_script.read_bytes(), 0o400)
+        hook_script = frozen_hook
+    notice_state = private / "timeout-notice.json"
+    return shlex.join([sys.executable, "-B", "-I", "-S", "-X", "utf8",
+                       str(hook_script), str(notice_state), fmt]), notice_state
+
+
+def codex_hook_trust_hash(hook_command):
+    """Codex 0.180.0 trusts a session-flag hook by the SHA-256 of its compact sorted JSON."""
+    payload = json.dumps(
+        {
+            "event_name": "post_tool_use",
+            "hooks": [{"async": False, "command": hook_command, "timeout": 600, "type": "command"}],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def write_time_notice_hook(provider, role, profile, private, root):
+    """Write a private-profile wrap-up hook for a managed worker."""
+    if role != "worker":
+        return None
+    if provider == "mcode":
+        hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
+        atomic_write_json(profile / "hooks.json", {
+            "enabled": True,
+            "hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": hook_command, "timeout": 5},
+            ]}]},
+        }, 0o600)
+        return notice_state
+    if provider == "agy":
+        from .paths import agy_hooks_path
+        hook_command, notice_state = timeout_notice_command(private, root, "pre_invocation")
+        atomic_write_json(agy_hooks_path(profile), {
+            "agent-box-time": {"enabled": True, "PreInvocation": [
+                {"type": "command", "command": hook_command},
+            ]},
+        }, 0o600)
+        return notice_state
+    return None
+
+
+def _claude_user_message(text):
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False) + "\n"
+
+
+class _ClaudeResultScanner:
+    """Incrementally scan a growing stdout file via pread without moving its offset."""
+
+    def __init__(self, fd, limit):
+        self.fd = fd
+        self.limit = limit
+        self.offset = 0
+        self.pending = bytearray()
+        self.skipping = False
+        self.found = False
+
+    def poll(self):
+        if self.found:
+            return True
+        while True:
+            try:
+                chunk = os.pread(self.fd, 65536, self.offset)
+            except OSError:
+                return self.found
+            if not chunk:
+                return self.found
+            self.offset += len(chunk)
+            while chunk:
+                newline = chunk.find(b"\n")
+                if newline < 0:
+                    if not self.skipping:
+                        if len(self.pending) + len(chunk) <= self.limit:
+                            self.pending.extend(chunk)
+                        else:
+                            self.pending.clear()
+                            self.skipping = True
+                    break
+                part, chunk = chunk[:newline], chunk[newline + 1:]
+                if self.skipping:
+                    self.skipping = False
+                    continue
+                if len(self.pending) + len(part) <= self.limit:
+                    self.pending.extend(part)
+                    if b'"result"' in self.pending:
+                        try:
+                            event = json.loads(self.pending)
+                        except (ValueError, UnicodeError, RecursionError):
+                            event = None
+                        if isinstance(event, dict) and event.get("type") == "result":
+                            self.pending.clear()
+                            self.found = True
+                            return True
+                self.pending.clear()
+
+
+def _claude_stream_communicate(process, stdout, prompt, timeout):
+    """Stream the prompt and one wrap-up notice to a Claude worker, closing stdin after result."""
+    started = time.monotonic()
+    deadline = started + timeout
+    notice_at = started + timeout_notice_delay(timeout)
+    notice_sent = False
+    stdin = process.stdin
+    stdin_fd = stdin.fileno()
+    stdin_open = True
+    outbound = bytearray(_claude_user_message(prompt).encode("utf-8"))
+    outbound_pos = 0
+    scanner = _ClaudeResultScanner(stdout.fileno(), 6 * RESPONSE_LIMIT + 4096)
+
+    def close_stdin():
+        nonlocal stdin_open
+        if stdin_open:
+            stdin_open = False
+            with contextlib.suppress(OSError):
+                stdin.close()
+
+    def queue_notice(now):
+        nonlocal notice_sent
+        notice_sent = True
+        outbound.extend(_claude_user_message(worker_wrap_up_notice(deadline - now)).encode("utf-8"))
+
+    def flush_outbound():
+        nonlocal outbound_pos
+        while stdin_open and outbound_pos < len(outbound):
+            try:
+                written = os.write(stdin_fd, memoryview(outbound)[outbound_pos:])
+            except BlockingIOError:
+                return
+            except OSError:
+                # Child closed stdin before exit; keep waiting for its exit status.
+                close_stdin()
+                return
+            if not written:
+                close_stdin()
+                return
+            outbound_pos += written
+        if outbound_pos == len(outbound):
+            outbound.clear()
+            outbound_pos = 0
+
+    try:
+        os.set_blocking(stdin_fd, False)
+        while True:
+            now = time.monotonic()
+            if process.poll() is not None:
+                return
+            if scanner.poll():
+                close_stdin()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutExpired(process.args, timeout)
+                process.wait(timeout=remaining)
+                return
+            if stdin_open and not notice_sent and now >= notice_at:
+                queue_notice(now)
+            if stdin_open and outbound:
+                flush_outbound()
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutExpired(process.args, timeout)
+            wait = min(0.05, deadline - now)
+            if stdin_open and not notice_sent and notice_at > now:
+                wait = min(wait, notice_at - now)
+            if stdin_open and outbound:
+                poll = select.poll()
+                poll.register(stdin_fd, select.POLLOUT)
+                poll.poll(max(1, int(wait * 1000)))
+            else:
+                time.sleep(wait)
+    finally:
+        close_stdin()
+
+
+def claude_stream_result(stream):
+    """Extract the final result event from a Claude stream-json capture."""
+    result = None
+    # A UTF-8 byte in the answer can occupy up to six bytes in the JSON string.
+    for event in json_events(stream, 6 * RESPONSE_LIMIT + 4096):
+        if event.get("type") == "result":
+            result = event
+    if result is None:
+        return b""
+    try:
+        return json.dumps(result, ensure_ascii=False).encode("utf-8")
+    except (ValueError, TypeError, RecursionError, UnicodeEncodeError):
+        return b""
 
 
 def require_sync_coordinator():
@@ -101,13 +329,16 @@ def _managed_signals():
             if communicating:
                 raise Interrupted(signum)
 
-    def communicate(process, prompt, timeout):
+    def communicate(process, prompt, timeout, *, stream_stdout=None):
         nonlocal communicating
         try:
             communicating = True
             if pending:
                 raise Interrupted
-            process.communicate(prompt, timeout=timeout)
+            if stream_stdout is not None:
+                _claude_stream_communicate(process, stream_stdout, prompt, timeout)
+            else:
+                process.communicate(prompt, timeout=timeout)
         finally:
             communicating = False
 
@@ -1014,8 +1245,7 @@ def check_settings(route):
         if route["effort"] not in (agy.EXTERNAL_EFFORTS if external else agy.EFFORTS):
             raise ProviderFailure("Unsupported Antigravity effort", "unsupported")
         if route.get("mode") not in (None, "default"):
-            raise ProviderFailure("Managed Antigravity requires the scoped agent and does not support --mode",
-                                  "unsupported")
+            raise ProviderFailure("Managed Antigravity does not support --mode", "unsupported")
     from .speed import configuration_error
     error = configuration_error(route["provider"], route)
     if error:
@@ -1148,7 +1378,9 @@ def build_command(route, role, root, result_path, read_paths=()):
     if not scoped:
         for path in read_paths:
             command += ["--add-dir", str(path)]
-    command += ["--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+    output_flags = (["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+                    if role == "worker" else ["--output-format", "json"])
+    command += [*output_flags, "--no-session-persistence", "--strict-mcp-config",
                 "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk"]
     if scoped:
         # Safe mode hides even an explicitly granted MCP server. No built-in
@@ -1764,6 +1996,12 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
         scoped = role_tools.uses_scope(route, role)
         scope_tools = role_tools.names(role) if scoped else None
         compact_stdout = scoped and role == "worker" and route["provider"] == "codex"
+        claude_stream = route["provider"] == "claude" and role == "worker"
+        codex_notice = route["provider"] == "codex" and role == "worker"
+        mcode_notice = mini and role == "worker"
+        agy_notice = antigravity and role == "worker"
+        scope_notice = scoped and role == "worker" and not (codex_notice or mcode_notice or agy_notice or claude_stream)
+        notice_state = None
         listener = None
         assignment = route.get("assignment", {})
         summary = role == "scout" and assignment.get("pages_only")
@@ -1786,8 +2024,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
-            if scoped or key and route.get("api_provider"):
-                # Do not start a scoped CLI in a caller-selected project.
+            if scoped or private_profile or key and route.get("api_provider"):
+                # Do not start a scoped or private-profile CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
             if scoped and work_fds:
                 listener = temporary.enter_context(role_tools.work_socket(private, listen=True))
@@ -1795,6 +2033,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if scoped and summary:
                 root, = read_paths
                 read_paths = ()
+            if scope_notice:
+                notice_state = private / "timeout-notice.json"
+                route = dict(route, timeout_notice=str(notice_state))
+            if mcode_notice or agy_notice:
+                notice_state = private / "timeout-notice.json"
             if scoped and not private_profile:
                 cwd = private / "work"
                 cwd.mkdir(mode=0o700)
@@ -1835,9 +2078,19 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names)
+            if codex_notice:
+                hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
+                # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.
+                # If Codex changes its hash rule, this hook simply stays silent.
+                command[-1:-1] = [
+                    "-c", 'hooks.PostToolUse=[{hooks=[{type="command",command='
+                    + toml_string(hook_command) + '}]}]',
+                    "-c", 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash='
+                    + toml_string(codex_hook_trust_hash(hook_command)) + '}}',
+                ]
             if not private_profile:
                 env = managed_environment(env)
-            if not (antigravity or freehand):
+            if not (freehand or (antigravity and scoped)):
                 env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:
                 env.pop(name, None)
@@ -1873,13 +2126,14 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             issues = {}
             with contextlib.suppress(ProviderFailure):
                 if mini:
-                    final_message(stream, 1, expected, allowed, issues, diagnostics_only=True)
+                    final_message(stream, 1, expected, allowed, issues, diagnostics_only=True, ordinary=not scoped)
                 else:
-                    final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True)
+                    final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True,
+                                  **({"ordinary": not scoped} if antigravity else {}))
             return issues.get("provider_tool_issues", [])
 
         recovery = None
-        stream_diagnostics = scoped and private_profile
+        stream_diagnostics = private_profile
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
@@ -1925,6 +2179,13 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             try:
                                 # The CLI can be waiting for a model before it starts
                                 # any tool server, even after the launcher dies.
+                                if notice_state is not None:
+                                    now = time.monotonic()
+                                    atomic_write_json(notice_state, {
+                                        "notice_at": now + timeout_notice_delay(timeout),
+                                        "deadline": now + timeout,
+                                        "sent_path": str(private / "timeout-notice.sent"),
+                                    }, 0o600)
                                 process = subprocess.Popen(
                                     command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=provider_stdout,
                                     stderr=stderr, text=True, encoding="utf-8", start_new_session=True, pass_fds=work_fds)
@@ -1939,7 +2200,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                     check_stdout=check_stdout, checkpoint=checkpoint, supervised=freehand):
                                 if role == "worker" and work_fds:
                                     note_work_child(process.pid)
-                                communicate(process, prompt, timeout)
+                                communicate(process, prompt, timeout, stream_stdout=stdout if claude_stream else None)
                                 if scoped and reading is not None and not process.returncode:
                                     _finish_delivery(private)
                         # A fast exit can precede the first sample. Include
@@ -1948,7 +2209,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         stderr.flush()
                         _check_captures(stdout, stderr, result)
                     except TimeoutExpired:
-                        raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
+                        raise ProviderFailure(timeout_error_message(timeout, role=role), "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
                     finally:
@@ -2013,12 +2274,14 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if mini:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
-                                           on_denied_report=checkpoint_report, write_possible=write_possible)
+                                           on_denied_report=checkpoint_report, write_possible=write_possible,
+                                           ordinary=not scoped)
                 elif antigravity or freehand:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
                                            metadata, on_denied_report=checkpoint_report,
-                                           **({"write_possible": write_possible} if antigravity else {}))
+                                           **({"write_possible": write_possible, "ordinary": not scoped}
+                                              if antigravity else {}))
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -2028,6 +2291,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         output = stream.read(RESPONSE_LIMIT + 1)
                 elif route["provider"] == "codex" and not process.returncode:
                     invalid("response", "Codex wrote no final message")
+                elif claude_stream:
+                    metadata["response_source"] = "stdout.result"
+                    output = claude_stream_result(stdout.buffer)
                 else:
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
@@ -2141,7 +2407,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if scoped and not parsed:
+                if (scoped or stream_diagnostics) and not parsed:
                     # A timeout or interruption can leave tool events without a validated response.
                     issues = saved_issues
                     with contextlib.suppress(OSError, UnicodeError):
@@ -2150,11 +2416,16 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             issues = stream_tool_issues(stdout.buffer)
                         elif route["provider"] == "codex" and counters is None and 0 < size <= CAPTURE_LIMIT:
                             issues = codex_usage(stdout.buffer, scope_tools=scope_tools).get("provider_tool_issues")
-                        elif route["provider"] == "claude" and not checkpoint_report and size <= RESPONSE_LIMIT:
-                            stdout.buffer.seek(0)
-                            envelope = stdout.buffer.read(RESPONSE_LIMIT + 1)
-                            if len(envelope) <= RESPONSE_LIMIT:
-                                _claude_envelope(envelope.decode("utf-8"), metadata, scope_tools)
+                        elif route["provider"] == "claude" and not checkpoint_report:
+                            if claude_stream and size <= CAPTURE_LIMIT:
+                                result_line = claude_stream_result(stdout.buffer)
+                                if result_line and len(result_line) <= RESPONSE_LIMIT:
+                                    _claude_envelope(result_line.decode("utf-8"), metadata, scope_tools)
+                            elif not claude_stream and size <= RESPONSE_LIMIT:
+                                stdout.buffer.seek(0)
+                                envelope = stdout.buffer.read(RESPONSE_LIMIT + 1)
+                                if len(envelope) <= RESPONSE_LIMIT:
+                                    _claude_envelope(envelope.decode("utf-8"), metadata, scope_tools)
                     if issues:
                         metadata["provider_tool_issues"] = issues
                 if checkpoint_report and not report_saved:

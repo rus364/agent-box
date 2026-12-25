@@ -282,7 +282,10 @@ args = sys.argv[1:]
 assert args[args.index("--model") + 1] == "first"
 assert set(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == {"scope"}
 assert args[args.index("--tools") + 1] == "" and "--bare" in args
-if sys.stdin.read().strip().endswith("write"):
+assert args[args.index("--input-format") + 1] == "stream-json"
+assert args[args.index("--output-format") + 1] == "stream-json"
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
+if prompt.strip().endswith("write"):
     print(json.dumps(dict(type="result", is_error=True, terminal_reason="api_error", api_error_status=429,
                           num_turns=1, modelUsage={}, result="API Error: 429", usage=dict(
                               input_tokens=0, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0))))
@@ -373,7 +376,8 @@ class FreehandManagedTests(unittest.TestCase):
             with self.subTest(role=role), patch.object(workflow, "usage_snapshot") as usage:
                 selected = workflow.candidates(self.settings, role, tier)
                 usage.assert_not_called()
-                self.assertTrue(selected["scope_required"])
+                self.assertEqual(bool(selected.get("scope_required")), role != "worker")
+                self.assertTrue(selected["prework_only"])
                 self.assertEqual(selected["api_provider"], "team-a")
                 self.assertIn("api_fingerprint", selected)
         saved = self.settings.to_dict()
@@ -838,7 +842,8 @@ print(pathlib.Path(__file__).parent / "freehand")
         for first, second in ((ROUTE, FALLBACK), (FALLBACK, ROUTE)):
             policy.worker.models = [first, second]
             selected = routing.select(policy, "worker", None)
-            self.assertTrue(selected["scope_required"])
+            self.assertNotIn("scope_required", selected)
+            self.assertTrue(selected["prework_only"])
             self.assertIsNotNone(workflow.native_list_limitation("scout", [first, second]))
 
             def run(candidate, *args, **kwargs):
@@ -855,6 +860,27 @@ print(pathlib.Path(__file__).parent / "freehand")
             with patch.object(workflow, "run", side_effect=run) as launch:
                 result = workflow.execute(policy, selected, "worker", self.repo,
                                           "reject" if first is ROUTE else "write", assignment=self.route["assignment"])
+                self.assertEqual(result["route"]["provider"], second["provider"])
+                self.assertEqual(result["failures"][0]["category"], "quota")
+                self.assertEqual(launch.call_count, 2)
+
+            def run_ungranted(candidate, *args, **kwargs):
+                self.assertTrue(candidate["prework_only"])
+                self.assertNotIn("scope_required", candidate)
+                if candidate["provider"] == "freehand":
+                    self.assertEqual(candidate["assignment"], {"writes": ["./"]})
+                    self.assertIn("mcp__scope__save_file", args[2])
+                    if first is ROUTE:
+                        raise provider_runner.ProviderFailure("initial", "quota", stage="initial-rejection")
+                else:
+                    self.assertNotIn("assignment", candidate)
+                    self.assertNotIn("mcp__scope__save_file", args[2])
+                    if first is FALLBACK:
+                        raise provider_runner.ProviderFailure("initial", "quota", stage="initial-rejection")
+                return "backup"
+
+            with self.subTest(ungranted=first["provider"]), patch.object(workflow, "run", side_effect=run_ungranted) as launch:
+                result = workflow.execute(policy, selected, "worker", self.repo, "work")
                 self.assertEqual(result["route"]["provider"], second["provider"])
                 self.assertEqual(result["failures"][0]["category"], "quota")
                 self.assertEqual(launch.call_count, 2)

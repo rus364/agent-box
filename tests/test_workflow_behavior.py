@@ -159,13 +159,15 @@ class BehaviorDeliveryTests(WorkflowCase):
         return stdout.getvalue()
 
     def test_native_and_managed_workers_and_scouts_get_identical_role_guidance(self):
-        """The coordinator passes a locator; the shared assignment carries exact instructions."""
+        """The coordinator passes a locator; only managed workers receive the run time limit."""
+        from agent_box import provider_runner
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [candidate("codex", "model", "high")]
         install_profiles(self.config)
         self.run_as("codex")
         original = self.task.description = "Authoritative requirement: preserve 日本語 and the final line"
         self.review_brief.write_text("Only inspect the assigned path.")
+        limit_line = provider_runner.worker_time_limit_note(self.config.workflow.timeout_seconds) + "\n"
         for role in ("worker", "scout"):
             with self.subTest(role=role):
                 args = ("delegate", "1", "--role", role, "--brief", str(self.review_brief))
@@ -175,10 +177,17 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertIn(original, prepared)
                 self.assertIn(behavior.instructions(role), prepared)
                 self.assertNotIn("Workflow behavior (coordinator)", prepared)
+                self.assertNotIn("Run time limit:", prepared)
                 with patch.object(workflow, "execute", return_value={"report": "Done", "route": {},
                         "failures": [], "diagnostics": {"usage": None}}) as execute:
                     self.command(*args, "--managed")
-                self.assertEqual(execute.call_args.args[4], prepared)
+                managed = execute.call_args.args[4]
+                if role == "worker":
+                    self.assertIn(limit_line, managed)
+                    self.assertEqual(managed.replace(limit_line, "", 1), prepared)
+                else:
+                    self.assertNotIn("Run time limit:", managed)
+                    self.assertEqual(managed, prepared)
 
     def test_native_and_managed_reviews_receive_current_reviewer_guidance(self):
         """Both routes must ask for supported findings and coverage before the coordinator accepts a verdict."""

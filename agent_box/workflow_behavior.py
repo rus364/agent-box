@@ -58,7 +58,7 @@ COORDINATOR_REVIEW = (
 )
 
 ROLE_RULES = {
-    "coordinator": "Discuss material scope/requirement alternatives with the user; routine implementation choices need no extra approval. Verify delegated claims and close required executable checks.\n",
+    "coordinator": "Discuss material scope/requirement alternatives with the user; routine implementation choices need no extra approval. Verify delegated claims and close required executable checks. When a managed worker returns a partial report at its time limit, continue the remaining work with a fresh follow-up assignment built from that report.\n",
     "worker": "Stay within the assignment. Send evidenced scope conflicts and costly alternatives to the coordinator before expanding work; the coordinator owns requirements and user decisions.\n",
     "reviewer": (
         "Independently trace consequences rather than accepting the author's explanation. "

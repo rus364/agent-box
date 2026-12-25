@@ -1,7 +1,7 @@
 """Validate a single mcode exec turn before exposing its Markdown to the workflow."""
 import re
 
-from .mcode_launch import DENIED_BUILTINS
+from .mcode_launch import DENIED_BUILTINS, ORDINARY_DENIED_BUILTINS
 from .role_tools import read_only_call
 from .provider_runner import (
     REVIEWER_HTTP, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
@@ -51,8 +51,9 @@ def failure_category(status, error, code):
 
 
 def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_denied_report=None,
-                  diagnostics_only=False, write_possible=unverified_write):
+                  diagnostics_only=False, write_possible=unverified_write, ordinary=False):
     """A denied tool can still produce exit zero and a successful final message."""
+    denied_tools = ORDINARY_DENIED_BUILTINS if ordinary else DENIED_BUILTINS
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
     denial = stream_error = None
@@ -86,7 +87,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                     call = item.get("toolCall")
                     if isinstance(call, dict):
                         name, arguments = call.get("name"), call.get("arguments")
-                    if name in DENIED_BUILTINS:
+                    if name in denied_tools:
                         # Only a completed failure under the unconditional deny rule
                         # establishes refusal. A successful or unknown status is unsafe.
                         status = call.get("status")
@@ -95,6 +96,14 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                         elif kind == "item.completed" or status == 2:
                             note_tool_issue(metadata, "out_of_scope", name)
                             denial = "MiniMax used a tool outside the role"
+                    elif ordinary:
+                        if not isinstance(name, str) or name.startswith("mcp__"):
+                            note_tool_issue(metadata, "out_of_scope", name)
+                            denial = "MiniMax attempted a tool outside the role"
+                        elif kind == "item.completed" and call.get("status") != 2:
+                            # An ordinary worker may hit a failing test command
+                            # and recover within the turn. Record without denying.
+                            note_tool_issue(metadata, "operation_failed", name)
                     elif not isinstance(name, str) or name not in allowed_tools:
                         note_tool_issue(metadata, "out_of_scope", name)
                         denial = "MiniMax attempted a tool outside the role"
@@ -122,12 +131,12 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
         stream_error = exc
     finally:
         for (item_type, name), read_only in active.values():
-            if item_type == "tool_call" and name in DENIED_BUILTINS:
+            if item_type == "tool_call" and name in denied_tools:
                 note_tool_issue(metadata, "out_of_scope", name)
                 denial = denial or "MiniMax did not confirm a built-in refusal"
-            elif item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
+            elif item_type == "tool_call" and (ordinary or isinstance(name, str) and name in allowed_tools):
                 note_tool_issue(metadata, "operation_incomplete", name)
-                if not read_only:
+                if not ordinary and not read_only:
                     denial = denial or "MiniMax did not complete a role operation"
     if not diagnostics_only and denial and (stream_error or result is None):
         raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))

@@ -29,7 +29,7 @@ def configure(policy, role, tier, models):
 
 class ExternalRoutingTests(unittest.TestCase):
     def test_named_agy_keeps_scope_and_api_identity_after_subscription_reserve(self):
-        """A separately billed route remains available in each role after the shared account reaches reserve."""
+        """A separately billed route remains available in each role; only a worker keeps ordinary tools."""
         config = agy_config()
         model = candidate('agy') | {'api_provider': 'lab', 'model': 'actor'}
         native = model | {'api_provider': '', 'model': 'gemini-4-neon-low'}
@@ -44,7 +44,7 @@ class ExternalRoutingTests(unittest.TestCase):
                 selected = workflow.candidates(config, role, tier)
                 self.assertEqual(selected['api_provider'], 'lab')
                 self.assertEqual(selected['model'], 'actor')
-                self.assertTrue(selected['scope_required'])
+                self.assertEqual(selected.get('scope_required', False), role != 'worker')
                 self.assertIn('api_fingerprint', selected)
                 usage.assert_called_once_with('agy', no_cache=True)
                 configure(policy, role, tier, [model])

@@ -357,21 +357,21 @@ assignment gets a fresh agent with no conversation history. The coordinator
 checks the answer against the code and commits only what it accepts.
 
 Run the printed worker command with your brief path. Without `--write-path`,
-the command skips MiniMax, Antigravity and Freehand before selection and
-lists each skip in `skipped_candidates`. Codex and Claude Code keep their
-usual tools, including project commands, and can still run natively.
-Launch errors also name the candidates skipped for missing grants.
-If all candidates need grants, the command refuses and shows how to add them.
-Pass `--write-path PATH` to include those providers or enforce file scope.
-Supply one grant per writable file or subtree relative to the checkout.
-For example, `--write-path docs --write-path README.md` permits
-documentation edits when `docs` is a directory. End a new directory
-with `/`, for example `--write-path docs/`. Other new paths and existing
-files grant only the exact file, even after a move or deletion.
-Use `--write-path .` only for project-wide work.
-Explicit write paths select managed execution even with `--native`. Every
-candidate and fallback uses the same scoped file tools, with command
-execution disabled.
+every candidate stays in the configured order and rotation. Codex, Claude
+Code, MiniMax and Antigravity workers run with ordinary file and command tools
+in the task checkout (Codex and Claude Code can still run natively). Freehand
+has only `bash` behind its `pre_bash` gate and receipt-checked `scope` MCP
+server, so without `--write-path` it runs with scoped file tools for the whole
+checkout while other candidates in the same list keep their ordinary tools.
+Pass `--write-path PATH` only to restrict a worker to specific files or
+subtrees. Supply one grant per writable file or subtree relative to the
+checkout. For example, `--write-path docs --write-path README.md` permits
+documentation edits when `docs` is a directory. End a new directory with `/`,
+for example `--write-path docs/`. Other new paths and existing files grant
+only the exact file, even after a move or deletion. Use `--write-path .` only
+for project-wide scoped work. Explicit write paths select managed execution
+even with `--native`. Every candidate and fallback uses the same scoped file
+tools, with command execution disabled.
 
 Within the write grants, prefer `edit_file(entry, old, new)` for small
 changes to an existing UTF-8 file. The non-empty `old` string must match
@@ -400,6 +400,29 @@ Unauthorized tools, refused or uncertain file writes and failed integrity
 checks still prevent acceptance. Worker failures include bounded tool names
 and refusal codes under `tool_diagnostics` when available. Check the working
 tree and reconcile any effects before retrying.
+
+Managed workers and `workflow validate` share `workflow.timeout_seconds`
+(default `3600` seconds, 60 minutes; allowed range 30–86400), configured under
+**Workflow → Delegation** in `agent-box config`. Every managed worker
+assignment states the run limit and asks for a final report listing finished
+work, remaining work and checks not run. Native workers have no agent-box time
+limit and receive no limit line. Every managed worker receives one wrap-up
+notice 10 minutes before the limit (or one sixth of the limit when shorter),
+telling it to stop starting new work, leave edited files consistent and
+return its final report. Notices arrive only between tool calls or model
+invocations, so a long command or reasoning step delays delivery:
+
+- **Codex:** a `PostToolUse` command hook trusted by its SHA-256 hash only (user hooks stay untrusted).
+- **Claude Code:** a second user message on `--input-format stream-json --output-format stream-json --verbose` (stdin closes after `result`).
+- **MiniMax Code:** a `PostToolUse` command hook in the private profile's `hooks.json`.
+- **Antigravity:** a `PreInvocation` command hook in the private profile's `config/hooks.json` emitting an ephemeral message.
+- **Freehand (and any other scoped worker without a hook):** the notice appended once to the next scoped tool result.
+
+When a managed worker hits the limit, agent-box stops its process group, keeps any
+file changes in the checkout, and returns a timeout error naming the elapsed
+limit, `workflow.timeout_seconds` and `agent-box config > Workflow > Delegation`.
+Continue from a partial report, or after reconciling kept edits from a timeout,
+with a fresh follow-up assignment.
 
 Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
@@ -444,12 +467,12 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   Pre-existing edits allow a retry when the provider rejected the worker
   before work. After possible work, an unscoped worker can switch on
   unavailability, model unavailability or quota failure with a clean tree.
-  With [Freehand](#managed-freehand-roles) in the effective list after
-  worker grant filtering, every role needs evidence of unavailability or
-  rejection before work to switch. Scoped workers and scouts also require
-  this evidence, including scouts summarizing supplied pages. On lists without
-  Freehand, reviewer fallback can also follow quota, timeout, unavailability
-  or an invalid verdict, subject to scope and evidence checks.
+  With [Freehand](#managed-freehand-roles) in the effective list, every role
+  needs evidence of unavailability or rejection before work to switch.
+  Scoped workers and scouts also require this evidence, including scouts
+  summarizing supplied pages. On lists without Freehand, reviewer fallback
+  can also follow quota, timeout, unavailability or an invalid verdict,
+  subject to scope and evidence checks.
   Stopping a managed run ends its provider group and stops fallback. An
   interrupted review is abandoned without charging either counter.
   On lists without Freehand, [Plan sync](#plan-sync) can switch after a
@@ -525,12 +548,11 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   choice and weights. Inspection consumes no turn and reports `balanced: true`
   when weights can change the opener. For a detected CLI,
   `for_this_session: balanced` means candidate selection waits until launch.
-  Run the command shown in `managed` without `--native`. Worker candidates
-  skipped for missing grants never enter the rotation. With grants, selection
-  considers the full configured list and every pick runs managed.
-  Scout, reviewer and sync lists containing `agy` or `freehand` always run
-  managed. These managed lists show `for_this_session: managed` even with
-  `balanced: true`.
+  Run the command shown in `managed` without `--native`. Every configured
+  worker candidate enters the rotation; with `--write-path`, every pick runs
+  managed with the same scoped file tools. Scout, reviewer and sync lists
+  containing `agy` or `freehand` always run managed. These managed lists show
+  `for_this_session: managed` even with `balanced: true`.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
@@ -635,8 +657,8 @@ from its native profile.
 Managed roles reject Orchestrator models. For a saved ID with effort already
 in its name, use `default` to let the CLI keep that effort. Explicit built-in
 levels are `none`, `low`, `medium`, `high`, `xhigh` and `max`, subject to
-the model's support. Speed must be `inherit`. The managed role selects its
-scope agent and permissions, so `--mode` is unavailable.
+the model's support. Speed must be `inherit`. Managed Antigravity sets its
+own agent and permissions, so `--mode` is unavailable.
 
 - **Google sign-in.** Sign in with `agent-box --host agy login` or
   `agent-box agy login` in the box. Managed execution checks sign-in using
@@ -660,17 +682,24 @@ scope agent and permissions, so `--mode` is unavailable.
 Both named routes use a private profile. They require the CLI and a named
 key, and skip Google sign-in and native account credentials.
 
-For either built-in billing mode in a box, start it with `agy` or pass
-`--agy-state` before another agent. Save active sessions and stop the box
-before relaunching if the mount is absent.
+Every new box mounts the workspace's Antigravity state and receives the host
+login, whichever agent starts it. For an older box without the mount, save
+active sessions, run `agent-box stop` and relaunch.
 
-Assigned roles use `call_mcp_tool` with `ServerName: "scope"`,
-`ToolName` set to the bare name listed in the assignment and `Arguments`
-as a JSON object. Only a worker can edit its granted files. Only Plan sync
-can write to the bound tracker within its assignment. Shell access, native
-edits and child delegation are disabled. A reviewer runs in a fresh
-process and must read the round's required evidence before returning a
-verdict.
+Without `--write-path`, a managed Antigravity worker runs in the task
+checkout with `command(*)`, `read_file(*)` and `write_file(*)` allowed, no
+`scope` agent, and the user's tool and Git environment passed explicitly
+alongside its private `HOME` (Antigravity derives `~/.gemini` from `HOME`
+with no verified environment override). Delegation helpers (`invoke_subagent`,
+`swarm`, `run_workflow`), URL tools and MCP tools stay denied.
+
+With `--write-path`, or for a scout, reviewer or sync, assigned roles use
+`call_mcp_tool` with `ServerName: "scope"`, `ToolName` set to the bare name
+listed in the assignment and `Arguments` as a JSON object. Only a worker can
+edit its granted files. Only Plan sync can write to the bound tracker within
+its assignment. Shell access, native edits and child delegation are disabled.
+A reviewer runs in a fresh process and must read the round's required evidence
+before returning a verdict.
 
 The runner checks the CLI's events and terminal result. A permission refusal
 can accompany a complete answer. An unauthorized operation or unfinished
@@ -764,8 +793,12 @@ compound commands first; the delegate diagnostics count it as
 with an invalid timeout, is ignored. A refused command that names another MCP
 server or a tool outside the role fails the run even at exit zero.
 A refused path read alone leaves a diagnostic and no reading credit. If
-Freehand is in the effective list after worker grant filtering, switching
+Freehand is in the effective list, switching
 candidates requires confirmed unavailability or rejection before work.
+Because Freehand 0.1.6 exposes only `bash` behind its `pre_bash` gate and
+receipt-checked `scope` MCP server, an ungranted Freehand worker uses scoped
+file tools for the whole checkout (`./`) while other candidates in the same
+list keep ordinary tools.
 Ambiguous activity, invalid evidence and malformed streams stop the chain.
 Cancellation stops Bash, MCP and tracker descendants and closes the broker.
 
