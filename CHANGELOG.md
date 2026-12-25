@@ -1,17 +1,21 @@
 # Release notes
 
-## Unreleased
+## 0.6.3
 
-- **Choose an Antigravity model and effort together.** The model picker now
-  shows one row per model from `agy models` and offers only the levels listed
-  for that model. Saved IDs with a level keep working, and manual IDs still
-  offer every level when no catalog is available.
+- A Telegram reply is sent even if the session draws the pasted text up to
+  4 seconds late, for example on a busy computer. Before, it could stay unsent in
+  the editor.
 - **The bot's command list updates itself.** When session control connects in a
   private chat, the bot sets the list to `/menu`, `/usage` and `/help` and
   removes entries left by other tools. `agent-box notify menu` is gone.
   [Telegram session control](docs/integrations/telegram.md#session-control)
-- A Telegram reply is sent even if the session draws the pasted text up to
-  4 seconds late, for example on a busy computer.
+- **Choose an Antigravity model and effort separately.** The model picker shows
+  each model from `agy models` once, and the effort menu offers the levels listed
+  for it. Saved IDs that include a level keep working. If the list does not tell
+  a model's levels, every level stays available.
+- A coordinating Antigravity session now gets advice on when to use its own
+  subagents, `/swarm` and `run_workflow`, and when `agent-box workflow` commands
+  work better. [Orchestration in Antigravity](docs/integrations/antigravity.md#orchestration-in-antigravity)
 
 ## 0.6.2
 
