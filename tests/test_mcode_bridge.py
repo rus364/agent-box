@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from unittest import mock
@@ -38,9 +39,27 @@ for line in sys.stdin:
 class MiniMaxBridgeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(self.wait_for_observers)
         self.registry = self.root / "mcp.json"
         self.original = {"untouched": 1, "mcpServers": {"local": {"command": "mine"}}}
         self.registry.write_text(json.dumps(self.original))
+
+    def observers(self):
+        """Detached observers that still have this test's profile open."""
+        found = []
+        for process in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                if (b"_mcode-watch" in (process / "cmdline").read_bytes().split(b"\0")
+                        and any(Path(os.readlink(fd)).is_relative_to(self.root) for fd in (process / "fd").iterdir())):
+                    found.append(process.name)
+        return found
+
+    def wait_for_observers(self):
+        """An observer outlives its provider and still writes the profile, which breaks removing the directory."""
+        deadline = time.monotonic() + 10
+        while observers := self.observers():
+            self.assertLess(time.monotonic(), deadline, f"observers still running: {observers}")
+            time.sleep(0.01)
 
     def provider(self, name=None):
         routes = {} if not name else {name: [sys.executable, "-c", "import sys; sys.stdin.readline(); "
