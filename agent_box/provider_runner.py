@@ -477,7 +477,7 @@ def stream_warnings(metadata, *, include_tool_issues=True):
     if unknown := metadata.get("unknown_events"):
         labels = [f"{item['type']}:{item['nested']}" if item.get("nested") else str(item["type"])
                   for item in unknown[:5]]
-        warnings.append(f"Ignored unknown stream events ({', '.join(labels)}); "
+        warnings.append(f"Skipped stream events ({', '.join(labels)}); "
                         "check the effects in the working tree.")
     if include_tool_issues and (issues := metadata.get("provider_tool_issues")):
         warnings.append(f"Provider reported tool issues ({', '.join(_issue_labels(issues))}); "
@@ -1600,13 +1600,16 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     # Out-of-scope calls whose end was never reported, and the events of open scoped calls.
     outside, started = {}, {}
     scope_failed = False
-    event = {}
+    # An unknown event after the end of a turn must not hide how the turn ended.
+    last = {}
     for event in json_events(stream, RESPONSE_LIMIT):
         kind = event.get("type")
         item = event.get("item")
         if isinstance(kind, str) and kind and kind not in _CODEX_EVENTS:
             note_unknown_event(issues, kind)
-        elif (kind in ("item.started", "item.updated", "item.completed")
+            continue
+        last = event
+        if (kind in ("item.started", "item.updated", "item.completed")
               and isinstance(item, dict) and isinstance(item.get("type"), str)
               and item["type"] not in _CODEX_ITEMS):
             note_unknown_event(issues, kind, nested_kind=item["type"])
@@ -1651,7 +1654,7 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
         totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
     # Only reviewers act on a terminal failure, so it uses their mapping.
-    if category := codex_failure_category(event, REVIEWER_HTTP):
+    if category := codex_failure_category(last, REVIEWER_HTTP):
         counters["terminal_failure"] = category
     for name, read_only in active.values():
         note_tool_issue(issues, "operation_incomplete", name)
@@ -1662,7 +1665,7 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     if issues:
         counters.update(scope_failed=scope_failed, **issues)
         # Codex can finish its turn without reporting how a read ended. The answer is still whole.
-        if active and not scope_failed and event.get("type") != "turn.completed":
+        if active and not scope_failed and last.get("type") != "turn.completed":
             counters["incomplete_read"] = True
             for index in active:
                 if index in started:
