@@ -618,6 +618,19 @@ def worktree_changes(root, *, include_untracked=True):
     return output.removesuffix("\n").split("\n") if output else []
 
 
+def changed_files(root):
+    """Exact names of changed and untracked files; the readable report quotes some of them."""
+    entries = iter(_worktree_read(root, [], "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                  "--ignore-submodules=none").split(b"\0"))
+    names = []
+    for entry in entries:
+        if entry:
+            names.append(os.fsdecode(entry[3:]))
+            if set(b"RC") & set(entry[:2]):
+                next(entries, None)  # The source of a rename or copy follows as its own field.
+    return names
+
+
 def change_sample(changes):
     sample = "; ".join(line[:197] + "..." if len(line) > 200 else line for line in changes[:10])
     if len(changes) > 10:
