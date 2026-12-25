@@ -316,7 +316,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.assertEqual((saved["status"], saved["report"]), ("UPDATED", report))
 
     def test_verified_sync_recovery_takes_priority_over_a_malformed_paged_original(self):
-        """A second outcome beyond the limit must block replay until the coordinator checks writes."""
+        """A second outcome beyond the limit is not a success, and the coordinator's check settles it without a new agent."""
         original = "Sync: UPDATED\n" + "原" * 22000 + "\nSync: UNCHANGED\n"
         recovery = "Verified the affected tasks.\nSync: UPDATED\n"
         self.config.workflow.scout.models = []
@@ -326,8 +326,6 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             failed = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
             self.assertEqual(failed["status"], "ERROR")
             self.assertEqual(delivered_bytes(failed["report_text"]), original.encode())
-            with self.assertRaisesRegex(AgentBoxError, "--reconcile FILE"):
-                self.run_workflow("sync", "1")
             run.assert_called_once()
         self.report.write_text(recovery)
         with patch.object(workflow, "run") as run:
@@ -380,7 +378,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(saved["reconciliation"]["report"], recovery)
 
-    def test_interrupted_sync_delivery_cannot_release_the_replay_guard(self):
+    def test_interrupted_sync_delivery_stays_open_until_it_is_reconciled(self):
         """A scout may die after tracker writes or their verification, before returning a summary."""
         for recovering, outcome in ((False, "UPDATED"), (True, "UNCHANGED"), (True, "REQUIRED")):
             with self.subTest(recovering=recovering, outcome=outcome):
@@ -406,8 +404,6 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                     with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*--reconcile FILE") as caught:
                         self.run_workflow("inspect", "1")
                     self.assertNotIn("原", str(caught.exception))
-                    with self.assertRaisesRegex(AgentBoxError, "--reconcile FILE"):
-                        self.run_workflow("sync", "1")
                     result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                     self.assertEqual(result, self.run_workflow("inspect", "1")["plan_sync"]["last_result"])
                 self.assertEqual(result["status"], "UPDATED")
@@ -758,9 +754,8 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.run_workflow(*args)
             run.assert_not_called()
 
-    def test_a_scout_cut_covers_scope_that_an_uninstalled_candidate_still_requires(self):
-        """A scoped CLI in the list keeps every scout scoped, so one stated cut must include that text."""
-        self.config.workflow.scout.models.append(candidate("agy", "absent", "high"))
+    def test_one_stated_brief_cut_is_enough_for_a_scout(self):
+        """The author must not have to guess a second cut after following the first."""
         # A summary must keep finding lines, so this brief can only be shortened by its author.
         finding = "- [HIGH] work.py:1 — "
         source = finding + "x" * 70000
@@ -774,7 +769,6 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.review_brief.write_text(source[:-cut])
             self.assertEqual(self.run_workflow(*args)["response"], "Done")
         run.assert_called_once()
-        self.assertTrue(run.call_args.args[0]["scope_required"])
 
     def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
         """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
@@ -1089,7 +1083,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             kwargs["stdout"].write(json.dumps(dict(result="Worker evidence.")))
             return Mock(returncode=0)
 
-        selected = {**candidate("claude", "fixture", "high"), "fallbacks": [candidate("codex", "backup", "high")]}
+        selected = {**candidate("claude", "fixture", "high"), "fallbacks": []}
         for mode in ("complete", "none", "missing", "reversed", "slice", "changed"):
             with (self.subTest(mode=mode), patch.object(workflow, "candidates", return_value=selected),
                   patch.object(provider_runner.subprocess, "Popen", side_effect=launch) as started):

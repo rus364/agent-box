@@ -186,7 +186,7 @@ class TrackerWorkflowTests(unittest.TestCase):
             assigned = replace(updated, assignees=["7"])
             started = replace(assigned, state="In progress")
             adapter = Mock()
-            adapter.get.side_effect = [task, checked, updated, updated]
+            adapter.get.side_effect = [task, task, checked, updated, updated]
             adapter.subtree.return_value = [BINDING.project]
             adapter.identity.return_value = {"id": "7"}
             adapter.update.side_effect = [checked, updated, assigned]
@@ -374,8 +374,8 @@ class TrackerWorkflowTests(unittest.TestCase):
                     self.assertEqual(cli.dispatch(args).description, "Replacement")
             adapter.update.assert_called_once_with(task, {"description": "Replacement"})
 
-    def test_check_waits_for_description_update_and_refuses_the_stale_body(self):
-        """A checklist edit cannot replace a description updated while it waits for the lock."""
+    def test_check_waits_for_a_description_update_and_keeps_it(self):
+        """A box is ticked in the text saved meanwhile; only changed items make the numbers stale."""
         from agent_box import workflow_state
         from agent_box.tracker import cli
 
@@ -393,7 +393,8 @@ class TrackerWorkflowTests(unittest.TestCase):
                 return snapshot
 
             adapter.get.side_effect = read
-            args = cli.parser().parse_args(["check", "1", "1", "--revision", "old"])
+            read_revision = cli.checklist_revision(task.description)
+            args = cli.parser().parse_args(["check", "1", "1", "--revision", read_revision])
             with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
                  patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"), \
                  ThreadPoolExecutor(max_workers=1) as pool:
@@ -403,8 +404,14 @@ class TrackerWorkflowTests(unittest.TestCase):
                     with self.assertRaises(TimeoutError):
                         waiting.result(timeout=0.1)
                     task = replace(task, revision="fresh", description="New requirements\n\n- [ ] acceptance")
-                with self.assertRaisesRegex(cli.TrackerError, "Task changed; reread tracker checklist"):
-                    waiting.result(timeout=5)
+                waiting.result(timeout=5)
+                adapter.update.assert_called_once_with(task, {"description": "New requirements\n\n- [x] acceptance"})
+                adapter.update.reset_mock()
+                self.assertEqual(cli.dispatch(cli.parser().parse_args(["checklist", "1"]))["revision"], read_revision)
+                for body, stale in (("- [ ] another item\n- [ ] acceptance", read_revision), (task.description, "old")):
+                    task = replace(task, description=body)
+                    with self.subTest(body=body), self.assertRaisesRegex(cli.TrackerError, "reread tracker checklist"):
+                        cli.dispatch(cli.parser().parse_args(["check", "1", "1", "--revision", stale]))
             adapter.update.assert_not_called()
 
     def test_untiered_readiness_claim_resume_and_completion_preserve_labels(self):

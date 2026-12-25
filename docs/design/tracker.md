@@ -55,7 +55,7 @@ the contract is kept and why.
 
 ## Writes
 
-- **No automatic retries.** Reads report network failures as `transport`. A
+- **No write retries.** Reads report a lasting network failure as `transport`. A
   lost write reply, gateway failure or invalid success response is
   `unknown-outcome` with `retryable: false`. Authentication and revision
   conflicts keep their categories. `retryable` describes the failed request;
@@ -64,16 +64,24 @@ the contract is kept and why.
   compares a task before editing and returns a conflict on change. Vikunja
   returns ETags on GET but the tested version ignores `If-Match` on PATCH, so
   nothing closes the race between the last read and the write.
-- **Checklist revisions** are that same task revision, compared client-side
-  before `check` writes every named item at once. The revision belongs to the
-  whole task, so a journal comment moves it too.
+- **Checklist revisions** are a digest of the item texts in order. `check`
+  rereads the task under its local lock and compares the digest before writing
+  every named item at once. Item numbers stay valid when a comment is added, the
+  title changes or a box is ticked, so none of these stop it. The task revision
+  from `get` is accepted too.
 - **Readiness** uses open search results as a per-call index. Missing links
   (including closed blockers) need a detail read. Claims reread independently
   because the readiness snapshot cannot authorize a later write.
 - **Claims** check status, dependencies and assignees, assign the user, move to
   In progress and reread. A local file lock serializes local claims;
   assignment plus column movement is not an atomic distributed lock.
-  Same-user In progress tasks need a deliberate `--resume`.
+  A Backlog task can be claimed: naming it is the decision to start it.
+  `tracker claim` needs `--resume` for a same-user In progress task because it
+  cannot see the checkout. `workflow begin` checks the task locks and the
+  checkout itself, so it continues such a task with a warning.
+- **Read retries.** The HTTP clients share one rule: repeat reads after a
+  connection failure or HTTP 502, 503 and 504, within twice the request timeout.
+  Writes and certificate errors are never repeated.
 - **Closing unimplemented work.** `state ... Done --reason` judges every named
   task before moving any. Origin itself is asked for `ab/<id>-` branches,
   because another checkout can create or advance one and `refs/remotes/*` is

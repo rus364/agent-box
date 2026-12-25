@@ -408,6 +408,9 @@ def tool_failure_reason(metadata):
 
 
 class ProviderFailure(AgentBoxError):
+    # A provider reports its own request timeouts too; only the launcher knows that the whole run was cut off.
+    time_limit = False
+
     def __init__(self, message, category="provider-error", *, stage="execution", reason=None):
         super().__init__(message)
         self.category = category
@@ -1960,7 +1963,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         try:
             return turn(result.prompt, result)
         except ProviderFailure as exc:
-            if (route.get("prework_only") or route["provider"] == "freehand") and exc.before_work:
+            if exc.before_work:
                 # A failed format repair cannot erase the first turn.
                 exc.stage = exc.diagnostic["stage"] = "execution"
             raise
@@ -2362,7 +2365,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         _check_captures(stdout, stderr, result)
                     except TimeoutExpired:
                         hit_time_limit = True
-                        raise ProviderFailure(timeout_error_message(timeout, role=role), "timeout") from None
+                        expired = ProviderFailure(timeout_error_message(timeout, role=role), "timeout")
+                        expired.time_limit = True
+                        raise expired from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
                     finally:
@@ -2565,8 +2570,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     exc.stage = "execution"
                 if (reviewer or freehand) and scoped and failed.exists():
                     # Cancellation also stops fallback and tells the caller to abandon the round. A worker
-                    # timeout never falls back after work, and its limit and kept edits must stay visible.
-                    if exc.category == "interrupted" or role == "worker" and exc.category == "timeout":
+                    # that used its whole time stops the list, and its limit and kept edits must stay visible.
+                    if exc.category == "interrupted" or role == "worker" and exc.time_limit:
                         exc.reason = "denied"
                     else:
                         exc.category = "denied"
@@ -2671,8 +2676,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             metadata["last_answer_path"] = answer_path
                             exc.args = (f"{exc} Last answer text saved to {answer_path}.",)
                 if exc.sync_read_only and (failed.exists() or exc.category == "denied"):
-                    # A scope violation or an unaccounted provider operation
-                    # cannot be cleared by an automatic provider switch.
+                    # A scope violation or an unaccounted provider operation can hide
+                    # a write, so the next agent must reread tasks instead of trusting a clean start.
                     exc.sync_read_only = False
                     exc.stage = "execution"
                 record(exc, stdout, stderr)
