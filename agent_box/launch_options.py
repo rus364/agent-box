@@ -49,7 +49,7 @@ OPTIONS = (
     Option("env", LAUNCH, "Set NAME, or forward it from this shell by name; repeatable", "NAME[=VALUE]", session=False),
     Option("tmux", LAUNCH, "Start directly, without a detachable tmux session", form="negated", session=False),
     Option("kvm", LAUNCH, "Do not pass /dev/kvm through", form="negated", container=True, session=False),
-    Option("worker", WORKFLOW, "Pin the managed worker model", "SPEC"),
+    Option("worker", WORKFLOW, "Pin the worker model", "SPEC"),
     Option("reviewer", WORKFLOW, "Pin the reviewer model", "SPEC"),
     Option("sync", WORKFLOW, "Pin the sync model", "SPEC"),
     Option("scout", WORKFLOW, "Pin the scout model", "SPEC"),

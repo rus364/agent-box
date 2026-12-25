@@ -570,6 +570,22 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual((first["route"]["provider"], third["route"]["provider"]), ("claude", "claude"))
         self.assertFalse(self.delegation_input(opened).parent.exists())
 
+    def test_balancing_can_pick_the_session_reviewer_beside_antigravity_and_freehand(self):
+        """A managed-only vendor in the rotation keeps its own turns without taking the subagent from the others."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"agy": 1, "codex": 1})
+        self.config.workflow.review.models = [candidate("agy", "gemini-helium", "high"), candidate("codex", "selected", "high"),
+                                              candidate("freehand", "role-model", "high")]
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "preflight"), \
+                patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
+            route = workflow.execution(self.config, "reviewer", None, "1")
+            self.assertEqual((route["for_this_session"], route["balanced"]), ("balanced", True))
+            self.assertNotIn("native_limitation", route)
+            turns = [self.run_workflow("review", "1") for _ in range(2)]
+        self.assertCountEqual([(turn["route"]["provider"], turn.get("launch")) for turn in turns],
+                              [("agy", None), ("codex", "native")])
+        run.assert_called_once()
+
     def test_sole_weighted_reviewer_can_open_natively_behind_the_list_opener(self):
         """A sole positive weight still changes the opener and must reach launch-time native selection."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
