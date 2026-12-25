@@ -26,15 +26,18 @@ with the native sandbox, enable [Antigravity workflow permissions](../configurat
 The coordinator owns Git, tracker lifecycle and landing. Use
 `workflow delegate` for assigned work and follow the
 [single-writer rules](workflow.md#roles). When routing says `self`, the
-coordinator implements the change. You can run the coordinating session on
-Orchestrator: its planner and executor share one conversation. Subagents,
-`/swarm` and `run_workflow` are handy for reading and research. For changes
-and reviews of a tracked task, `workflow delegate` and `workflow review` work
-better: the checkout lock does not cover native helpers, so one can write while
-an assigned worker does, and their verdicts do not count in `workflow review`. If you do let a helper edit, make sure no
-other worker writes in that checkout until it finishes. The `ab-work` skill
-gives the coordinator the same advice. A review uses a fresh assigned agent or a configured
-GitHub cloud reviewer, with acceptance tied to the reviewed head.
+coordinator implements the change.
+
+You can run the coordinating session on Orchestrator: its planner and executor
+share one conversation. Subagents, `/swarm` and `run_workflow` are handy for
+reading and research. For changes and reviews of a tracked task, `workflow
+delegate` and `workflow review` work better: the checkout lock does not cover
+native helpers, so one can write while an assigned worker does, and their
+verdicts do not count in `workflow review`. If you do ask for a helper to
+edit, make sure nothing else, including the coordinator, writes in that
+checkout until it finishes. The `ab-work` skill gives the coordinator the same
+advice. A review uses a fresh assigned agent or a configured GitHub cloud
+reviewer, with acceptance tied to the reviewed head.
 
 When another coordinator issues a native worker handoff, it checks that the
 checkout is available at issuance. Only that coordinator observes the
