@@ -280,14 +280,15 @@ class InspectTests(unittest.TestCase):
             "scope": workflow.scope(self.root, "main"), "validation": {"exit": 0}, "review": {"verdict": "PASS"}})
         self.assertNotIn("workflow review 1", self.inspect_readonly()["next_step"])
 
-    def test_deferred_branch_needs_user_decision_or_resume_even_with_acceptance(self):
+    def test_deferred_branch_resumes_before_acceptance_counts(self):
         """An existing branch and a PASS cannot override the tracker lifecycle."""
         for state in ("Backlog", "Ready"):
             self.task.state = state
             step = self.inspect_readonly()["next_step"]
             self.assertNotIn("workflow finish", step)
             self.assertNotIn("workflow validate", step)
-            self.assertIn("user" if state == "Backlog" else "workflow resume 1", step)
+            self.assertIn("workflow resume 1", step)
+            self.assertEqual("ask them first" in step, state == "Backlog")
 
     def test_done_parent_without_branch_never_suggests_begin(self):
         """A normal cleanup must not turn completion into an instruction to restart."""

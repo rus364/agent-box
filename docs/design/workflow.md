@@ -57,20 +57,23 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   its tip is absent from the child. Once the child includes that tip, begin
   updates the recorded root so later parent progress can proceed normally.
 - With worktrees enabled, plain begin from a different task's managed worktree
-  uses a separate checkout. In an ordinary checkout it can fork a child from
-  a parent ref checked out elsewhere. Git switch protects colliding files
-  and carries unrelated untracked files across.
+  or a checkout with uncommitted tracked changes uses a separate checkout.
+  Otherwise an ordinary checkout can fork a child from a parent ref checked
+  out elsewhere. Git switch protects colliding files and carries unrelated
+  untracked files across.
 - Finish rereads the parent under the family target-ref lock. From a managed
   subtask checkout it advances an unoccupied parent ref with compare-and-swap.
   Any subtask checkout can fast-forward a parent checked out elsewhere in place.
   Tracked or staged changes and divergent history block that update. Git checks
   whether untracked files would be overwritten and reports the paths it preserves.
-  If a moved parent blocks finish, integrate it in the subtask worktree and
-  follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work) for conflicts.
-  Inspect the resulting scope, validate it and follow the review decision below.
+  If a moved parent blocks finish, validate merges a conflict-free parent into
+  a clean managed subtask worktree and then tests the merged head. Finish never
+  merges, because nothing has tested the result yet. For conflicts follow
+  [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work), then validate.
+  Follow the review decision below for the new scope.
   Conflict resolution holds no integration lock and leaves other targets available.
 - `workflow begin CHILD` records the initial head for a new branch claimed
-  from Ready. A separate `tracker claim` counts as a first start when the
+  from Backlog or Ready. A separate `tracker claim` counts as a first start when the
   child is In progress, assigned only to the caller and has no branch or
   saved evidence. A child still at that head can finish without commits after
   validation and the configured review. Explicitly resuming In progress or
@@ -752,8 +755,9 @@ records the verdict without provider usage or reviewer wall time.
   origin is still at the reviewed fork; the local ref and its checkout stay
   unchanged and the result asks for reconciliation. With publication off,
   both block landing. Inspection reports the local divergence even when
-  publication might succeed. Integrate a moved base on the task branch,
-  validate and follow the carry or review decision.
+  publication might succeed. Validation in a managed worktree merges a
+  conflict-free moved base. Otherwise integrate it on the task branch, validate
+  and follow the carry or review decision.
 - Landing publication pushes only the accepted base head to the unique effective
   origin, after checking the live default branch and fast-forward ancestry,
   with force, mirror, tag and submodule side pushes disabled. Unknown or

@@ -20,7 +20,7 @@ from ..repo_binding import (BINDING_FILE, Binding, NoWorktree, commit_setup, rep
                             write_binding, write_setup)
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
-                   InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness,
+                   InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness, checklist_revision,
                    check_transition, checkboxes, claim, error_detail, evidence_fields, ready_tasks, root_task,
                    set_checkboxes, sync_progress, task_context, write_batch)
 from .registry import make_adapter
@@ -658,7 +658,7 @@ def dispatch(args):
             result["comments"] = adapter.comments(task.id)
         return result
     if args.command == "checklist":
-        return {"task": task.id, "revision": task.revision,
+        return {"task": task.id, "revision": checklist_revision(task.description),
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
@@ -671,15 +671,18 @@ def dispatch(args):
         # Reading stdin can take arbitrarily long and does not need the destination lock.
         description = text_file(args.description_file) if guarded and not checking else None
         reservation = description_update_lock(root, task.id) if guarded else nullcontext()
-        reread = "reread tracker checklist before editing" if checking else "reread tracker get before updating"
+        reread = "reread tracker get before updating"
         with reservation:
             # The authorized snapshot may have changed while another writer held the lock.
-            if guarded and adapter.get(task.id) != task:
+            if checking:
+                task = adapter.get(task.id)
+                # Item numbers stay valid while the items do, whatever else changed in the task.
+                if args.revision not in (checklist_revision(task.description), task.revision or None):
+                    raise TrackerError("The checklist changed since that revision; reread tracker checklist before editing",
+                                       "conflict")
+            elif guarded and adapter.get(task.id) != task:
                 raise TrackerError(f"Task changed; {reread}", "conflict")
-            if checking and not task.revision:
-                raise TrackerError("This provider returned no revision for the task, so an edit cannot prove it "
-                                   "read the current checklist", "configuration")
-            if (checking or args.revision is not None) and (not task.revision or task.revision != args.revision):
+            if not checking and args.revision is not None and (not task.revision or task.revision != args.revision):
                 raise TrackerError(f"Task changed since that revision; {reread}", "conflict")
             if checking:
                 return adapter.update(task, {"description": set_checkboxes(task.description, args.index, not args.undo)})

@@ -3,6 +3,7 @@ import contextlib
 import http.client
 import io
 import json
+import ssl
 import threading
 import unittest
 import urllib.error
@@ -11,12 +12,51 @@ from unittest.mock import MagicMock, Mock, patch
 
 from agent_box import workflow
 from agent_box.repo_binding import Binding
-from agent_box.tracker import cli
+from agent_box.tracker import cli, core
+from agent_box.tracker.github_api import GitHubClient
+from agent_box.tracker.jira_api import JiraClient
 from agent_box.tracker.vikunja import VikunjaAdapter
 from agent_box.tracker.vikunja_api import APIError, VikunjaClient
 
 
 class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.pauses = self.enterContext(patch.object(core.time, "sleep"))
+
+    def test_a_read_survives_a_dropped_connection_and_a_write_is_sent_once(self):
+        """One lost connection used to stop a whole workflow step, although repeating a read is always safe."""
+        reply = lambda: io.BytesIO(b'{"data": {}, "id": 7}')
+        gateway = lambda: urllib.error.HTTPError("https://example.invalid", 502, "bad gateway", {}, io.BytesIO(b"{}"))
+        url = {GitHubClient: "https://api.github.com"}
+        clients = ((VikunjaClient, lambda client: client.get("/tasks/7"), lambda client: client.post("/tasks", {})),
+                   (JiraClient, lambda client: client.request("GET", "/myself"),
+                    lambda client: client.request("POST", "/issue", {})),
+                   (GitHubClient, lambda client: client.graphql("query Read { viewer { id } }"),
+                    lambda client: client.graphql("mutation Write { noop }")))
+        for client_type, read, write in clients:
+            for failure in (ConnectionResetError("reset"), gateway()):
+                with self.subTest(client=client_type.__name__, failure=type(failure).__name__):
+                    response = reply()
+                    response.status, response.headers = 200, {}
+                    opener = Mock(side_effect=[failure, TimeoutError("timeout"), response])
+                    self.assertIsNotNone(read(client_type(url.get(client_type, "https://example.invalid"), "synthetic", opener=opener)))
+                    self.assertEqual(opener.call_count, 3)
+                    opener = Mock(side_effect=ConnectionResetError("reset"))
+                    with self.assertRaises(cli.TrackerError) as caught:
+                        write(client_type(url.get(client_type, "https://example.invalid"), "synthetic", opener=opener))
+                    self.assertEqual(caught.exception.category, "unknown-outcome")
+                    opener.assert_called_once()
+
+    def test_a_read_that_cannot_succeed_or_used_its_time_is_not_repeated(self):
+        """A rejected certificate stays rejected, and two full timeouts are enough waiting for one read."""
+        certificate = urllib.error.URLError(ssl.SSLCertVerificationError("untrusted"))
+        for failure, clock, calls in ((certificate, [0, 0], 1), (TimeoutError("timeout"), [0, 30, 60], 2)):
+            opener = Mock(side_effect=failure)
+            with self.subTest(failure=type(failure).__name__), patch.object(core.time, "monotonic", side_effect=clock), \
+                    self.assertRaises(APIError):
+                VikunjaClient("https://example.invalid", "synthetic", timeout=30, opener=opener).get("/tasks")
+            self.assertEqual(opener.call_count, calls)
+
     def test_vikunja_empty_success_cannot_confirm_a_comment_or_authorize_a_retry(self):
         """An accepted POST can have no usable receipt, even with a successful HTTP status."""
         for status, body in ((204, b""), (201, b"{}"), (200, b'{"id":null}'), (200, b'{"id":true}'),
@@ -107,17 +147,16 @@ class TransportTests(unittest.TestCase):
                         self.assertEqual(caught.exception.category, 'transport' if read else 'unknown-outcome')
                         self.assertEqual(caught.exception.retryable, read)
                         self.assertNotIn('fixture-secret', str(caught.exception))
-                        self.assertEqual(opener.call_count, 1)
+                        self.assertEqual(opener.call_count, 3 if read else 1)
 
     def test_http_status_does_not_advertise_repeating_writes(self):
         """A gateway/server failure may follow a write; explicit denials retain their meaning."""
         for method in ('GET', 'POST'):
             for status in (401, 403, 404, 408, 409, 412, 422, 429, 500, 502, 503, 504):
                 with self.subTest(method=method, status=status):
-                    body = io.BytesIO(b'{"detail":"fixture-secret failed","code":123}')
-                    error = urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
-                    self.addCleanup(error.close)
-                    opener = Mock(side_effect=error)
+                    bodies = [io.BytesIO(b'{"detail":"fixture-secret failed","code":123}') for _ in range(3)]
+                    opener = Mock(side_effect=[urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
+                                               for body in bodies])
                     client = VikunjaClient('https://example.invalid', 'fixture-secret', opener=opener)
                     with self.assertRaises(APIError) as caught:
                         client.request(method, '/tasks')
@@ -130,8 +169,9 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(found.category, expected)
                     self.assertEqual(found.retryable, method == 'GET' and status in (408, 429, 500, 502, 503, 504))
                     self.assertNotIn('fixture-secret', str(found))
-                    self.assertTrue(body.closed)
-                    self.assertEqual(opener.call_count, 1)
+                    repeated = method == 'GET' and status in (502, 503, 504)
+                    self.assertEqual(opener.call_count, 3 if repeated else 1)
+                    self.assertTrue(all(body.closed for body in bodies[:opener.call_count]))
 
     def test_unreadable_error_body_keeps_received_status(self):
         """A truncated denial must not become an unknown write or bad input."""
@@ -189,7 +229,7 @@ class TransportTests(unittest.TestCase):
 
     def test_failed_verification_read_does_not_invite_repeating_the_whole_command(self):
         """A successful write followed by a failed GET must remain a single write."""
-        opener = Mock(side_effect=[io.BytesIO(b'{"id":7}'), TimeoutError('timeout')])
+        opener = Mock(side_effect=[io.BytesIO(b'{"id":7}'), *[TimeoutError('timeout')] * 3])
         client = VikunjaClient('https://example.invalid', 'fixture-secret', opener=opener)
 
         def create_then_read():
@@ -197,7 +237,7 @@ class TransportTests(unittest.TestCase):
             return client.get(f"/tasks/{created['id']}")
 
         result = self.diagnostic(cli, create_then_read)
-        self.assertEqual([call.args[0].method for call in opener.call_args_list], ['POST', 'GET'])
+        self.assertEqual([call.args[0].method for call in opener.call_args_list], ['POST', *['GET'] * 3])
         self.assertTrue(result['retryable'])
         self.assertIn('Retry only the failed read', result['error'])
         self.assertIn('may have completed earlier writes', result['error'])

@@ -381,7 +381,22 @@ def _preview_status(result):
     return {"status": "unavailable"}
 
 
-def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None, fetched_base=False):
+def merge_base(root, change):
+    """Merge the exact previewed base commit into the exact previewed task head."""
+    if current_branch(root) != change["branch"] or head_sha(root) != change["head"]:
+        raise AgentBoxError("The task branch moved while its base was checked; retry the command")
+    message = f"Merge branch '{change['base']}' into {change['branch']}"
+    try:
+        git(root, "merge", "--no-ff", "--no-autostash", "--no-overwrite-ignore", "-m", message, change["base_head"], timeout=300)
+    except AgentBoxError as exc:
+        if worktree_operation(root) == "merge":
+            git(root, "merge", "--abort")
+        raise AgentBoxError(f"Could not merge {change['base']} into {change['branch']}; the branch is unchanged. {exc}") from None
+    return {"base": change["base"], "base_head": change["base_head"], "head": head_sha(root)}
+
+
+def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None, fetched_base=False,
+                command=None):
     """Use the branch's actual integration target, with no fetch or ref updates."""
     if not head or not base_head or _is_ancestor(root, base_head, head):
         return None
@@ -410,6 +425,12 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
         message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
     elif fetched_base:
         message += "Check live origin and reconcile the local base before reviewing the parent. Run " + recheck
+    elif status == "clean":
+        message += f"Run agent-box workflow validate {task_id} -- {shlex.join(command) if command else 'COMMAND ARGS'}. "
+        message += (f"It merges {base} first. " if worktree is not None else
+                    f"In a managed task worktree it merges {base} first; elsewhere merge it from a clean {branch} yourself. ")
+        message += f"Then follow the review requirement from agent-box workflow inspect {task_id}"
+        message += f" and retry agent-box workflow finish {task_id}." if worktree is not None else "."
     elif worktree is not None:
         message += (f"Merge {base} in the task worktree at {worktree} and handle conflicts via ab-work step 2. Run "
                     + recheck + f" Then retry agent-box workflow finish {task_id}.")

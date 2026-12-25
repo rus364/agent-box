@@ -1,6 +1,7 @@
 """Branch, base and pull request are derived from Git, never from a tracker comment."""
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -86,8 +87,8 @@ class DerivedIdentityTests(unittest.TestCase):
 class ParentSubtaskBranchTests(unittest.TestCase):
     """Each task keeps its own branch, and a subtask still forks from its parent."""
 
-    def test_begin_recommends_workflow_recovery_for_owned_work(self):
-        """A tracker claim alone would leave the interrupted task's branch unresolved."""
+    def test_begin_continues_the_callers_own_work_and_says_so(self):
+        """Its checkout is locked and clean, so asking for --resume only cost another command."""
         with tempfile.TemporaryDirectory() as directory:
             root = repository(directory)
             parent = Task("7", "1", "Parent", state="In progress", assignees=["1"])
@@ -100,8 +101,19 @@ class ParentSubtaskBranchTests(unittest.TestCase):
             gw.git(root, "branch", "ab/8-child")
             with patch.object(workflow, "WORKFLOW_STATE", Path(directory) / "state"):
                 for task in (parent, child):
-                    with self.subTest(task=task.id), self.assertRaisesRegex(
-                            workflow.TrackerError, f"agent-box workflow begin {task.id} --resume"):
+                    with self.subTest(task=task.id):
+                        result = workflow.begin(root, adapter, task, resume=False)
+                        self.assertTrue(result["branch"].startswith(f"ab/{task.id}-"))
+                        self.assertIn(f"Task {task.id} was already In progress", result["warnings"][0])
+                (root / "tracked").write_text("another session's edit")
+                gw.git(root, "add", "tracked")
+                with self.assertRaisesRegex(workflow.AgentBoxError, "tracked"):
+                    workflow.begin(root, adapter, child, resume=False)
+                gw.git(root, "reset", "--hard")
+                for task, reason in ((replace(child, assignees=["2"]), "assigned to another user"),
+                                     (replace(child, state="In review"), "already In review")):
+                    adapter.get.side_effect = {"7": parent, "8": task}.__getitem__
+                    with self.subTest(reason=reason), self.assertRaisesRegex(workflow.TrackerError, reason):
                         workflow.begin(root, adapter, task, resume=False)
             adapter.update.assert_not_called()
             adapter.set_state.assert_not_called()

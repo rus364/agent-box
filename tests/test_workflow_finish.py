@@ -691,8 +691,8 @@ class NoCodeChildFinishTests(LandingCase):
                 self.assertEqual(self.dispatch(["finish", ident])["state"], "Done")
                 self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
-    def test_stale_ready_snapshot_with_prior_work_requires_resume_and_cannot_invent_origin(self):
-        """Prior evidence or In review must still require deliberate recovery after a stale Ready read."""
+    def test_stale_ready_snapshot_with_prior_work_cannot_invent_origin(self):
+        """Continuing earlier work must not record it as a new start; leaving In review stays deliberate."""
         for state, ident in (("In progress", "9"), ("In review", "10")):
             with self.subTest(state=state):
                 self.child = replace(self.child, id=ident, state=state)
@@ -701,9 +701,10 @@ class NoCodeChildFinishTests(LandingCase):
                 current = self.child
                 if state == "In progress":
                     workflow.save_evidence(self.root, self.child, {"branch_root": ident})
-                with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
-                    self.begin_ready_child(snapshot_state="Ready")
-                self.begin_ready_child(snapshot_state="Ready", resume=True)
+                if state == "In review":
+                    with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
+                        self.begin_ready_child(snapshot_state="Ready")
+                self.begin_ready_child(snapshot_state="Ready", resume=state == "In review")
                 self.assertEqual(current.state, state)
                 self.assertEqual(self.child.state, "In progress")
                 self.assertNotIn("child_start", workflow.read_evidence(self.root, self.child))
@@ -1123,6 +1124,9 @@ class TransitionReadTests(LandingCase):
         checkout, self.root = self.root, user_checkout
         alias = "owner/repo#7"
         self.adapter.get.side_effect = {alias: self.parent, self.parent.id: self.parent}.__getitem__
+        with patch.object(workflow, "_land_in_checkout", return_value={"task": "7"}) as opened:
+            self.assertEqual(self.dispatch(["pr", alias, "--title", "Work", "--body-file", "body"])["canonical_id"], "7")
+        self.assertEqual(opened.call_args.args[4].id, "7")
         for args, state in ((["finish", alias], "In review"), (["land", alias, "merge"], "Done")):
             with self.subTest(args=args):
                 result = self.dispatch(args)
