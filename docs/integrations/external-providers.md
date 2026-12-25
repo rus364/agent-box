@@ -43,8 +43,9 @@ no effort levels.
 **Model defaults** on the connection set a context window, output limit,
 modalities, efforts or preferred effort once. Priority per field: your manual model
 setting, the published value, the connection default, the built-in value. **R** on a
-field resumes inheritance. A preferred effort outside a model's levels uses the
-client default. Claude's `CLAUDE_CODE_EFFORT_LEVEL` and Codex's
+field resumes inheritance. If a model's levels exclude an inherited preferred
+effort, the client default applies; a preference set more specifically than the
+levels is added to them. Claude's `CLAUDE_CODE_EFFORT_LEVEL` and Codex's
 `model_reasoning_effort` in endpoint settings apply only where the levels allow them.
 Interactive Codex keeps your profile's `model_reasoning_effort`; if the model does
 not accept it, pass `-c 'model_reasoning_effort="low"'`, pin an effort on the model,

@@ -54,7 +54,7 @@ The same commands, workflow, tracker, credential grants, k3s, mounts, proxy and
 | Workflow roles | Native or managed | Native or managed | Native scout, otherwise managed | Managed only | Managed only |
 | Reviewer | Fresh native or managed | Fresh native or managed | Managed | Managed | Managed |
 | Quota and status line | `usage claude`, status line | `usage codex` | `usage mcode` | `usage agy`, status line | `freehand status`, no quota or reserve |
-| [Telegram](telegram.md) | Yes | Yes | Yes | Yes | Turn outcomes and idle text |
+| [Telegram](telegram.md) | Yes | Yes | Yes | Yes | Turn outcomes and text, no dialogs |
 | [Remote Control](remote-control.md) | Yes | Yes | No, use `attach` | Yes | No, use Telegram or `attach` |
 | [Herdr Desktop](herdr.md) | Yes | Yes | Yes | Yes | No |
 | [Personal browser](browser.md#personal-desktop-browser) | Yes | Yes | Yes | Yes | Isolated browser only |

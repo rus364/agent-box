@@ -16,8 +16,8 @@ image; this needs no change to existing box runtimes.
 
 Git, `gh`, `glab`, registry, kubeconfig and cloud credentials reach a box as
 filtered private copies, never bind mounts of host files: the host stays the source
-of truth and box changes are discarded. Copies are read-only unless a tool must
-write refreshed tokens. A box keeps its creation-time selection, and copies that
+of truth and box changes are discarded. Git, `gh` and `glab` copies are writable;
+the others are read-only unless a tool must write refreshed tokens. A box keeps its creation-time selection, and copies that
 expire quickly (registries, kubeconfigs, cloud) are re-rendered at every launch.
 
 - **GitHub token** is forwarded by name, so it never appears in argv. An earlier
@@ -43,9 +43,9 @@ and TLS trust, which must therefore match.
 ## Remote Control
 
 - One private app-server per session, on a Unix socket only. The one-per-`CODEX_HOME`
-  slot is a lock: two servers on one identity conflict. For the same reason host
-  `config apply` disables the native daemon's Remote Control without touching its
-  process.
+  slot is a lock: two servers on one identity conflict. For the same reason,
+  with Codex Remote Control enabled in agent-box, host `config apply` disables the
+  native daemon's Remote Control without touching its process.
 - The first transport probe is short so a slow connection does not delay the TUI;
   explicit `--remote-control` waits longer because pairing only happens before it
   starts. The remote client cannot carry `--add-dir`, so an explicit fallback goes

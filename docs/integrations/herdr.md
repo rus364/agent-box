@@ -16,14 +16,17 @@ Finish edits to Herdr's `programs.json`, Codex's `hooks.json` and Claude's
 `settings.json` before the first Desktop launch, `agent-box config apply`, a package
 update or uninstall: agent-box stops and reports the file if it changed meanwhile,
 and may leave `.agent-box-edit-*` copies of displaced saves. A linked Claude
-`settings.json` is kept, but Claude's recovery needs a regular file.
+`settings.json` or Codex `hooks.json` is kept, but recovery needs a regular file.
+Automatic recovery also needs a system-owned Python 3.11 or newer; when the
+installer uses a private one, agent-box looks for `/usr/bin/python3`.
 
 To opt out, set `host.herdr_desktop` to `false` and run `agent-box config apply`,
 or run `agent-box uninstall` from a host terminal outside agent-box before removing
 the package. Only unchanged entries are removed; conflicting or edited ones are kept
 and reported, and uninstall keeps the registration until cleanup succeeds. Run apply
 from each combination of `HERDR_APP_HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`
-you used. If another program owns a menu key, agent-box uses a free one. If a
+you used, and stop recoverable sessions in other state profiles before uninstalling.
+If another program owns a menu key, agent-box uses a free one. If a
 provider-only `CODEX_HOME` or `CLAUDE_CONFIG_DIR` override differs from the home
 holding the hooks, you get live reattach and manual resume only.
 
@@ -59,7 +62,8 @@ reproduce. Live reattach still works, but select the conversation yourself after
 - Claude with Bedrock, Vertex AI, Foundry or a credential helper;
 - MiniMax with custom providers, ambiguous settings, or options other than none,
   one prompt, `-- PROMPT`, `--session`, `--resume`, `--continue` or `-c`;
-- MiniMax or Antigravity with an OAuth credential refreshed by the provider.
+- Claude or Antigravity with an OAuth login its CLI has refreshed since. Check that
+  the account is the same, then use the resume command agent-box prints.
 
 ```bash
 codex resume                                       # or claude --resume
@@ -104,5 +108,7 @@ recovery and ends its agent on unpause.
   host hooks need `agent-box` on PATH.
 - An unreadable recovery record or settings leaves the previous terminal as owner;
   live panes still attach.
+- If closing a pane in Desktop leaves its agent running, use `agent-box --host stop`
+  for host panes or `agent-box stop` for boxed ones.
 - Host image paste uses the CLI's clipboard; boxes use
   [Ctrl+V](clipboard.md).

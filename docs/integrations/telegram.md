@@ -32,8 +32,8 @@ notifications are silent.
 
 `--notify` enables configured notices for one launch even if the environment sets
 `AGENT_BOX_NOTIFY_OFF=1`; `--no-notify` or `--env AGENT_BOX_NOTIFY_OFF=1` keeps them
-off. Codex runs with `--no-daemon` when notices are configured or opted out, and a
-second client of a shared server cannot override them. If you connect with
+off. Codex runs with `--no-daemon` when notices are configured or opted out,
+because a shared server can reuse the first client's environment for later hooks. If you connect with
 `--remote`, the server's hooks apply: agent-box refuses `--notify` or an opt-out
 for that launch, so clear the overrides and manage notices on the server. Local
 Codex launches without confirmed isolation and external API launches send
@@ -42,7 +42,8 @@ notices only.
 Saving or `agent-box config apply` writes hooks into `~/.claude/settings.json` and
 `~/.codex/hooks.json`, so native CLI launches notify too while `agent-box` is on
 PATH. Disabling or uninstalling removes unchanged hooks; edited ones stay and can
-still run. MiniMax and agent-box sessions get temporary hooks in the profile.
+still run, and a custom Codex `notify` setting can send its own notice. MiniMax
+sessions started by agent-box get temporary hooks in the profile.
 Antigravity runs `agent-box notify agy` from its own hooks and keeps your groups in
 `~/.gemini/config/hooks.json`. Freehand uses `hooks.post_turn` in `~/.freehand/config.json`; run
 `config apply` on the host, and if you have no `notify` preference it is set to
