@@ -635,11 +635,12 @@ members with Space and press Enter. You can mix one-line scripts and built-in
 indicators. To add another standalone indicator, open the group and choose
 **Add member**.
 
-Use **Move up** and **Move down** to order enabled indicators, groups or group
-members. Disabling an indicator preserves its position. Choose **Standalone**
-in a member's rotation settings to move it out of the group, or open a group
-and confirm **Dissolve group** to put all its members back in the display
-order. Save from the main menu.
+Use the Left and Right arrow keys in **Usage** or an open group to move
+enabled indicators, groups or group members earlier or later. Disabling an
+indicator preserves its position. Choose **Standalone** in a member's rotation
+settings to move it out of the group, or open a group and confirm
+**Dissolve group** to put all its members back in the display order. Save from
+the main menu.
 
 You can configure up to nine named scripts in any mix of output modes. Each
 command runs with the permissions and environment of the process drawing the

@@ -53,6 +53,7 @@ terminals and keeps the terminal's background.
 | Key | Action |
 | --- | --- |
 | Up / Down, Home / End, Page Up / Page Down | Move |
+| Left / Right | Reorder the selected item in model lists and Usage; elsewhere Left goes back |
 | Space | Toggle or cycle the current value |
 | Enter | Open a section, choice list or editor |
 | `?` | Full help for the selected item |
@@ -88,12 +89,13 @@ indicators, and the members of each rotation group. Select a group to edit
 its members, or press `?` for its member names when the row is clipped.
 Choose **Add indicator** to create a named script. Choose **Add rotation
 group**, enter a name and select its members with Space. Enter creates the
-group. Escape cancels creation. Open a group to add another member, move
-the group or dissolve it. **Standalone** removes a member from its group.
+group. Escape cancels creation. Open a group to reorder its members, add
+another member or dissolve it. **Standalone** removes a member from its group.
 **Dissolve group** replaces the group with its members in order, including
 disabled members.
 
-**Move up** and **Move down** skip disabled entries and preserve their slots.
+Use Left and Right in **Usage** or an open rotation group to move the selected
+item earlier or later; moves skip disabled entries and preserve their slots.
 Gemini and third-party Antigravity usage are independent opt-ins. Usage supports
 up to nine named scripts in any mix of output modes. New scripts start disabled
 with a color unused by the other named scripts. Select **Default** to restore
@@ -197,7 +199,8 @@ If browser cleanup is pending behind a symlink, restore the original profile
 or configuration directory at the reported location and retry apply or uninstall.
 
 **Model lists.** Worker, scout, sync and reviewer models are ordered
-candidate lists: add, reorder, change effort or speed, or remove a candidate.
+candidate lists: use Left and Right to reorder candidates in the list, or
+open an entry to change its model, effort or speed, or remove it.
 The picker offers built-in Codex, Claude Code, MiniMax Code and Antigravity
 models alongside configured models from enabled
 [external API connections](integrations/external-providers.md#workflow).

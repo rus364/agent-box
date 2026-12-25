@@ -1206,30 +1206,42 @@ def edit(config, *, project=None, personal=None):
             return detail or explanation
         return detail + "\n\n" + explanation
 
-    def choose(screen, rows, title, index=0, explanation="", details=None, searchable=False):
+    def choose(screen, rows, title, index=0, explanation="", details=None, searchable=False, reorder=None):
         """Pick one row; ``details`` describe each row under the cursor, ``explanation`` is the field's help behind ?.
 
         ``searchable`` lets typed text, spaces included, narrow the rows to those
         containing it regardless of case, for lists as long as a provider's
         catalog; Enter then chooses and Esc clears the filter before leaving.
-        The result is always an index into ``rows``."""
-        query = ""
+        ``reorder`` enables Left/Right reordering in place and stops Left from
+        leaving the screen; ``reorder(index, step)`` returns ``(rows, details,
+        index)`` after a move, a short reason string when refused, or ``None``
+        when the row does not move. The result is always an index into ``rows``."""
+        query, notice = "", ""
         while True:
             shown = [i for i, row in enumerate(rows) if query.casefold() in row.casefold()]
             if index not in shown:
                 index = shown[0] if shown else index
             help_text = details[index] if details and shown else explanation
+            controls = ("Enter open  ←→ order" if reorder
+                        else "Type to filter  Enter choose" if searchable else "Enter choose") + "  ? help  Esc back"
             usable = paint(screen, [rows[i] for i in shown] or [f"No row contains {query!r}"],
                            shown.index(index) if shown else 0, title + (f"  [filter: {query}]" if query else ""),
-                           help_text, controls=("Type to filter  Enter choose" if searchable else "Enter choose")
-                           + "  ? help  Esc back")
+                           help_text, notice, controls=controls)
             key = screen.get_wch()
-            if key in ("\x1b", curses.KEY_LEFT):
+            if key == "\x1b" or (key == curses.KEY_LEFT and reorder is None):
                 if query:
                     query = ""
                     continue
                 return None
             if not usable:
+                continue
+            if reorder is not None and not query and key in (curses.KEY_LEFT, curses.KEY_RIGHT) and shown:
+                moved_to = reorder(index, -1 if key == curses.KEY_LEFT else 1)
+                if isinstance(moved_to, str):
+                    notice = moved_to
+                elif moved_to is not None:
+                    rows, details, index = moved_to
+                    notice = ""
                 continue
             if searchable and key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 query = query[:-1]
@@ -1239,11 +1251,12 @@ def edit(config, *, project=None, personal=None):
                 continue
             destination = moved(key, shown.index(index), len(shown), screen) if shown else None
             if destination is not None:
-                index = shown[destination]
+                index, notice = shown[destination], ""
             elif key in (" ", "\n", "\r") and shown:
                 return index
             elif key in ("?", curses.KEY_F1):
-                full_help(screen, title, described(help_text, explanation))
+                shown_help = notice + "\n\n" + help_text if notice else help_text
+                full_help(screen, title, described(shown_help, explanation))
 
     def check(screen, options, title, chosen, details, explanation="", marks=None, labels=None):
         """Toggle members of a fixed vocabulary; the result keeps the vocabulary's order, None on Esc.
@@ -1354,13 +1367,27 @@ def edit(config, *, project=None, personal=None):
         review = draft["workflow"]["review"]
         reviewer_list = path[:2] == ("workflow", "review")
         title = " / ".join(label_for(part, path[:i]) for i, part in enumerate(path))
-        while True:
+
+        def list_rows():
             final = review["final_reviewer"] if reviewer_list else None
             rows = [f"{number}. " + ("[Final] " if spec == final else "") + candidate_label(spec)
                     for number, spec in enumerate(models, 1)] + ["Add model"]
-            details = [f"Candidate {number}: Enter to change its model, effort or speed, move it or remove it. " + help_for(path)
+            details = [f"Candidate {number}: Left/Right to reorder; Enter to change its model, effort or speed, or remove it. " + help_for(path)
                        for number in range(1, len(models) + 1)] + ["Append a candidate. " + help_for(path)]
-            index = choose(screen, rows, title, min(index, len(rows) - 1), details=details)
+            return rows, details
+
+        def reorder(at, step):
+            nonlocal changed
+            target = at + step
+            if at >= len(models) or not 0 <= target < len(models):
+                return None
+            models[at], models[target] = models[target], models[at]
+            changed = True
+            return (*list_rows(), target)
+
+        while True:
+            rows, details = list_rows()
+            index = choose(screen, rows, title, min(index, len(rows) - 1), details=details, reorder=reorder)
             if index is None:
                 return changed
             if index == len(models):
@@ -1370,20 +1397,26 @@ def edit(config, *, project=None, personal=None):
                     models.append(model_entry({"provider": provider, "model": model, "api_provider": api}))
                     changed = True
                 continue
+            final = review["final_reviewer"] if reviewer_list else None
             spec = models[index]
-            actions = [f"Model: {spec['model']} [{spec['provider']}{'@' + spec['api_provider'] if spec.get('api_provider') else ''}]",
-                       f"Effort: {spec['effort']}", f"Speed: {spec.get('speed', 'inherit')}",
-                       "Move up", "Move down", "Remove"]
             effort_about = "Reasoning effort; default omits agent-box's effort override."
-            details = ["Choose the CLI, API and model.", effort_about,
-                       help_for(("workflow", "speed")), "Prefer this candidate earlier.",
-                       "Prefer this candidate later.", "Delete this candidate from the list."]
+            items = [
+                ("model", f"Model: {spec['model']} [{spec['provider']}{'@' + spec['api_provider'] if spec.get('api_provider') else ''}]",
+                 "Choose the CLI, API and model."),
+                ("effort", f"Effort: {spec['effort']}", effort_about),
+                ("speed", f"Speed: {spec.get('speed', 'inherit')}", help_for(("workflow", "speed"))),
+                ("remove", "Remove", "Delete this candidate from the list."),
+            ]
             if reviewer_list and not project_mode:
-                actions.append("Use as final reviewer")
-                details.append("Choose this candidate for the final stage without changing its ordinary priority.")
-            action = choose(screen, actions, f"{title} / {index + 1}", 0, details=details)
+                items.append(("final", "Use as final reviewer",
+                              "Choose this candidate for the final stage without changing its ordinary priority."))
+            picked = choose(screen, [label for _, label, _ in items], f"{title} / {index + 1}", 0,
+                            details=[detail for _, _, detail in items])
+            if picked is None:
+                continue
+            action = items[picked][0]
             was_final = spec == final
-            if action == 0:
+            if action == "model":
                 chosen = pick_model(screen, spec)
                 current = (spec["provider"], spec.get("api_provider", ""), spec["model"])
                 if chosen is not None and chosen != current:
@@ -1400,38 +1433,32 @@ def edit(config, *, project=None, personal=None):
                     elif spec["effort"] not in candidate_efforts({**spec, "effort": "default"}, draft):
                         spec["effort"] = "default"
                     changed = True
-            elif action == 1:
+            elif action == "effort":
                 catalogs = model_catalog() if spec["provider"] == "agy" and not spec.get("api_provider") else None
                 options = candidate_efforts(spec, draft, catalogs)
-                picked = choose(screen, list(options), f"{title} / {index + 1} / effort",
-                                options.index(spec["effort"]) if spec["effort"] in options else 0,
-                                explanation=effort_about, details=[EFFORT_HELP.get(option, effort_about) for option in options])
-                if picked is not None:
-                    spec["effort"], changed = options[picked], True
-            elif action == 2:
+                chosen_effort = choose(screen, list(options), f"{title} / {index + 1} / effort",
+                                       options.index(spec["effort"]) if spec["effort"] in options else 0,
+                                       explanation=effort_about, details=[EFFORT_HELP.get(option, effort_about) for option in options])
+                if chosen_effort is not None:
+                    spec["effort"], changed = options[chosen_effort], True
+            elif action == "speed":
                 restriction = speed.configuration_error(spec["provider"], {**spec, "speed": "standard"})
                 options = ("inherit",) if restriction else speed.SPEEDS
                 current = spec.get("speed", "inherit")
-                picked = choose(screen, list(options), f"{title} / {index + 1} / speed",
-                                options.index(current) if current in options else 0,
-                                explanation=f"{restriction}." if restriction else help_for(("workflow", "speed")),
-                                details=None if restriction else [SPEED_HELP[option] for option in options])
-                if picked is not None:
-                    spec["speed"], changed = options[picked], True
-            elif action == 3 and index:
-                models[index - 1], models[index] = models[index], models[index - 1]
-                index, changed = index - 1, True
-            elif action == 4 and index < len(models) - 1:
-                models[index + 1], models[index] = models[index], models[index + 1]
-                index, changed = index + 1, True
-            elif action == 5:
+                chosen_speed = choose(screen, list(options), f"{title} / {index + 1} / speed",
+                                      options.index(current) if current in options else 0,
+                                      explanation=f"{restriction}." if restriction else help_for(("workflow", "speed")),
+                                      details=None if restriction else [SPEED_HELP[option] for option in options])
+                if chosen_speed is not None:
+                    spec["speed"], changed = options[chosen_speed], True
+            elif action == "remove":
                 del models[index]
                 changed = True
             if not project_mode:
-                if action == 6 or was_final and spec != final:
+                if action == "final" or (action != "remove" and was_final and spec != final):
                     review["final_reviewer"] = model_entry(spec)
                     changed = True
-                elif action == 5 and was_final and not reviewer_list_contains(final, review["models"], review["tiers"]):
+                elif action == "remove" and was_final and not reviewer_list_contains(final, review["models"], review["tiers"]):
                     review["final_reviewer"] = model_entry({})
 
     def keep_tools(notice):

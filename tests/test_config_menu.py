@@ -715,8 +715,8 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(initial["order"], ["mcode", "group:Team", "claude", "agy"])
 
         moved, screen = self.edit(grouped.config, [
-            *enter, *pick(1), *pick(1), "\n", *pick(3), "\x1b",
-            *pick(4), "\x1b", *save,
+            *enter, *pick(1), *pick(1), "\n", "\x1b",
+            curses.KEY_LEFT, "\x1b", curses.KEY_RIGHT, *save,
         ])
         first = next(frame for frame in screen.frames if frame.startswith("Usage "))
         self.assertIn("[on] (3) Team · Codex, Builds, Antigravity third-party", first)
@@ -1052,9 +1052,9 @@ class ConfigMenuTests(unittest.TestCase):
         keys = [*opened,
                 "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * (len(AGENT_PROVIDERS) + claude_suggestion), "\n",   # add the first Claude suggestion
                 curses.KEY_END, "\n", curses.KEY_HOME, "\n", *"gpt-6-astra", "\n",       # add a custom Codex model
-                curses.KEY_HOME, curses.KEY_DOWN, "\n", *[curses.KEY_DOWN] * 3, "\n",        # move it up
-                curses.KEY_HOME, "\n", curses.KEY_DOWN, "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3, "\n",  # effort high
-                curses.KEY_HOME, "\n", *[curses.KEY_DOWN] * 2, "\n", curses.KEY_END, "\n",                        # speed fast
+                curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_LEFT,                       # move it up in the list
+                "\n", curses.KEY_DOWN, "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3, "\n",  # effort high
+                "\n", *[curses.KEY_DOWN] * 2, "\n", curses.KEY_END, "\n",                    # speed fast
                 "\x1b"]
         cancelled, _ = self.edit(config, [*keys, "\x1b", "\x1b", "\x1b"])
         self.assertIsNone(cancelled)
@@ -1085,14 +1085,153 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(result.config.workflow.review.final_reviewer, second)
         self.assertFalse(config.workflow.review.final_review)
         edit_list = [*opened, *select("models", path), "\n"]
-        moved, screen = self.edit(result.config, [*edit_list, curses.KEY_DOWN, "\n",
-                                                  *[curses.KEY_DOWN] * 3, "\n", "\x1b", *saving])
+        moved, screen = self.edit(result.config, [*edit_list, curses.KEY_DOWN, curses.KEY_LEFT, "\x1b", *saving])
         self.assertEqual(moved.config.workflow.review.models, [second, first])
         self.assertEqual(moved.config.workflow.review.final_reviewer, second)
         self.assertTrue(any("[Final]" in line and "thorough" in line for line in screen.drawn))
         changed, _ = self.edit(moved.config, [*edit_list, curses.KEY_DOWN, "\n", curses.KEY_END, "\n",
                                               "\x1b", *saving])
         self.assertEqual(changed.config.workflow.review.final_reviewer, first)
+
+    def test_candidate_arrows_reorder_both_ways_and_keep_edges_and_add_row_safe(self):
+        """Left and Right reorder candidates in place without leaving the list or marking edge no-ops as edits."""
+        import curses
+        from agent_box.config import model_entry
+
+        first = model_entry({"provider": "claude", "model": "first", "effort": "medium"})
+        second = model_entry({"provider": "codex", "model": "second", "effort": "high"})
+        third = model_entry({"provider": "mcode", "model": "minimax/MiniMax-M4", "effort": "default"})
+        config = Config()
+        config.workflow.worker.models = [first, second, third]
+        opened = [*select("workflow"), "\n", *select("worker", ("workflow",)), "\n",
+                  *select("models", ("workflow", "worker")), "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+
+        # Move right twice, then left once; the cursor follows the moved item on each press.
+        reordered, _ = self.edit(config, [
+            *opened, curses.KEY_RIGHT, curses.KEY_RIGHT, curses.KEY_LEFT, "\x1b", *save,
+        ])
+        self.assertEqual(reordered.config.workflow.worker.models, [second, first, third])
+
+        # Reordering in a project draft records the override even when leaving with Esc.
+        project_moved, _ = self.edit(config, [*opened, curses.KEY_RIGHT, "\x1b", *save], project={})
+        self.assertEqual(project_moved.project["workflow"]["worker"]["models"], [second, first, third])
+
+        # Edge presses and Left/Right on Add model stay in the list and leave the draft untouched.
+        untouched, screen = self.edit(config, [
+            *opened,
+            curses.KEY_LEFT,                         # top edge: no-op
+            curses.KEY_DOWN, curses.KEY_DOWN,
+            curses.KEY_RIGHT,                        # bottom edge: no-op
+            curses.KEY_END, curses.KEY_LEFT, curses.KEY_RIGHT,  # Add model: stays in list
+            curses.KEY_HOME, "\n",                   # still in candidate list; open candidate 1
+            curses.KEY_LEFT,                         # item submenu keeps Left as back
+            "\x1b", *save,
+        ], project={})
+        self.assertEqual(untouched.project, {})
+        self.assertFalse(any("Draft updated; save to keep changes" in frame for frame in screen.frames))
+        item_frames = [frame for frame in screen.frames if frame.startswith("Workflow / Workers / Models / 1 ")]
+        self.assertTrue(item_frames)
+        for removed_action in ("Move up", "Move down"):
+            self.assertFalse(any(removed_action in frame for frame in item_frames))
+
+        # Left on Add model in an empty list also stays in the list.
+        empty_screen = Screen([*opened, curses.KEY_LEFT, "?", "\x1b", "\x1b", "\x1b", "\x1b", "\x1b"])
+        self.edit(Config(), [], screen=empty_screen)
+        self.assertTrue(any("Append a candidate." in frame and "PgUp/PgDn: scroll" in frame
+                            for frame in empty_screen.frames))
+
+    def test_usage_arrows_skip_disabled_rows_explain_refused_moves_and_stay_in_list(self):
+        """Usage arrows reorder enabled items and group members, explain blocked moves, and keep Left in the list."""
+        import curses
+
+        disabled_script = "command:off"
+        config = Config(usage={
+            "enabled": ["claude", "codex", "agy"],
+            "commands": {disabled_script: {"name": "OffScript", "command": "echo off"}},
+            "groups": {"Active": ["codex", "mcode", "agy"], "Paused": ["agy-third-party"]},
+            "order": ["claude", disabled_script, "group:Active", "group:Paused"],
+        })
+        enter = [*select("usage"), "\n"]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        keys = [
+            *enter,
+            curses.KEY_LEFT,                         # first enabled row cannot move earlier
+            curses.KEY_RIGHT,                        # skips disabled script to swap with Active; clears notice
+            curses.KEY_RIGHT,                        # Paused is disabled, so no later enabled neighbor
+            curses.KEY_DOWN,                         # move to Paused; clears notice
+            curses.KEY_LEFT,                         # disabled group explains why it cannot move
+            curses.KEY_UP, curses.KEY_UP,            # move to OffScript; clears notice
+            curses.KEY_RIGHT,                        # disabled indicator explains why it cannot move
+            curses.KEY_END, curses.KEY_LEFT,         # + Add rotation group stays in Usage
+            curses.KEY_UP, curses.KEY_LEFT,          # + Add indicator stays in Usage
+            curses.KEY_HOME, "\n",                   # open Active (now at index 0)
+            curses.KEY_LEFT,                         # first enabled member cannot move earlier
+            curses.KEY_RIGHT,                        # skips disabled mcode to swap with agy; clears notice
+            curses.KEY_UP, curses.KEY_LEFT,          # disabled member mcode explains why it cannot move
+            curses.KEY_END, curses.KEY_LEFT,         # Dissolve group stays in group menu
+            curses.KEY_UP, curses.KEY_LEFT,          # Add member stays in group menu
+            curses.KEY_HOME, "\n",                   # open member agy
+            curses.KEY_LEFT,                         # indicator menu keeps Left as back
+            "\x1b", *save,
+        ]
+        result, screen = self.edit(config, keys, probe_catalogs=False)
+        self.assertEqual(result.config.usage["order"], ["group:Active", disabled_script, "claude", "group:Paused"])
+        self.assertEqual(result.config.usage["groups"]["Active"], ["agy", "mcode", "codex"])
+
+        usage_frames = [frame for frame in screen.frames if frame.startswith("Usage ")]
+        # Verify refusal notices appear and clear after a successful move or cursor movement.
+        self.assertIn("No enabled neighbor in that direction", usage_frames[1])
+        self.assertNotIn("No enabled neighbor in that direction", usage_frames[2])
+        self.assertIn("No enabled neighbor in that direction", usage_frames[3])
+        self.assertNotIn("No enabled neighbor in that direction", usage_frames[4])
+        self.assertIn("Enable a member to move this group", usage_frames[5])
+        self.assertNotIn("Enable a member to move this group", usage_frames[6])
+        self.assertIn("Enable this indicator to move it", usage_frames[8])
+
+        group_frames = [frame for frame in screen.frames if frame.startswith("Rotation group Active ")]
+        self.assertIn("No enabled neighbor in that direction", group_frames[1])
+        self.assertNotIn("No enabled neighbor in that direction", group_frames[2])
+        self.assertIn("Enable this indicator to move it", group_frames[4])
+        for removed_action in ("Move group up", "Move group down"):
+            self.assertFalse(any(removed_action in frame for frame in group_frames))
+
+        indicator_frames = [frame for frame in screen.frames if frame.startswith("Antigravity Gemini ")]
+        self.assertTrue(indicator_frames)
+        for removed_action in ("Move up", "Move down"):
+            self.assertFalse(any(removed_action in frame for frame in indicator_frames))
+
+    def test_reorderable_lists_show_arrow_hint_at_minimum_width_and_other_lists_keep_left_as_back(self):
+        """The arrow hint fits at 40 columns only on reorderable lists; other choice screens keep Left as back."""
+        import curses
+
+        config = Config(usage={
+            "enabled": ["claude", "codex"],
+            "groups": {"Team": ["claude", "codex"]},
+            "order": ["group:Team"],
+        })
+        keys = [
+            *select("workflow"), "\n", *select("worker", ("workflow",)), "\n",
+            *select("models", ("workflow", "worker")), "\n", "\x1b", "\x1b", "\x1b",
+            *select("usage"), "\n", "\n", "\x1b", "\x1b",
+            *select("agents"), "\n", *select("default", ("agents",)), "\n",
+            curses.KEY_LEFT,                         # ordinary choice list leaves on Left
+            "\x1b", "\x1b",
+        ]
+        screen = Screen(keys, sizes=[(8, 40)])
+        self.edit(config, [], screen=screen, probe_catalogs=False)
+
+        for prefix in ("Workflow / Workers / Models ", "Usage ", "Rotation group Team "):
+            with self.subTest(screen=prefix):
+                frame = next(frame for frame in screen.frames if frame.startswith(prefix))
+                bottom = frame.splitlines()[-1]
+                for token in ("Enter open", "←→ order", "? help", "Esc back"):
+                    self.assertIn(token, bottom)
+
+        default_frame = next(frame for frame in screen.frames if frame.startswith("agents.default "))
+        self.assertNotIn("←→ order", default_frame.splitlines()[-1])
+        after_default = screen.frames[screen.frames.index(default_frame) + 1]
+        self.assertTrue(after_default.startswith("agent-box config / Agents "))
 
     def test_resetting_the_models_list_requires_a_remaining_final_candidate(self):
         """Reset must not leave an unlisted reviewer active or remove a choice still listed in a tier."""

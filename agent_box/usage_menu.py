@@ -77,9 +77,12 @@ def edit_layout(data, choose, input_value, check):
                 color_value(value)
                 layout.colors[key] = value
 
-    def move(key, step, group=""):
-        if not layout.move(key, step, group):
-            raise AgentBoxError("No enabled neighbor in that direction")
+    def reorder_error(key, step, group=""):
+        if layout.move(key, step, group):
+            return ""
+        if not layout.enabled(key):
+            return "Enable a member to move this group" if key.startswith(GROUP_PREFIX) else "Enable this indicator to move it"
+        return "No enabled neighbor in that direction"
 
     def indicator(key):
         selected, notice = 0, ""
@@ -93,9 +96,6 @@ def edit_layout(data, choose, input_value, check):
             ]
             if not layout.multiple(key):
                 actions.append((f"Rotation group ({group or 'standalone'})", lambda: select_group(key)))
-            if active:
-                actions += [("Move up", lambda: move(key, -1, group)),
-                            ("Move down", lambda: move(key, 1, group))]
             explanation = notice
             if is_command:
                 explanation = notice or ("Status-line redraws run enabled scripts when their "
@@ -159,14 +159,28 @@ def edit_layout(data, choose, input_value, check):
     def group_menu(key):
         name = key[len(GROUP_PREFIX):]
         selected, notice = 0, ""
+        actions = ["Add member", "Dissolve group"]
         while name in layout.groups:
             members = layout.groups[name]
-            actions = ["Move group up", "Move group down", "Add member", "Dissolve group"]
-            rows = [indicator_row(member) for member in members] + actions
-            details = [indicator_details(member) for member in members] + [""] * len(actions)
-            if notice:
-                details = ["\n".join(filter(None, (notice, detail))) for detail in details]
-            selected = choose(rows, f"Rotation group {name}", min(selected, len(rows) - 1), details=details)
+
+            def group_rows(banner=""):
+                rows = [indicator_row(member) for member in members] + actions
+                details = [indicator_details(member) for member in members] + [""] * len(actions)
+                if banner:
+                    details = ["\n".join(filter(None, (banner, detail))) for detail in details]
+                return rows, details
+
+            def reorder(at, step):
+                if at >= len(members):
+                    return None
+                member = members[at]
+                if problem := reorder_error(member, step, name):
+                    return problem
+                return (*group_rows(), members.index(member))
+
+            rows, details = group_rows(notice)
+            selected = choose(rows, f"Rotation group {name}", min(selected, len(rows) - 1),
+                              details=details, reorder=reorder)
             if selected is None:
                 return
             notice = ""
@@ -191,33 +205,44 @@ def edit_layout(data, choose, input_value, check):
                 if picked is not None:
                     layout.regroup(options[picked], name)
                     selected += 1
-            else:
-                try:
-                    move(key, -1 if action == "Move group up" else 1)
-                except AgentBoxError as exc:
-                    notice = str(exc)
 
     selected, notice = 0, ""
-    help_text = ("Open an indicator or group to edit it. Moves skip disabled rows. "
-                 "New script indicators start disabled. Open a group or press ? for its members.")
+    help_text = ("Use Left/Right to reorder enabled items; moves skip disabled rows. "
+                 "Open an indicator or group to edit it. New script indicators start disabled. "
+                 "Open a group or press ? for its members.")
     while True:
-        keys = layout.rows()
-        rows, details = [], []
-        for key in keys:
-            if key.startswith(GROUP_PREFIX):
-                name = key[len(GROUP_PREFIX):]
-                members = layout.groups[name]
-                state = "[on]" if layout.enabled(key) else "[off]"
-                names = ", ".join(layout.label(member) for member in members)
-                rows.append(f"{state} ({len(members)}) {name} · {names}")
-                details.append(group_details(name, members))
-            else:
-                rows.append(indicator_row(key))
-                details.append(indicator_details(key))
-        rows += ["+ Add indicator", "+ Add rotation group"]
-        details += ["Add a named shell script.", "Name a group and choose its standalone members."]
-        details = ["\n".join(part for part in (notice, detail, help_text) if part) for detail in details]
-        selected = choose(rows, "Usage", min(selected, len(rows) - 1), details=details)
+        keys = []
+
+        def main_rows(banner=""):
+            keys[:] = layout.rows()
+            rows, details = [], []
+            for key in keys:
+                if key.startswith(GROUP_PREFIX):
+                    name = key[len(GROUP_PREFIX):]
+                    members = layout.groups[name]
+                    state = "[on]" if layout.enabled(key) else "[off]"
+                    names = ", ".join(layout.label(member) for member in members)
+                    rows.append(f"{state} ({len(members)}) {name} · {names}")
+                    details.append(group_details(name, members))
+                else:
+                    rows.append(indicator_row(key))
+                    details.append(indicator_details(key))
+            rows += ["+ Add indicator", "+ Add rotation group"]
+            details += ["Add a named shell script.", "Name a group and choose its standalone members."]
+            details = ["\n".join(part for part in (banner, detail, help_text) if part) for detail in details]
+            return rows, details
+
+        def reorder(at, step):
+            if at >= len(keys):
+                return None
+            key = keys[at]
+            if problem := reorder_error(key, step):
+                return problem
+            rows, details = main_rows()
+            return rows, details, keys.index(key)
+
+        rows, details = main_rows(notice)
+        selected = choose(rows, "Usage", min(selected, len(rows) - 1), details=details, reorder=reorder)
         if selected is None:
             return layout.to_dict()
         notice = ""
