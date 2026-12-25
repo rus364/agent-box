@@ -322,6 +322,19 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(self.run_workflow(*launch, "--managed")["backend"], "managed")
             run.assert_called_once()
 
+    def test_a_pinned_sync_model_opens_natively_past_the_reserve(self):
+        """A pin already bypasses the reserve in the plain command; --native names the same model."""
+        self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
+        install_profiles(self.config)
+        self.config.workflow.pins["sync"] = [candidate("codex", "gpt-sync", "high")]
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with routing_session("codex"), patch.object(workflow, "usage_snapshot", return_value=exhausted):
+            for flags in ((), ("--native",)):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.run_workflow("sync", "1", *flags)["launch"], "native")
+                    self.report.write_text("Sync: UNCHANGED\n")
+                    self.run_workflow("sync", "1", "--result", str(self.report))
+
     def test_named_model_sync_refuses_native_without_a_matching_profile(self):
         """The refusal keeps the user's model and event in the command to run, and leaves no pending record."""
         for session, spec, reason in (("codex", "codex:other:high", "matches no installed native profile"),

@@ -490,15 +490,14 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   remaining and a future reset. Set 0 to skip only exhausted windows. The rule
   applies with or without task tiers; session pins and external API candidates
   bypass it. An all-excluded error names the list and reserve. Explicit
-  `--native` also checks the configured opener; at the reserve it refuses before
+  `--native` also checks the configured opener, except a session pin; at the reserve it refuses before
   creating a handoff or starting a review or plan sync run and names the managed command
   to select a fallback. This check consumes no balancing turn. An empty reviewer
   list has no candidate to check.
 - **Native handoff at launch.** The plain managed command (`workflow delegate`,
   `workflow review` or `workflow sync` without `--native` or `--managed`)
-  selects after reserve filtering and any balancing. When the list allows
-  native execution and the session's CLI can run the selected built-in
-  candidate on a verified profile with inherited speed, it returns a
+  selects after reserve filtering and any balancing. When
+  the session's CLI can run the selected built-in candidate on a verified profile with inherited speed, it returns a
   `launch: native` [handoff](#text-delivery) with `profile`, `message` and
   `result_command`, plus `task_call` for a MiniMax scout. A reserve fallback
   can qualify even after inspection reported `managed`. Use the plain

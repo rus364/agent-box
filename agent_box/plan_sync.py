@@ -720,7 +720,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             raise AgentBoxError(f"--model {model} cannot run: {exc}. Fix: correct its CLI, sign-in, API key or the "
                                 "model spec, then rerun; no sync started and no other model ran") from None
         if native and not route:
-            raise workflow.native_model_refusal(model, "sync", selected, managed_command)
+            raise workflow.native_model_refusal(model, "sync", selected, managed_command, provider)
     elif native:
         route = workflow.execution(config, "sync", tier, task.id, event=event)
         workflow.native_provider(route, provider)

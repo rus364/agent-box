@@ -3389,6 +3389,17 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(managed["route"]["model"], "m")
             run.assert_called_once()
 
+    def test_a_pinned_reviewer_opens_natively_past_the_reserve(self):
+        """The plain command runs a pin past the reserve, so --native cannot refuse the same model for it."""
+        install_profiles(self.config)
+        self.config.workflow.pins["reviewer"] = [candidate("claude", "m", "high")]
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with routing_session("claude"), patch.object(workflow, "usage_snapshot", return_value=exhausted):
+            for flags in ((), ("--native",)):
+                with self.subTest(flags=flags):
+                    opened = self.run_workflow("review", "1", *flags)
+                    self.assertEqual((opened["launch"], opened["profile"]), ("native", "ab-reviewer"))
+
     def test_named_native_pass_without_final_only_advances_the_stage(self):
         """Without --final the user's subagent round opens the review and the configured final reviewer still decides."""
         install_profiles(self.config)
@@ -3402,7 +3413,9 @@ class FinalReviewTests(WorkflowCase):
         """A plain launch falls back to a managed run of the same model; --native names that command and the reason."""
         install_profiles(self.config)
         for session, spec, reason in (("claude", "claude:other:high", "matches no installed native profile"),
-                                      ("claude", "codex:chosen-final-model:high", "matches no installed native profile"),
+                                      ("claude", "codex:chosen-final-model:high", "this is a claude session"),
+                                      (None, "claude:m:high", "name it with --provider"),
+                                      ("claude", "claude:m", "a native reviewer requires an explicit effort"),
                                       ("claude", "agy:gemini-helium:high", "agy requires managed execution")):
             with self.subTest(spec=spec), routing_session(session), patch.object(workflow, "run") as run:
                 with self.assertRaisesRegex(AgentBoxError, f"{reason}.*run agent-box workflow review 1 --model {spec} --final$"):

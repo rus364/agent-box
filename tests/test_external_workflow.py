@@ -254,6 +254,12 @@ class ExternalRoutingTests(unittest.TestCase):
         config.workflow.worker.tiers['1'][0]['speed'] = 'fast'
         self.assertTrue(any('external API' in e for e in config.workflow.validate()))
 
+    def test_a_named_external_model_says_why_it_cannot_run_natively(self):
+        """A bare "no matching profile" sends the user to profiles that could never carry the API."""
+        spec = {"provider": "codex", "api_provider": "lab", "model": "m", "effort": "high", "speed": "inherit"}
+        error = workflow.native_model_refusal("codex@lab:m:high", "worker", spec, "COMMAND", "codex")
+        self.assertRegex(str(error), r"external API candidates require managed execution.*run COMMAND$")
+
     def test_external_sessions_cannot_open_subscription_profiles_natively(self):
         """A built-in profile cannot replace the external endpoint inherited by a native child."""
         config = external_config()

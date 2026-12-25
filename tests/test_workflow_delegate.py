@@ -766,6 +766,12 @@ class DelegateCommandTests(WorkflowCase):
                     route = workflow.execution(self.config, role, None, "1", authors=())
                     self.assertEqual(route["for_this_session"], "native" if native else "managed")
                     self.assertEqual(self.config.workflow.pins, {role: [pin]})
+                    if native and role in ("worker", "scout"):
+                        # Naming a model is a choice past the reserve on both launch forms.
+                        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+                        with patch.object(workflow, "usage_snapshot", return_value=exhausted):
+                            for flags in ((), ("--native",)):
+                                self.assertEqual(self.delegate(role, *flags)["launch"], "native")
                 with self.subTest(role=role, installed=installed, session="claude"), routing_session("claude"):
                     self.assertEqual(workflow.execution(self.config, role, None, "1", authors=())["for_this_session"],
                                      "managed")

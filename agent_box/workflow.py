@@ -4438,6 +4438,8 @@ def native_candidate_limitation(candidate, role=None):
     provider = candidate["provider"]
     if provider == "claude" and role == "sync":
         return "Claude Plan sync requires managed execution for scoped tracker writes without Bash length limits"
+    if candidate.get("api_provider"):
+        return "external API candidates require managed execution"
     if session_external_api():
         return "native subagents inherit this session's external API"
     if provider not in PROFILE_SUFFIXES and not (provider == "mcode" and role == "scout"):
@@ -4448,6 +4450,8 @@ def native_candidate_limitation(candidate, role=None):
         for name in CLAUDE_NATIVE_OVERRIDE_ENV:
             if os.environ.get(name):
                 return f"{name} can override the native Claude profile"
+    if role in ("reviewer", "sync") and candidate["effort"] == "default":
+        return f"a native {role} requires an explicit effort"
     return native_limitation(provider, candidate.get("speed", "inherit"))
 
 
@@ -4474,10 +4478,8 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
         config = without_pin(config, role)
     path, _ = config.workflow.models_for(role, tier)
     provider = candidate["provider"]
-    if (not config.workflow.enabled or candidate.get("api_provider")
-            or configuration_error(provider, candidate)
-            or native_candidate_limitation(candidate, role)
-            or role in ("reviewer", "sync") and candidate["effort"] == "default"):
+    if (not config.workflow.enabled or configuration_error(provider, candidate)
+            or native_candidate_limitation(candidate, role)):
         return None
     if provider == "mcode":
         from . import mcode_scout
@@ -4829,6 +4831,8 @@ def native_provider(route, provider):
 
 def require_native_reserve(config, route, candidate):
     """Validate a configured native opener without selecting or consuming a balance turn."""
+    if route["models"].startswith("--"):
+        return  # A model named by the user runs past the reserve, on either route.
     if reserve_excluded(candidate, usage_snapshot(candidate["provider"], no_cache=True), config.reserve_percent):
         raise AgentBoxError(f"The opening candidate in {route['models']} is at or below the "
                             f"{config.reserve_percent}% usage reserve; run {route['managed']}")
@@ -4870,8 +4874,11 @@ def model_native_route(config, role, tier, selected, managed, provider=None):
             "native": {selected["provider"]: profile}, "for_this_session": "native", "managed": managed}
 
 
-def native_model_refusal(spec, role, selected, managed):
-    reason = native_candidate_limitation(selected, role)
+def native_model_refusal(spec, role, selected, managed, provider=None):
+    session = provider or session_provider()
+    reason = (native_candidate_limitation(selected, role)
+              or ("" if session == selected["provider"] else f"this is a {session} session" if session else
+                  "cannot tell this session's CLI; name it with --provider codex|claude"))
     return AgentBoxError(f"--model {spec} matches no installed native profile of this session for the {role}"
                          + (f" ({reason})" if reason else "") + f"; run {managed}")
 
@@ -4974,7 +4981,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         route = None if args.managed or writes else model_native_route(
             config, args.role, tier, selected, managed, args.provider if native else None)
         if native and not route:
-            raise native_model_refusal(args.model, args.role, selected, managed)
+            raise native_model_refusal(args.model, args.role, selected, managed, args.provider)
 
     guidance = repository_instructions(root, config.workflow, config=config)
     checkout = str(root) if managed_storage_key(root) is not None else None
@@ -5318,7 +5325,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         route = (reviewer_execution(config, task, exact, args.provider, named=named_flags) if exact else
                  execution(config, "reviewer", tier, task.id, authors, provider=args.provider))
         if chosen is not None and not route["native"]:
-            raise native_model_refusal(named, "reviewer", chosen, retry_route(route)["managed"])
+            raise native_model_refusal(named, "reviewer", chosen, retry_route(route)["managed"], args.provider)
         if route["mode"] == "native":
             provider = native_session_provider(args.provider)
             if limitation := route.get("native_limitation"):
