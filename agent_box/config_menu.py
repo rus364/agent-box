@@ -747,7 +747,8 @@ def candidate_efforts(spec, tree, catalogs=None):
         if provider == "agy" and not api:
             levels = _agy_catalog_levels(catalogs, spec["model"])
             if levels:
-                return tuple(dict.fromkeys(["default", *levels, value]))
+                # Antigravity refuses any other level, so a saved one is not offered again.
+                return ("default", *levels)
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
     if provider == "agy" and draft_agy_gateway(connection):
         return ("default",)

@@ -1220,18 +1220,18 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(saved.final_reviewer, expected)
                 self.assertEqual(review.final_reviewer, starting)
 
-    def test_agy_effort_choices_follow_listed_levels_and_keep_saved_values(self):
-        """Unlisted levels would make Antigravity reject the candidate, while saved and manual choices stay usable."""
+    def test_agy_effort_choices_follow_listed_levels(self):
+        """Antigravity rejects a level its catalog rules out. Without that knowledge every level stays open."""
         tree = Config().to_dict()
         all_levels = tuple(AGENT_EFFORTS["agy"])
         catalog = {"agy": {"gemini-4-neon": ("low", "high"), "product-max": ()}}
         for label, model, effort, catalogs, expected in (
             ("grouped", "gemini-4-neon", "default", catalog, ("default", "low", "high")),
-            ("saved value stays", "gemini-4-neon", "max", catalog, ("default", "low", "high", "max")),
+            ("saved level is refused", "gemini-4-neon", "max", catalog, ("default", "low", "high")),
             ("saved grouped ID", "gemini-4-neon-low", "default", {"agy": {"gemini-4-neon": ("low", "high")}},
              ("default", "low")),
-            ("saved grouped ID keeps current", "gemini-4-neon-low", "high",
-             {"agy": {"gemini-4-neon": ("low", "high")}}, ("default", "low", "high")),
+            ("saved ID refuses its saved effort", "gemini-4-neon-low", "high",
+             {"agy": {"gemini-4-neon": ("low", "high")}}, ("default", "low")),
             ("name only looks like a level", "product-max", "default", catalog, all_levels),
             ("alias owns the plain ID", "gemini-4-neon-low", "default", {"agy": {"gemini-4-neon-low": ("low",)}},
              ("default", "low")),

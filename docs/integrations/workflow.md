@@ -625,7 +625,8 @@ Orchestrator while coordinating, and for the native probe results, see
 [Antigravity orchestration](antigravity.md#orchestration-in-antigravity).
 The built-in picker queries `agy models` for the selected account or billing
 mode and groups the listed levels under one model; choose an effort from that
-model's levels. A manual or unlisted ID keeps every level selectable.
+model's levels. If the catalog does not tell a model's levels, every level
+stays selectable.
 The private profiles used by built-in managed runs omit native custom model
 aliases. The picker filters aliases by their exact IDs, and entering one by
 hand fails before execution. Use a named `agy@NAME` route with the underlying
