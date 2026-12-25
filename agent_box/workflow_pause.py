@@ -173,7 +173,7 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False, a
             "current_branch": gw.current_branch(root), "branches": branches,
             "preservation": "remote-verified" if published else "local-only", "warnings": warnings,
             "next": f"When the user resumes work, run agent-box workflow resume {task.id}; "
-                    "Backlog tasks first need the user's decision to return to Ready"}
+                    "if the user deferred it to Backlog, ask them first"}
 
 
 def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=False):
@@ -184,9 +184,6 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
     tasks = owned_tasks(adapter, task)
     if reserved_parent is not None and tasks[0].id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
-    for item in tasks:
-        if item.state == "Backlog":
-            raise AgentBoxError(f"Ask the user before returning task {item.id} to Ready, then resume")
     blockers = blocking_reasons(task, adapter.get)
     if blockers:
         raise AgentBoxError("; ".join(blockers))

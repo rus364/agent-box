@@ -338,9 +338,8 @@ when the private `permission.json` denies them. A completed refusal under
 that policy appears in `provider_tool_issues` and leaves the answer usable.
 An executed, unknown or unfinished built-in still fails the run.
 A missing CLI or missing account before launch can select a fallback.
-[Plan sync](workflow.md#plan-sync) can also retry a read-only failure.
-An invalid profile selection stops routing so the coordinator
-can correct it. Usage counters describe the CLI report and do not establish cost.
+Later failures follow the [shared rules](workflow.md#models-and-routing).
+An invalid profile selection is reported under `failures` so you can correct it. Usage counters describe the CLI report and do not establish cost.
 The workflow preserves the reported `totalTokens` as `total_tokens` when
 both terminal events agree on a valid numeric counter. A boolean cannot
 confirm a numeric value. Missing totals stay unknown.

@@ -1,9 +1,15 @@
 """Workflow semantics live here, never in product adapters or skill copies."""
 from __future__ import annotations
 
+import hashlib
+import http.client
 import io
+import json
 import re
 import shlex
+import ssl
+import time
+import urllib.error
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Protocol
@@ -17,6 +23,32 @@ from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_
 NORMALIZED_LABEL = "ab:normalized"
 
 STATES = ("Backlog", "Ready", "In progress", "In review", "Done")
+
+
+READ_RETRY_DELAYS = (0.5, 2)
+
+
+def retry_read(send, *, write, timeout):
+    """Repeat a read after a failed connection; a failed write may have landed, so it is sent once.
+
+    The time limit allows a second attempt after a timeout but not a third.
+    """
+    if write:
+        return send()
+    started = time.monotonic()
+    for delay in READ_RETRY_DELAYS:
+        try:
+            return send()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (502, 503, 504) or time.monotonic() - started >= 2 * timeout:
+                raise
+            exc.close()
+        except (OSError, http.client.HTTPException) as exc:
+            if (isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)
+                    or time.monotonic() - started >= 2 * timeout):
+                raise
+        time.sleep(delay)
+    return send()
 
 
 class TrackerError(AgentBoxError):
@@ -601,6 +633,20 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
     return body
 
 
+def checklist_revision(body: str) -> str:
+    """Identify the numbered items with their details, so an unrelated edit or a ticked box does not make them stale."""
+    items = checkboxes(body)
+    ends = [item["offset"] for item in items[1:]] + [len(body)]
+    # Wrapped lines and nested bullets belong to the requirement; the next heading ends it.
+    texts = [[item["text"], re.split(r"^#{1,6}[ \t]", body[item["offset"] + len(item["line"]):end], maxsplit=1,
+                                     flags=re.MULTILINE)[0].strip()] for item, end in zip(items, ends)]
+    return "checklist-" + hashlib.sha256(json.dumps(texts).encode()).hexdigest()[:16]
+
+
+# An explicit start is the decision that a Backlog task is ready.
+START_STATES = ("Backlog", "Ready")
+
+
 def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False, *, resume_command="tracker claim",
                 allow_claimed=False):
     """A batch must check every start before it assigns the first task."""
@@ -613,8 +659,8 @@ def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False,
         if not (resume or fresh_start(task, resume, allow_claimed)):
             raise TrackerError(f"Task {task.id} is already {task.state}. Check existing work and ownership before "
                                f"running agent-box {resume_command} {shlex.quote(task.id)} --resume", "conflict")
-    elif task.state != "Ready":
-        raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
+    elif task.state not in START_STATES:
+        raise TrackerError(f"Task must be Backlog or Ready, currently {task.state}", "conflict")
     blockers = blocking_reasons(task, get, raise_transport=True)
     if blockers:
         raise TrackerError("; ".join(blockers), "conflict")
@@ -632,6 +678,18 @@ def check_transition(adapter, task, state):
         check(task, state)
 
 
+def start_path(adapter, task):
+    """The states that lead to In progress; some boards let a Backlog task start only through Ready."""
+    try:
+        check_transition(adapter, task, "In progress")
+        return ("In progress",)
+    except TrackerError as exc:
+        if task.state != "Backlog" or exc.category != "configuration":
+            raise
+    check_transition(adapter, task, "Ready")
+    return ("Ready", "In progress")
+
+
 def check_readiness(adapter, project):
     """A lifecycle that reads every task as Unknown is a setup error, not an empty queue."""
     check = getattr(adapter, "check_readiness", None)
@@ -645,10 +703,10 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
     task = adapter.get(task_id)
     user = str(adapter.identity()["id"])
     check_claim(task, user, adapter.get, resume, resume_command=resume_command, allow_claimed=allow_claimed)
-    if task.state != "Ready":
+    if task.state not in START_STATES:
         return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
                 fresh_start(task, resume, allow_claimed))
-    check_transition(adapter, task, "In progress")
+    path = start_path(adapter, task)
     try:
         assigned = adapter.update(task, {"assignees": [user]})
         if assigned.assignees != [user]:
@@ -661,7 +719,9 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
                            f"The move to In progress was not attempted. {error}",
                            error.category, error.retryable) from exc
     with after_write(f"Task {task.id} was assigned. Check its state before continuing."):
-        task = adapter.set_state(assigned, "In progress")
+        task = assigned
+        for state in path:
+            task = adapter.set_state(task, state)
         if task.assignees != [user] or task.state != "In progress":
             raise TrackerError("Claim was not confirmed", "conflict")
     return task, True

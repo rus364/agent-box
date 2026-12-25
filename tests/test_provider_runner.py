@@ -432,6 +432,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
         settings = config.Config()
         fallback = dict(provider="codex", model="backup", effort="high")
         with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(workflow, "checkout_state", return_value=None),
               patch.object(config, "effective_config", return_value=settings),
               patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
               patch.object(agy_launch, "managed", side_effect=managed),
@@ -529,6 +530,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
 
         settings = config.Config()
         with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(workflow, "checkout_state", return_value=None),
               patch.object(config, "effective_config", return_value=settings),
               patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
               patch.object(runner.subprocess, "Popen", side_effect=launch) as popen):
@@ -1876,8 +1878,8 @@ print(json.dumps(dict(type="turn.completed")))
         gw.git(self.root, "init", "-q")
         gw.git(self.root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                "commit", "--allow-empty", "-qm", "Review head")
-        route = dict(self.route, provider="codex", scope_required=True,
-                     assignment={"review_head": gw.head_sha(self.root)})
+        route = dict(self.route, provider="codex", assignment={
+            "review_head": gw.head_sha(self.root), "required_reads": None})
         completed = unittest.mock.Mock()
         with (patch.object(config, "effective_config", return_value=config.Config()),
               patch.object(external_launch, "builtin_environment", return_value={"PATH": os.defpath}),
@@ -2563,7 +2565,7 @@ print(json.dumps(dict(type="turn.completed")))
     def test_repair_cannot_replace_the_original_reviewers_required_reads(self):
         """The format turn cannot manufacture a PASS for a reviewer that never read the evidence."""
         from agent_box import role_tools
-        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        route = dict(self.route, assignment={"required_reads": {"pages": ["digest"]}})
         replies = iter([b'{"result":"All clear"}', self.envelope])
 
         def launch(command, **kwargs):
@@ -2579,7 +2581,7 @@ print(json.dumps(dict(type="turn.completed")))
     def test_a_malformed_repair_cannot_turn_missing_evidence_into_a_retryable_verdict_error(self):
         """Unread pages must stop fallback even if the reviewer never supplies a verdict."""
         from agent_box import role_tools
-        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        route = dict(self.route, assignment={"required_reads": {"pages": ["digest"]}})
         with patch.object(role_tools, "server", return_value=({}, self.root / "failed")) as server:
             failure = self.fail_response(b'{"result":"All clear"}', route=route)
         self.assertEqual(server.call_count, 2)
@@ -2709,7 +2711,7 @@ print(json.dumps(dict(type="turn.completed")))
         # An earlier scope refusal outranks an outage, so the chain stops instead of falling back.
         from agent_box import role_tools
         (self.root / "failed").write_text("")
-        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        route = dict(self.route, assignment={"required_reads": {"pages": ["digest"]}})
         late_quota = json.dumps({"is_error": True, "num_turns": 2, "result": "API Error: 429 Too Many Requests"}).encode()
         with patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
             self.assertEqual(self.fail_response(late_quota, code=1, route=route).category, "denied")
@@ -3076,7 +3078,7 @@ print(json.dumps(dict(result="Verdict: PASS")))
             return {}, failed
 
         with patch.object(role_tools, "server", side_effect=denied):
-            failure = self.fail_response(b"", route=dict(self.route, scope_required=True), code=-signal.SIGTERM)
+            failure = self.fail_response(b"", route=dict(self.route, assignment={"required_reads": {}}), code=-signal.SIGTERM)
         self.assertEqual(failure.category, "interrupted")
         self.assertEqual(failure.diagnostic["reason"], "denied")
         self.assertEqual(failure.diagnostic["tool_diagnostics"][0]["code"], "tool_outside_scope")

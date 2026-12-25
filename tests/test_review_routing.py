@@ -1,6 +1,5 @@
 """Review provider policy must bound every attempt, including failed ones."""
 import tempfile
-import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -74,45 +73,27 @@ class ReviewRoutingTests(unittest.TestCase):
                     workflow.candidates(Config(workflow=config), "reviewer", 2)
                 run.assert_not_called()
 
-    def test_review_infrastructure_failures_advance_without_replaying_unknown_errors(self):
-        """An infrastructure failure can switch providers while an unclassified response still stops."""
+    def test_any_reviewer_failure_except_cancellation_reaches_the_next_candidate(self):
+        """Review changes nothing, so another model can always read the same evidence, whatever else the list holds."""
         config = reviewer_config()
-        allowed = ("unavailable", "model-unavailable", "authentication", "quota", "timeout", "limit")
-        for first, second in (("codex", "claude"), ("claude", "codex")):
-            config.review.tiers["2"] = [model_entry({"provider": p, "model": p + "-reviewer"}) for p in (first, second)]
-            selected = select(config, "reviewer", 2, {})
-            primary = selected["provider"]
-            for category in (*allowed, "interrupted", "invalid-report", "provider-error", "unsupported"):
-                for fallback in (False, True):
-                    route = {**selected, "fallbacks": selected["fallbacks"] if fallback else []}
-                    with self.subTest(first=first, category=category, fallback=fallback), \
-                         patch.object(workflow, "run", side_effect=[ProviderFailure("Failure", category),
-                             {"verdict": "PASS", "summary": "Checked", "findings": []}]) as run:
-                        if category in allowed and fallback:
-                            result = workflow.execute(config, route, "reviewer", Path("/unused"), "test")
-                            self.assertEqual(result["route"]["provider"], second)
-                            self.assertEqual(result["failures"], [{"provider": primary, "category": category}])
-                        else:
-                            with self.assertRaises(AgentBoxError):
-                                workflow.execute(config, route, "reviewer", Path("/unused"), "test")
-                        expected = [primary, second] if category in allowed and fallback else [primary]
-                        self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], expected)
-
-    def test_a_failed_format_repair_can_fall_back_but_evidence_checks_still_stop(self):
-        """A fallback may review the full assignment only after a genuine answer or availability failure."""
-        config = reviewer_config()
-        route = select(config, "reviewer", 2, {})
-        for stage in ("verdict", "evidence", "stream", "envelope"):
-            failure = ProviderFailure("Invalid reply", "invalid-report", stage=stage)
-            with self.subTest(stage=stage), patch.object(workflow, "run", side_effect=[failure, "backup"]) as run:
-                if stage == "verdict":
-                    result = workflow.execute(config, route, "reviewer", Path("/unused"), "original")
-                    self.assertEqual((result["route"]["provider"], result["report"]), ("claude", "backup"))
-                    self.assertEqual(run.call_args.args[3], "original")
-                else:
-                    with self.assertRaises(workflow.ProviderFailures):
-                        workflow.execute(config, route, "reviewer", Path("/unused"), "original")
-                    run.assert_called_once()
+        answer = {"verdict": "PASS", "summary": "Checked", "findings": []}
+        for others in ([], ["freehand"], ["agy"]):
+            config.review.tiers["2"] = [model_entry({"provider": p, "model": p + "-reviewer"})
+                                        for p in ("codex", "claude", *others)]
+            route = select(config, "reviewer", 2, {})
+            for category in ("unavailable", "model-unavailable", "authentication", "quota", "timeout", "limit",
+                             "denied", "invalid-report", "provider-error", "unsupported", "configuration"):
+                for stage in ("execution", "preflight"):
+                    with self.subTest(others=others, category=category, stage=stage), patch.object(
+                            workflow, "run", side_effect=[ProviderFailure("Failure", category, stage=stage), answer]) as run:
+                        result = workflow.execute(config, route, "reviewer", Path("/unused"), "test")
+                        self.assertEqual((result["route"]["provider"], result["report"]), ("claude", answer))
+                        self.assertEqual(result["failures"][0]["category"], category)
+                        self.assertEqual({call.args[3] for call in run.call_args_list}, {"test"})
+            with patch.object(workflow, "run", side_effect=ProviderFailure("Stopped", "interrupted")) as run:
+                with self.assertRaisesRegex(workflow.ProviderFailures, "interrupted by a signal"):
+                    workflow.execute(config, route, "reviewer", Path("/unused"), "test")
+                run.assert_called_once()
 
     def test_review_verdict_never_triggers_provider_fallback(self):
         """A negative or inconclusive verdict must reach the coordinator without verdict shopping."""
@@ -127,66 +108,19 @@ class ReviewRoutingTests(unittest.TestCase):
             self.assertEqual(result["report"], report)
             self.assertEqual(run.call_count, 1)
 
-    def test_managed_preflight_does_not_hide_unsupported_primary_settings(self):
-        """A configuration error is not proof that the preferred service is unavailable."""
-        config = reviewer_config()
-        route = select(config, "reviewer", 2, {})
-        with patch.object(workflow, "preflight", side_effect=ProviderFailure("Unsupported fast", "unsupported")) as check:
-            with self.assertRaisesRegex(AgentBoxError, "correct the route"):
-                workflow.managed_review_route(route)
-        self.assertEqual(check.call_count, 1)
-        with patch.object(workflow, "preflight", side_effect=[ProviderFailure("Missing CLI", "unavailable"), None]):
-            selected, failures = workflow.managed_review_route(route)
-        self.assertEqual(selected["provider"], "claude")
-        self.assertEqual(failures[0]["category"], "unavailable")
-
-    def test_filtered_minimax_preserves_scope_across_reviewer_timeouts(self):
-        """The next read-only reviewer gets the same evidence grants after reserve or CLI filtering."""
-        config = reviewer_config()
-        config.review.tiers["2"].insert(0, model_entry({"provider": "mcode", "model": "minimax/MiniMax-M3"}))
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
-        for cause in ("missing", "reserve", "version"):
-            available = ["codex", "claude"] if cause == "missing" else None
-            usage = {"mcode": exhausted} if cause == "reserve" else {}
-            route = select(config, "reviewer", 2, usage, available=available)
-            checks = [ProviderFailure("Wrong version", "unavailable")] if cause == "version" else []
-            with patch.object(workflow, "preflight", side_effect=[*checks, None, None]):
-                selected, _ = workflow.managed_review_route(route)
-            self.assertEqual(chain(selected), ["codex-reviewer", "claude-reviewer"])
-            with self.subTest(cause=cause), patch.object(workflow, "run", side_effect=[
-                    ProviderFailure("Timed out", "timeout"), "backup"]) as run:
-                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
-                self.assertEqual(result["report"], "backup")
-                self.assertEqual(run.call_count, 2)
-                self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
-            with patch.object(workflow, "run", side_effect=[
-                    ProviderFailure("Expired", "authentication", stage="initial-rejection"), "backup"]) as run:
-                grant = {"review_head": "f" * 40}
-                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test", assignment=grant)
-                self.assertEqual(result["route"]["provider"], "claude")
-                for call in run.call_args_list:
-                    self.assertEqual(call.args[0]["assignment"], grant)
-                    self.assertIn("mcp__scope__history", call.args[3])
-
-    def test_unsupported_backup_preserves_primary_and_preflight_diagnostics(self):
-        """An unusable backup must not prevent an available primary from reviewing."""
-        config = reviewer_config()
-        route = select(config, "reviewer", 2, {})
-        route["fallbacks"][0].update(model="claude-opus-5", effort="high", speed='fast')
-        with patch.dict(os.environ, {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"}), \
-             patch.object(workflow.shutil, "which", return_value="cli"), \
-             patch.object(workflow, "run", return_value={"verdict": "PASS", "summary": "Checked", "findings": []}) as run:
-            selected, failures = workflow.managed_review_route(route)
-            workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
-            self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["codex"])
-            self.assertEqual(selected["fallbacks"], [])
-            self.assertEqual([(f["provider"], f["category"]) for f in failures], [("claude", "unsupported")])
-            with patch.object(workflow.shutil, "which", side_effect=lambda p, path=None: None if p == "codex" else "cli"):
-                with self.assertRaises(AgentBoxError) as caught:
-                    workflow.managed_review_route(route)
-            for fact in ('"provider": "codex"', '"unavailable"', '"provider": "claude"', '"unsupported"'):
-                self.assertIn(fact, str(caught.exception))
-
+    def test_a_candidate_that_cannot_start_is_skipped_with_its_reason(self):
+        """A broken opener costs no round and stays visible beside the answer of the next model."""
+        route = select(reviewer_config(), "reviewer", 2, {})
+        for category in ("unsupported", "configuration", "unavailable", "authentication"):
+            with self.subTest(category=category), \
+                    patch.object(workflow, "preflight", side_effect=[ProviderFailure("Fix it", category), None]):
+                selected, native, failures = workflow.startable_route(route)
+                self.assertEqual((chain(selected), native), (["claude-reviewer"], None))
+                self.assertEqual([(item["provider"], item["category"], item["reason"]) for item in failures],
+                                 [("codex", category, "Fix it")])
+        with patch.object(workflow, "preflight", side_effect=ProviderFailure("Missing CLI", "unavailable")):
+            selected, native, failures = workflow.startable_route(route)
+        self.assertEqual((selected, native, len(failures)), (None, None, 2))
 
 def vendor_list():
     """One candidate per vendor shape: both subscriptions and DeepSeek through either CLI."""

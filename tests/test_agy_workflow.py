@@ -529,19 +529,18 @@ class AntigravityManagedTests(unittest.TestCase):
             provider_runner.run(self.route, "scout", self.repo, "timeout", timeout=0.5)
         self.assertEqual((failure.exception.category, failure.exception.before_work), ("timeout", False))
 
-    def test_only_confirmed_initial_http_rejections_switch_providers(self):
-        """An internal retry, tool activity or a timeout cannot authorize fallback."""
+    def test_any_failed_reader_moves_to_the_next_provider(self):
+        """A reader changes nothing, so late failures and timeouts may continue on another model too."""
         config = Config().workflow
         config.scout.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default")]
         selected = select(config, "scout", None)
-        for prompt, category, outcome in (
-            ("rejected", "quota", "fallback"), ("internal-error", "unavailable", "fallback"),
-            ("unavailable", "unavailable", "fallback"), ("resumed", None, "success"),
-            ("unavailable-after-tool", "unavailable", "failure"), ("print-timeout", "timeout", "failure"),
-            ("timeout", "timeout", "failure"),
+        for prompt, category in (
+            ("rejected", "quota"), ("internal-error", "unavailable"), ("unavailable", "unavailable"),
+            ("resumed", None), ("unavailable-after-tool", "unavailable"), ("print-timeout", "timeout"),
+            ("timeout", "timeout"),
         ):
             with self.subTest(prompt=prompt):
-                providers = ["agy", "codex"] if outcome == "fallback" else ["agy"]
+                providers = ["agy", "codex"] if category else ["agy"]
 
                 def run(route, *args, **kwargs):
                     if route["provider"] == "agy":
@@ -550,39 +549,18 @@ class AntigravityManagedTests(unittest.TestCase):
                     return "fallback"
 
                 with patch.object(workflow, "run", side_effect=run) as launch:
-                    if outcome == "failure":
-                        with self.assertRaises(workflow.ProviderFailures) as failure:
-                            workflow.execute(config, selected, "scout", self.repo, prompt)
-                        self.assertEqual(failure.exception.failures[0]["category"], category)
-                        self.assertEqual(failure.exception.failures[0]["stage"], "execution")
-                    else:
-                        reply = workflow.execute(config, selected, "scout", self.repo, prompt)
-                        self.assertEqual(reply["route"]["provider"], providers[-1])
-                        self.assertEqual([record["category"] for record in reply["failures"]],
-                                         [category] if category else [])
+                    reply = workflow.execute(config, selected, "scout", self.repo, prompt)
+                self.assertEqual(reply["route"]["provider"], providers[-1])
+                self.assertEqual([record["category"] for record in reply["failures"]], [category] if category else [])
+                if prompt in ("unavailable-after-tool", "print-timeout", "timeout"):
+                    self.assertEqual(reply["failures"][0]["stage"], "execution")
                 self.assertEqual([call.args[0]["provider"] for call in launch.call_args_list], providers)
-                self.assertTrue(all(call.args[0]["scope_required"] for call in launch.call_args_list))
 
     def test_missing_gemini_key_cannot_select_the_oauth_account(self):
         """Explicit Gemini billing must fail before the prompt without its own key."""
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), self.assertRaises(provider_runner.ProviderFailure) as failure:
             provider_runner.run(self.route, "scout", self.repo, "no prompt", timeout=10)
         self.assertEqual((failure.exception.category, failure.exception.before_work), ("authentication", True))
-
-    def test_unsupported_initial_rejection_requires_correction_without_fallback(self):
-        """An initial model and effort conflict needs a settings change, with the same stop rule for every role."""
-        config = Config().workflow
-        selected = dict(self.route, fallbacks=[dict(provider="codex", model="gpt-5.5", effort="default")])
-        for role in ("worker", "scout", "reviewer", "sync"):
-            error = provider_runner.ProviderFailure("model and effort combination rejected", "unsupported",
-                                                    stage="initial-rejection")
-            failure_type = workflow.NoSyncProvider if role == "sync" else workflow.ProviderFailures
-            with (self.subTest(role=role), patch.object(workflow, "run", side_effect=error) as run,
-                  self.assertRaisesRegex(failure_type, f"Managed {role} failed before work started.*"
-                                         "Correct the candidate settings") as failure):
-                workflow.execute(config, selected, role, self.repo, "brief")
-            run.assert_called_once()
-            self.assertEqual(failure.exception.failures[0]["category"], "unsupported")
 
     def test_managed_gemini_uses_explicit_assignments_and_restored_grants(self):
         """Only the built-in key reaches the isolated role, even when its parent uses a named endpoint."""
@@ -662,29 +640,16 @@ class AntigravityManagedTests(unittest.TestCase):
             self.assertEqual(env["HTTPS_PROXY"], "http://agent.example:3128")
             self.assertNotIn("UNRELATED_SETTING", env)
 
-    def test_mixed_candidate_list_keeps_scope_after_reserve_filter(self):
-        """An exhausted Antigravity candidate cannot relax another CLI's review grants."""
+    def test_scoped_tools_follow_the_candidate_that_runs(self):
+        """An Antigravity entry elsewhere in the list takes no tools away from a Codex or Claude scout."""
         config = Config().workflow
-        config.review.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default"),
-                                dict(provider="claude", model="claude-sonnet-4-6", effort="default")]
-        window = dict(reset_at=20, remaining=0, models=[])
-        selected = select(config, "reviewer", None, {"agy": {"windows": [window]}}, now=10)
-        self.assertEqual(selected["provider"], "codex")
-        self.assertTrue(selected["scope_required"])
-        self.assertEqual(workflow.session_provider(), "agy")
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": "nested"}):
-            self.assertIsNone(workflow.session_provider())
-        with patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "quota")) as run:
-            with self.assertRaises(workflow.ProviderFailures):
-                workflow.execute(config, selected, "reviewer", self.repo, "review")
-            self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["codex", "claude"])
-            self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
-        with patch.object(workflow, "run", side_effect=[
-            provider_runner.ProviderFailure("initial rejection", "quota", stage="initial-rejection"), {"verdict": "PASS"}
-        ]) as run:
-            reply = workflow.execute(config, selected, "reviewer", self.repo, "review")
-            self.assertEqual(reply["route"]["provider"], "claude")
-            self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
+        config.scout.models = [dict(provider="codex", model="gpt-5.5", effort="default"), ROUTE,
+                               dict(provider="claude", model="claude-sonnet-4-6", effort="default")]
+        failure = provider_runner.ProviderFailure("late", "quota")
+        with patch.object(workflow, "run", side_effect=[failure, failure, "Checked"]) as run:
+            workflow.execute(config, select(config, "scout", None), "scout", self.repo, "read")
+        self.assertEqual([(call.args[0]["provider"], "mcp__scope__inspect_path" in call.args[3])
+                          for call in run.call_args_list], [("codex", False), ("agy", True), ("claude", False)])
 
     def test_ordinary_worker_runs_in_checkout_with_tool_env_and_denies_delegation(self):
         """Without --write-path, agy workers mirror real-home entries except .gemini and keep tool env."""

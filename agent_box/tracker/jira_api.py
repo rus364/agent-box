@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlsplit
 
-from .core import TrackerError
+from .core import TrackerError, retry_read
 from .transport import build_opener
 
 
@@ -58,9 +58,13 @@ class JiraClient:
                                      headers={"Authorization": self.auth, "Accept": "application/json",
                                               "Content-Type": "application/json", "User-Agent": "agent-box-tracker/1"})
         write = method not in {"GET", "HEAD"}
-        try:
+
+        def send():
             with self.opener(req, timeout=self.timeout) as response:
-                status, payload = response.status, response.read()
+                return response.status, response.read()
+
+        try:
+            status, payload = retry_read(send, write=write, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             status = exc.code
             try:

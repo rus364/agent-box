@@ -442,11 +442,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("begin", child.id, "--resume")["branch"], gw.branch_name(child))
 
     def test_unclaimable_child_never_starts_its_ready_parent(self):
-        """A blocked, deferred or foreign task cannot justify starting the deliverable."""
+        """A blocked, finished or foreign task cannot justify starting the deliverable."""
         self.config.workflow.worktrees = True
         child = self.child()
         self.tasks["9"] = Task("9", "1", "Dependency", state="Ready")
-        for state, owners, blockers in (("Ready", [], ["9"]), ("Backlog", [], []), ("Ready", ["2"], [])):
+        for state, owners, blockers in (("Ready", [], ["9"]), ("Done", [], []), ("Ready", ["2"], [])):
             child.state, child.assignees, child.blockers = state, owners, blockers
             for flags in ([], ["--worktree"]):
                 with self.subTest(state=state, owners=owners, blockers=blockers, flags=flags):
@@ -457,6 +457,98 @@ class ManagedWorktreeTests(unittest.TestCase):
                     self.assertEqual((self.parent.state, self.parent.assignees), ("Ready", []))
                     self.assertIsNone(gw.task_branch(self.root, self.parent))
                     self.assertEqual(gw.current_branch(self.root), "main")
+
+    def test_an_explicit_start_moves_backlog_tasks_and_says_so(self):
+        """Naming the task is the decision to work on it; a separate move to Ready added only another command."""
+        self.parent.state = "Backlog"
+        child = self.child()
+        child.state = "Backlog"
+        warnings = self.begin(child.id)["warnings"]
+        self.assertEqual((self.parent.state, child.state), ("In progress", "In progress"))
+        self.assertEqual(warnings, ["Task 7 was started from Backlog", "Task 8 was started from Backlog"])
+
+    def test_begin_leaves_a_dirty_checkout_alone_and_uses_a_worktree(self):
+        """Someone's edits in the main checkout are no reason to refuse a task that never needs that checkout."""
+        self.commit(self.root, "shared.txt", "original\n")
+        (self.root / "shared.txt").write_text("mine\n")
+        with self.assertRaisesRegex(AgentBoxError, "shared.txt"):
+            self.dispatch("begin", "7")
+        self.assertIn("Commit intended changes", self.dispatch("inspect", "7")["next_step"])
+        self.config.workflow.worktrees = True
+        self.assertIn("workflow begin 7", self.dispatch("inspect", "7")["next_step"])
+        result = self.dispatch("begin", "7")
+        checkout = Path(result["worktree"]["path"])
+        self.assertNotEqual(checkout, self.root)
+        self.assertIn("uncommitted changes, so the task started in its own worktree", " ".join(result["warnings"]))
+        self.assertEqual((self.root / "shared.txt").read_text(), "mine\n")
+        self.assertEqual((checkout / "shared.txt").read_text(), "original\n")
+        (checkout / "shared.txt").write_text("unfinished\n")
+        with self.assertRaisesRegex(AgentBoxError, "shared.txt"):
+            self.dispatch("begin", "7")
+
+    def test_plain_begin_does_not_continue_over_new_files_or_reopen_a_parent(self):
+        """New files on the task branch may be another session's; reopening reviewed work needs the explicit flag."""
+        child = self.child()
+        self.config.workflow.worktrees = False
+        self.dispatch("begin", child.id)
+        (self.root / "draft").write_text("unfinished")
+        with self.assertRaisesRegex(AgentBoxError, "draft.*begin 8 --resume"):
+            self.dispatch("begin", child.id)
+        self.dispatch("begin", child.id, "--resume")
+        (self.root / "draft").unlink()
+        self.assertIn("already In progress", " ".join(self.dispatch("begin", child.id)["warnings"]))
+        self.parent.state = "In review"
+        with self.assertRaisesRegex(AgentBoxError, "To reopen it from In review.*--resume"):
+            self.dispatch("begin", child.id)
+        self.assertEqual(self.parent.state, "In review")
+
+    def test_validate_merges_a_moved_base_only_into_a_clean_managed_checkout(self):
+        """The merged code is what lands, so it is what validation must cover; other checkouts stay as they are."""
+        self.commit(self.root, "shared.txt", "original\n")
+        first, sibling = self.child(), self.child("9", "Sibling")
+        first_root = Path(self.begin(first.id)["worktree"]["path"])
+        sibling_root = Path(self.begin(sibling.id)["worktree"]["path"])
+        merged_in = self.commit(first_root, "first.txt", "first\n")
+        before = self.commit(sibling_root, "second.txt", "second\n")
+        self.validate(first, first_root)
+        self.dispatch("finish", first.id, cwd=first_root)
+        (sibling_root / "draft").write_text("unfinished")
+        with self.assertRaisesRegex(AgentBoxError, "draft"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual(gw.head_sha(sibling_root), before)
+        (sibling_root / "draft").unlink()
+        with patch.object(workflow, "managed_storage_key", return_value=None), \
+                self.assertRaisesRegex(AgentBoxError, "From a clean .*, merge .*, then run agent-box workflow validate"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual(gw.head_sha(sibling_root), before)
+        # The merge would replace an ignored file of the same name for good.
+        exclude = self.root / ".git/info/exclude"
+        exclude.write_text("first.txt\n")
+        (sibling_root / "first.txt").write_text("local settings\n")
+        with self.assertRaisesRegex(AgentBoxError, "overwritten by .*first.txt"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual((sibling_root / "first.txt").read_text(), "local settings\n")
+        (sibling_root / "first.txt").unlink()
+        exclude.write_text("")
+        hook = self.root / ".git/hooks/pre-merge-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaisesRegex(AgentBoxError, "the branch is unchanged"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual((gw.head_sha(sibling_root), gw.worktree_operation(sibling_root)), (before, None))
+        gw.require_clean(sibling_root)
+        hook.unlink()
+        with self.assertRaisesRegex(AgentBoxError, "Validation failed") as failed:
+            self.dispatch("validate", sibling.id, "--", "false")
+        self.assertIn("Merged ", " ".join(failed.exception.__notes__))
+        gw.git(sibling_root, "reset", "--hard", before)
+        result = self.dispatch("validate", sibling.id, "--", "test", "-f", "first.txt")
+        head = gw.head_sha(sibling_root)
+        self.assertEqual((result["head"], result["base_head"]), (head, merged_in))
+        self.assertEqual(gw.git(sibling_root, "rev-parse", "HEAD^1", "HEAD^2").split(), [before, merged_in])
+        self.assertIn(f"Merged {gw.branch_name(self.parent)}", result["warnings"][0])
+        self.assertEqual(self.dispatch("finish", sibling.id, cwd=sibling_root)["integrated_head"], head)
 
     def test_plain_begin_after_tracker_claim_starts_parent_and_child_once(self):
         """A separate claim still allows first branch creation and records the child's original tip."""
@@ -472,8 +564,9 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(result["branch"], gw.branch_name(task))
                 self.assertEqual(result["branch_start"], preview["branch_start"])
                 self.adapter.set_state.assert_not_called()
-                with self.assertRaisesRegex(TrackerError, "--resume"):
-                    self.dispatch("begin", task.id)
+                again = self.dispatch("begin", task.id)
+                self.assertIn("already In progress", again["warnings"][0])
+                self.assertIsNone(again["branch_start"])
         saved = workflow.read_evidence(self.root, child)
         self.assertTrue(workflow.unmoved_child(saved, gw.head_sha(self.root), self.parent.id))
 
@@ -880,20 +973,15 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("finish", first.id, cwd=first_root)["integrated_head"], first_head)
         self.assertEqual(gw.head_sha(parent_root), first_head)
         with self.assertRaisesRegex(
-            AgentBoxError, r"have diverged.*Merge ab/7-parent in the task worktree.*ab-work step 2",
+            AgentBoxError, r"have diverged.*Run agent-box workflow validate 9 -- \S+python3 -c pass\. It merges ab/7-parent first",
         ) as moved:
             self.dispatch("finish", sibling.id, cwd=sibling_root)
-        self.assertIn(str(sibling_root), str(moved.exception))
         self.assertIn(str(parent_root), str(moved.exception))
         self.assertEqual(sibling.state, "In progress")
         self.assertEqual(gw.head_sha(sibling_root), sibling_head)
 
-        gw.git(sibling_root, "merge", "--no-edit", parent_branch)
-        with self.assertRaisesRegex(AgentBoxError, "Local validation for this head is missing") as stale:
-            self.dispatch("finish", sibling.id, cwd=sibling_root)
-        self.assertIn(f"workflow validate {sibling.id} --", str(stale.exception))
-        self.assertNotIn("switch to", str(stale.exception).lower())
         self.validate(sibling, sibling_root)
+        self.assertTrue(gw._is_ancestor(sibling_root, first_head, gw.head_sha(sibling_root)))
         with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
         review = self.dispatch("review", sibling.id, "--managed", cwd=sibling_root)
@@ -1005,6 +1093,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         parent_branch = gw.branch_name(self.parent)
         with self.assertRaisesRegex(AgentBoxError, r"have diverged.*Conflicting paths:.*ab-work step 2"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
+        with self.assertRaisesRegex(AgentBoxError, "Conflicting paths:"):
+            self.dispatch("validate", sibling.id, "--", "true")
+        self.assertEqual(gw.head_sha(sibling_root), sibling_head)
+        gw.require_clean(sibling_root)
         sibling_branch = gw.branch_name(sibling)
         ordinary = gw.base_change(sibling_root, sibling_branch, parent_branch, sibling_head, first_head, sibling.id)
         self.assertIn(f"From a clean {sibling_branch}, merge {parent_branch} and handle conflicts via ab-work step 2",
@@ -2090,13 +2182,11 @@ class ManagedWorktreeTests(unittest.TestCase):
                     self.assertIn("is missing. Follow next_step", shown["execution"][route]["reason"])
 
     def test_subtasks_of_a_backlog_root_are_not_offered(self):
-        """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""
+        """Nobody chose this deliverable yet, so only an explicit begin of the subtask starts it."""
         child = self.child()
         self.config.workflow.worktrees = True
         self.parent.state = "Backlog"
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
-        with self.assertRaises(AgentBoxError):
-            self.begin(child.id)
         self.parent.state = "Ready"
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [child.id])
         for state in ("In review", "Done"):
