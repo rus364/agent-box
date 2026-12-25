@@ -44,6 +44,13 @@ DELEGATION_APPROVAL = (
     "never through a fallback. Stop if the authorized retry is refused.\n"
 )
 
+COORDINATOR_MODELS = (
+    "A model the user names for a role holds for this session until they change it: pass "
+    "`--model PROVIDER[@API]:MODEL[:EFFORT]` on every matching launch (worker, scout, review, sync), and follow an "
+    "order such as \"A, then B when A runs out\" the same way. Never edit configuration for it. "
+    "For review, add `--final` when they want that model to be the final reviewer as well.\n"
+)
+
 COORDINATOR_REVIEW = (
     "Route review fixes and merge conflicts through ab-work step 2. "
     "Keep LOW notes on PASS as optional observations. Treat an omitted line number as an unknown location. "
@@ -51,7 +58,7 @@ COORDINATOR_REVIEW = (
     "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "
     "On quota, timeout or unavailability use the next configured reviewer immediately, except at the final stage: "
     "when the final reviewer cannot run, never switch or approve for the user; present the reported choices "
-    "(rerun later, --final-model SPEC, or workflow approve) and continue other tasks meanwhile. "
+    "(rerun later, --model SPEC, or workflow approve) and continue other tasks meanwhile. "
     "A model the user named in advance for this case is their choice: run it and report it. A cancelled round stops: "
     "it is abandoned without charge, and only a new review request starts another. "
     "Only invalid answers count toward the two-failure stop. Ask the user at that stop or on verdict budget exhaustion. "
@@ -97,7 +104,8 @@ def instructions(role):
     text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
         text += COORDINATOR_LANGUAGE + "Use the configured languages for tracker and engineering text.\n"
-        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL + COORDINATOR_REVIEW
+        text += (COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL
+                 + COORDINATOR_MODELS + COORDINATOR_REVIEW)
     return text
 
 

@@ -592,16 +592,19 @@ def tracker_scope(root, binding, adapter):
 
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
-        reconcile_file=None, provider=None):
+        reconcile_file=None, provider=None, model=None):
+    if model is not None and (native or result_file is not None or reconcile_file is not None):
+        raise AgentBoxError("--model runs one managed sync and cannot be combined with --native, --result or --reconcile")
     operation = ("plan sync reconcile" if reconcile_file is not None else
                  "plan sync result" if result_file is not None else "plan sync")
     with task_lock(root, task.id, operation) as sync_fds:
         return _run(root, binding, adapter, config, adapter.get(task.id), event, sync_fds, native=native,
-                    managed=managed, result_file=result_file, reconcile_file=reconcile_file, provider=provider)
+                    managed=managed, result_file=result_file, reconcile_file=reconcile_file, provider=provider,
+                    model=model)
 
 
 def _run(root, binding, adapter, config, task, event, sync_fds, *, native, managed, result_file,
-         reconcile_file, provider):
+         reconcile_file, provider, model=None):
     from . import workflow
 
     settings = config.workflow.sync
@@ -654,9 +657,13 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if not required:
             return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
     tier = config.workflow.effective_tier(task.tier)
-    path, models = config.workflow.models_for("sync", tier)
-    if not models:
-        raise AgentBoxError(f"Configure {path} before plan sync; it requires a separate agent")
+    if model is not None:
+        from .launch_options import parse_spec
+        path, models = "--model", parse_spec("--model", model)
+    else:
+        path, models = config.workflow.models_for("sync", tier)
+        if not models:
+            raise AgentBoxError(f"Configure {path} before plan sync; it requires a separate agent")
     parent = root_task(task, adapter.get)
     binding.require_task_projects(adapter, [task, parent] if settings.scope == "parent" else [task])
     target = (f"parent tree {parent.id}" if settings.scope == "parent" else
@@ -696,7 +703,16 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
                             f"then workflow sync {task.id} --reconcile FILE before retrying")
     # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
-    if native:
+    if model is not None:
+        try:
+            selected = workflow.candidates(config, "sync", tier, final_reviewer=models[0], model_choice=True)
+            # A model that cannot start must not replace the last sync record.
+            workflow.preflight(selected)
+        except AgentBoxError as exc:
+            raise AgentBoxError(f"--model {model} cannot run: {exc}. Fix: correct its CLI, sign-in, API key or the "
+                                "model spec, then rerun; no sync started and no other model ran") from None
+        route = None
+    elif native:
         route = workflow.execution(config, "sync", tier, task.id, event=event)
         workflow.native_provider(route, provider)
         workflow.require_native_reserve(config.workflow, route, models[0])
@@ -704,7 +720,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         selected = workflow.candidates(config, "sync", tier)
         route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected, event=event)
     result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
-              "backend": "native" if route else "managed"}
+              "backend": "native" if route else "managed",
+              **({"chosen_by_user": True} if model is not None else {})}
     assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
                   "scope": scope, "pinned_head": head}
     if route:

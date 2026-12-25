@@ -743,7 +743,7 @@ class ReviewResultTests(unittest.TestCase):
         self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
     def test_review_result_records_user_chosen_final_model_across_head_moves(self):
-        """A --final-model receipt keeps chosen_by_user and chosen_reviewer after the head moves."""
+        """A --model receipt at the final stage keeps chosen_by_user and chosen_reviewer after the head moves."""
         review = self.config.workflow.review
         review.policy = "always"
         review.final_review = True
@@ -753,7 +753,7 @@ class ReviewResultTests(unittest.TestCase):
             with patch.object(workflow, "run", return_value=self.response()):
                 self.review()
             with patch.object(workflow, "run", return_value=self.response()):
-                chosen = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+                chosen = self.run_workflow("review", "1", "--model", "claude:m:high")
         self.assertTrue(chosen["final_review"]["chosen_by_user"])
         self.assertEqual(chosen["final_review"]["chosen_reviewer"]["model"], "m")
         self.assertEqual(chosen["final_review"]["stage"], "complete")

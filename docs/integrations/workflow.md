@@ -605,18 +605,9 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   model must be a supported effort for the selected connection.
   Antigravity Gateway connections run every pin at the model's own level:
   agy 1.6.0 rejects `--effort` there, so a pinned effort is not passed.
-- **One delegate launch** can select its own model with
-  `workflow delegate TASK --role worker|scout --brief FILE --model PROVIDER[@API]:MODEL[:EFFORT]`.
-  For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
-  This replaces the role's candidates for that call, overriding session pins
-  and task tiers, bypassing balancing and subscription reserve, with no
-  configured-model fallbacks. It also works when the configured list is empty.
-  Configuration and later launches stay unchanged. The same native handoff
-  rules apply, including Codex `spawn_options` for an unpinned profile.
-  `--managed` forces a managed run. If no profile can run the choice,
-  `--native` refuses with a managed command retaining the override.
-  External API and model-effort checks still apply. Oversized-text summaries retain their
-  separate configured scout route. Reviewer and sync model selection is unchanged.
+- **One launch** can name its own model for any role with
+  `--model PROVIDER[@API]:MODEL[:EFFORT]`; see
+  [Switching models during a session](#switching-models-during-a-session).
 - **Task tiers.** With `workflow.use_tiers` on, a task labelled
   `ab:tier:1`–`3` uses that tier's `tiers.N` list for its worker, sync and
   reviewer, when the list is not empty. Scouts have no tiers.
@@ -637,6 +628,49 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
 
 A project can replace any role's list in `.agent-box.json`; a project list
 replaces the global one whole.
+
+### Switching models during a session
+
+Ask in the dialogue for a model for any role and the coordinator passes it to
+every matching launch until you change it; an order such as "A, then B when A
+runs out" is followed the same way. Nothing is saved: global and project
+configuration, session pins and task tiers stay as they are, and a launch
+without `--model` uses the configured route again.
+
+All four roles take the same option, `PROVIDER[@API]:MODEL[:EFFORT]`:
+
+| Role | Command |
+| --- | --- |
+| Worker, scout | `workflow delegate TASK --role worker\|scout --brief FILE --model SPEC [--managed]` |
+| Reviewer | `workflow review TASK --model SPEC [--final]` |
+| Plan sync | `workflow sync TASK --model SPEC` |
+
+For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
+
+The named model replaces the role's candidates for that launch: it overrides
+session pins and task tiers, skips balancing, the usage reserve and `--author`
+ordering, and has no configured-model fallback. It also works when the
+configured list is empty. External API and model-effort checks still apply. A
+model that cannot run reports the reason and the fix before any work starts,
+and no other model runs in its place. Budget, required evidence, scope checks
+and role limits are those of a configured launch.
+
+Review runs one managed local round with that model at any stage; a cloud
+opening round is not used. At `stage=final`, or with `--final` at any stage,
+that round is the final one and its PASS completes the review. Without
+`--final`, a PASS at the initial stage advances to the final stage exactly
+like a configured reviewer's PASS. Every round run with `--model` records
+`model_choice` with `chosen_by_user` and the model in the review result,
+`workflow review-result` and `workflow inspect`; a final one also records
+`chosen_by_user` and `chosen_reviewer` under `final_review`. `--model` is
+refused with `--native`, `--round`, `--effort` and `--provider`; with
+`--result` it keeps naming the native reviewer that ran. Sync refuses it with
+`--native`, `--result` and `--reconcile` and records `chosen_by_user` in its
+result. A delegate handoff follows the same native rules, including Codex
+`spawn_options` for an unpinned profile; `--managed` forces a managed run, and
+`--native` refuses with a managed command retaining the choice when no profile
+can run it. Oversized-text summaries retain their separate configured scout
+route.
 
 ### Managed Antigravity roles
 
@@ -985,7 +1019,7 @@ switches automatically. `workflow review` exits non-zero, keeps the first
 reviewer's PASS, spends no attempt, prints any known quota reset time, and
 includes the same facts under `final_reviewer_unavailable`. It lists three
 choices with exact commands: rerun later with the same flags, run one managed
-final round with `--final-model PROVIDER[@API]:MODEL[:EFFORT]`, or accept the
+final round with `--model PROVIDER[@API]:MODEL[:EFFORT]`, or accept the
 head manually with `workflow approve TASK --reason TEXT`. The offered models
 come from the task's effective reviewer list (project and tier overrides
 included) without the unavailable final reviewer; unavailable alternatives
@@ -995,10 +1029,10 @@ replacement model or approve for the user. A model the user named in advance
 for this case counts as their choice. Interruption, invalid answers,
 findings, INCONCLUSIVE and an exhausted review budget do not open this choice.
 
-`--final-model` is valid only when final review is enabled and `stage=final`,
-and is refused with `--native`, `--result`, or `--round`. It runs one managed
+At `stage=final`, `--model PROVIDER[@API]:MODEL[:EFFORT]` runs one managed
 final round with no fallback, balancing, reserve check, or configuration
-change. Its PASS completes the final stage for that scope (and carries like the
+change; see [Switching models during a session](#switching-models-during-a-session).
+Its PASS completes the final stage for that scope (and carries like the
 configured final reviewer's PASS), recording `chosen_by_user` and
 `chosen_reviewer` in the review result, `workflow review-result`, and
 `workflow inspect`. Its NEEDS_WORK or INCONCLUSIVE keeps `stage=final` with the

@@ -1765,7 +1765,7 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.git(self.root, "rev-parse", "refs/remotes/origin/main"), before)
 
     def test_user_chosen_final_pass_unblocks_local_merge(self):
-        """A PASS recorded with --final-model satisfies local final-stage landing without changing config."""
+        """A PASS recorded for a final round the user chose satisfies local final-stage landing without changing config."""
         review = self.config.workflow.review
         final = candidate("codex", "final-model", "high")
         other = candidate("claude", "chosen-model", "high")
@@ -1773,7 +1773,7 @@ class LocalPushTests(LandingCase):
         review.models, review.final_reviewer = [other, final], final.copy()
         saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
         saved.update(validation={"exit": 0},
-                     review={"verdict": "PASS", "route": other, "chosen_by_user": True})
+                     review={"verdict": "PASS", "route": other, "chosen_by_user": True, "final_choice": True})
         result = self.operate("merge", saved=saved)
         self.assertEqual(result["state"], "Done")
         self.assertEqual(review.final_reviewer, final)
