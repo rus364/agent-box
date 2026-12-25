@@ -146,7 +146,9 @@ def _agy(stream, events, line_limit, response_limit):
                 response = result.get("response")
                 if isinstance(response, str) and response.strip():
                     last_text = response
-                    succeeded = result.get("status") == "SUCCESS"
+                    # An explicit terminal failure is not a success, as agy_result._accept reads it.
+                    succeeded = (result.get("status") == "SUCCESS" and not result.get("error")
+                                 and result.get("finished_reason") not in ("error", "print_timeout"))
                 else:
                     succeeded = False
             else:
@@ -169,10 +171,18 @@ def _freehand(stream, events, line_limit, response_limit):
             used = _append_bounded(deltas, used, event.get("delta"), response_limit)
         elif kind == "result":
             summary = event.get("summary")
-            if isinstance(summary, str) and summary.strip():
-                last_text = summary
-            succeeded = (event.get("status") == "done"
-                         and isinstance(summary, str) and bool(summary.strip()))
+            if event.get("status") == "done":
+                if isinstance(summary, str) and summary.strip():
+                    last_text = summary
+                succeeded = isinstance(summary, str) and bool(summary.strip())
+            else:
+                # A failed turn's summary is its error message; the agent's own text is the better answer.
+                succeeded = False
+                joined = "".join(deltas)
+                if joined.strip():
+                    last_text = joined
+                elif isinstance(summary, str) and summary.strip():
+                    last_text = summary
     if last_text is None and deltas:
         joined = "".join(deltas)
         if joined.strip():

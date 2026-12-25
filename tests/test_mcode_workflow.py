@@ -185,6 +185,9 @@ class MiniMaxTests(unittest.TestCase):
                     with self.assertRaises(provider_runner.ProviderFailure) as caught:
                         mcode_result.final_message(data, 0, model, set(), meta)
                     self.assertEqual(caught.exception.category, "denied")
+                    # An unfinished built-in call is open as well as out of scope.
+                    self.assertEqual({"category": "operation_incomplete"} in meta["provider_tool_issues"],
+                                     status is None)
                 self.assertNotIn("private", repr(meta))
 
     def test_a_refused_scope_name_does_not_discard_a_read_only_answer(self):

@@ -1117,7 +1117,9 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
         elif envelope.get("api_error_status") == 429 or any(s in lowered for s in ("rate limit", "quota", "usage limit")):
             category = "quota"
         stage = "envelope" if failed_envelope else "execution"
-        if returncode >= 0 and claude_initial_rejection(envelope):
+        # An event the stream parser could not read proves the CLI did something, so the
+        # turn is no longer a provably unused first request.
+        if returncode >= 0 and not metadata.get("unknown_events") and claude_initial_rejection(envelope):
             if type(status) is int and status in HTTP_REJECTIONS:
                 category = HTTP_REJECTIONS[status]
                 stage = "initial-rejection"
@@ -1595,6 +1597,8 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     totals = {}
     complete = True
     issues, active = {}, {}
+    # Out-of-scope calls whose end was never reported, and the events of open scoped calls.
+    outside, started = {}, {}
     scope_failed = False
     event = {}
     for event in json_events(stream, RESPONSE_LIMIT):
@@ -1613,9 +1617,16 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
                     and active.pop(index)[0] != name):
                 note_tool_issue(issues, "operation_incomplete")
                 scope_failed = True
+            if kind == "item.completed" and isinstance(index, str):
+                started.pop(index, None)
             if item.get("server") != "scope" or isinstance(name, str) and f"mcp__scope__{name}" not in scope_tools:
                 note_tool_issue(issues, "out_of_scope", name)
                 scope_failed = True
+                if isinstance(index, str):
+                    if kind == "item.started":
+                        outside[index] = name
+                    else:
+                        outside.pop(index, None)
             elif not isinstance(name, str) or kind == "item.started" and not isinstance(index, str):
                 note_tool_issue(issues, "operation_incomplete")
                 scope_failed = True
@@ -1624,6 +1635,7 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
                     note_tool_issue(issues, "operation_incomplete", name)
                     scope_failed = True
                 active[index] = (name, read_only_call(name, item.get("arguments")))
+                started[index] = (event, item)
             elif item.get("status") == "failed" or _codex_tool_error(item):
                 note_tool_issue(issues, "operation_failed", name)
                 scope_failed |= write_possible(name, item.get("arguments"))
@@ -1644,11 +1656,19 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     for name, read_only in active.values():
         note_tool_issue(issues, "operation_incomplete", name)
         scope_failed |= not read_only
+    for name in outside.values():
+        # A completed or failed out-of-scope call is closed; only one left open stays incomplete.
+        note_tool_issue(issues, "operation_incomplete", name)
     if issues:
         counters.update(scope_failed=scope_failed, **issues)
         # Codex can finish its turn without reporting how a read ended. The answer is still whole.
         if active and not scope_failed and event.get("type") != "turn.completed":
             counters["incomplete_read"] = True
+            for index in active:
+                if index in started:
+                    open_event, open_item = started[index]
+                    counters["incomplete_read_event"], counters["incomplete_read_item"] = open_event, open_item
+                    break
     return counters
 
 
@@ -2374,7 +2394,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     elif counters.get("incomplete_read") and not denial and not (
                             reviewer and process.returncode > 0 and counters.get("terminal_failure")):
                         # A provider outage interrupts a read; it is the reason the turn ended.
-                        invalid("stream", "Codex did not complete a scoped read")
+                        invalid("stream", "Codex did not complete a scoped read",
+                                event=counters.get("incomplete_read_event"),
+                                nested=counters.get("incomplete_read_item"))
                 if (route["provider"] == "codex" and not denial and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)

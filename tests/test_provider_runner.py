@@ -1951,6 +1951,38 @@ print(json.dumps(dict(type="turn.completed")))
             failure = self.fail_response(data, code=1, route={**self.route, "provider": "codex"}, result=b"")
         self.assertEqual(failure.category, "unavailable")
 
+    def test_an_out_of_scope_call_is_open_only_while_no_end_is_reported(self):
+        """A completed or failed out-of-scope call is closed; only a start without an end stays incomplete."""
+        item = {"type": "mcp_tool_call", "id": "1", "server": "other", "tool": "read", "arguments": {"entry": "private"}}
+        for last, open_call in (([], True),
+                                ([{"type": "item.completed", "item": dict(item, status="completed")}], False),
+                                ([{"type": "item.completed", "item": dict(item, status="failed")}], False)):
+            with self.subTest(open_call=open_call):
+                data = b"\n".join(json.dumps(event).encode() for event in
+                                  [{"type": "item.started", "item": item}, *last])
+                counters = self.r.codex_usage(io.BytesIO(data), scope_tools=["mcp__scope__inspect_path"])
+                issues = counters["provider_tool_issues"]
+                self.assertIn({"category": "out_of_scope", "tool": "read"}, issues)
+                self.assertEqual(any(issue["category"] == "operation_incomplete" for issue in issues), open_call)
+                self.assertTrue(counters["scope_failed"])
+
+    def test_an_open_scoped_read_records_the_shape_of_the_unfinished_call(self):
+        """The failure record names the event and item fields of the read that never ended, without values."""
+        events = [{"type": "turn.started"},
+                  {"type": "item.started", "item": {"type": "mcp_tool_call", "id": "1", "server": "scope",
+                                                    "tool": "inspect_path", "arguments": {"entry": "private-entry"}}},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "Verdict: PASS"}}]
+        data = b"\n".join(json.dumps(event).encode() for event in events)
+        # The scoped launch is covered elsewhere; this pins what the failure record keeps from the open call.
+        counters = self.r.codex_usage(io.BytesIO(data), scope_tools=["mcp__scope__inspect_path"])
+        with patch.object(self.r, "codex_usage", return_value=counters):
+            failure = self.fail_response(data, code=0, route={**self.route, "provider": "codex"})
+        shape = failure.diagnostic["stream_failure"]
+        self.assertEqual(shape["type"], "item.started")
+        self.assertEqual(shape["item_type"], "mcp_tool_call")
+        self.assertIn("arguments", shape["item_fields"])
+        self.assertNotIn("private-entry", json.dumps(shape))
+
     def test_a_completed_turn_keeps_its_answer_when_a_call_has_no_recorded_end(self):
         """A lost read event changes nothing, while a lost write or a cut turn leaves the result unknown."""
         def stream(tool, last):
@@ -2693,6 +2725,14 @@ print(json.dumps(dict(type="turn.completed")))
                               ("Task output mentions 429 and quota", "envelope")):
             failure = self.fail_response(json.dumps({**refusal, "result": result}).encode(), code=1)
             self.assertEqual((failure.category, failure.stage), ("quota", stage))
+
+    def test_an_unreadable_stream_event_rules_out_a_pre_work_restart(self):
+        """An event the parser cannot read proves the CLI ran, so no restart skips the dirty-tree check."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        stream = b"".join(json.dumps(row).encode() + b"\n" for row in
+                          ({"type": "system", "subtype": "init"}, {"type": "future_ping"}, refusal))
+        failure = self.fail_response(stream, code=1, route={**self.route, "provider": "claude"}, role="worker")
+        self.assertEqual((failure.category, failure.before_work), ("quota", False))
 
     def test_an_initial_request_timeout_keeps_the_shared_pre_work_classification(self):
         """Only the read-only reviewer treats 408 as a timeout; sync keeps its verified read-only fallback path."""

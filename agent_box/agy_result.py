@@ -168,6 +168,9 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
     """Bind one terminal result to the assigned model, directory and optional scope agent."""
     conversation = result = None
     activity = user_done = initial_error = failed_step = response_done = denial = False
+    # An unknown event proves the CLI did something we cannot read, so it rules out a pre-work
+    # classification. It stays apart from activity, which also decides whether a turn is complete.
+    unknown_seen = False
     active_tools = {}
     unrecovered_error = False
     active_responses = set()
@@ -175,7 +178,13 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
         for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
             kind = event.get("event")
             if result is not None:
-                invalid("stream", "events after the Antigravity terminal result", event=event)
+                # Only an unknown informational event may follow the terminal result.
+                if (not isinstance(kind, str) or not kind or kind in ("init", "step_update", "result")
+                        or event.keys() & {"tool_name", "tool_info", "tool_call", "toolCall"}):
+                    invalid("stream", "events after the Antigravity terminal result", event=event)
+                note_unknown_event(metadata, kind)
+                unknown_seen = True
+                continue
             if kind == "init" and number == 1:
                 conversation = event.get("conversation_id")
                 init = event.get("init")
@@ -224,6 +233,9 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     else:
                         active_responses.discard(index)
                         response_done = True
+                        if unrecovered_error:
+                            # agy retried inside the turn. The recovery stays visible next to the answer.
+                            note_unknown_event(metadata, "step_update", nested_kind="error_message")
                         unrecovered_error = False
                 elif step_type in ("tool", "subagent"):
                     activity = True
@@ -294,11 +306,13 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 elif step_type != "system_message":
                     # Unknown steps are recorded, not fatal.
                     note_unknown_event(metadata, "step_update", nested_kind=step_type)
+                    unknown_seen = True
             elif kind in ("init", "step_update") or not isinstance(kind, str) or not kind or (
                     not ordinary and event.keys() & {"tool_name", "tool_info", "tool_call", "toolCall"}):
                 invalid("stream", "unrecognized Antigravity event", event=event)
             else:
                 note_unknown_event(metadata, kind)
+                unknown_seen = True
     finally:
         for name, read_only in active_tools.values():
             note_tool_issue(metadata, "operation_incomplete", name)
@@ -316,6 +330,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
             or failed_step or unrecovered_error):
         invalid("stream", "incomplete or failed Antigravity turn",
                 event={"event": "result", "result": result}, nested=result)
-    initial_turns = 0 if conversation is None else 1 if initial_error and not (activity or failed_step or unrecovered_error) else None
+    initial_turns = 0 if conversation is None else 1 if initial_error and not (
+        activity or failed_step or unrecovered_error or unknown_seen) else None
     return _accept(result, exit_code, stderr, metadata, source="stdout.result.response", initial_turns=initial_turns,
                    denial=denial, on_denied_report=on_denied_report, ordinary=ordinary).encode("utf-8")
