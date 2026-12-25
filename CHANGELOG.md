@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased
+
+- **Choose an Antigravity model and effort together.** The model picker now
+  shows one row per model from `agy models` and offers only the levels listed
+  for that model. Saved IDs with a level keep working, and manual IDs still
+  offer every level when no catalog is available.
+
 ## 0.6.2
 
 - **Send Telegram replies during a turn.** Text goes straight to the session

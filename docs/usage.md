@@ -277,7 +277,7 @@ dependencies and limits.
 ```bash
 agent-box --reviewer claude:opus:high --review always codex
 agent-box --worker codex:gpt-5.5:high --no-push claude
-agent-box --agy-state --reviewer agy:claude-sonnet-5-5-low codex
+agent-box --agy-state --reviewer agy:claude-sonnet-5-5:low codex
 agent-box --host --no-tmux codex exec "run the tests"
 ```
 
@@ -297,10 +297,13 @@ enabled in `agent-box config`. Options that only a container can honour
 (mounts, KVM, credential forwarding) are refused with `--host` rather than
 ignored.
 
-The Antigravity reviewer example uses managed execution. Choose a model from
-your account's `agy models` output and omit the effort when the ID already
-includes it. For local review, a coordinator running `agy` needs a reviewer
-from the configured candidate list or a session pin. See
+The Antigravity reviewer example uses managed execution. Choose a model and
+its effort: agent-box groups the levels your account's `agy models` lists
+under one model. A session pin uses the plain model ID and chosen effort, as
+in the example; an ID that already includes its level still works with
+`default`. Without a readable catalog, manual IDs offer every level. For local
+review, a coordinator running `agy` needs a reviewer from the configured
+candidate list or a session pin. See
 [workflow roles and native orchestration](integrations/antigravity.md#orchestration-in-antigravity).
 
 To select a model for only one worker or scout, use

@@ -625,14 +625,15 @@ writes and review when coordinating from Antigravity. For the single-model
 and Orchestrator comparison and the native probe results, see
 [Antigravity orchestration](antigravity.md#orchestration-in-antigravity).
 The built-in picker queries `agy models` for the selected account or billing
-mode. Enter an ID manually if the catalog is unavailable.
+mode and groups the listed levels under one model; choose an effort from that
+model's levels. A manual or unlisted ID keeps every level selectable.
 The private profiles used by built-in managed runs omit native custom model
 aliases. The picker filters aliases by their exact IDs, and entering one by
 hand fails before execution. Use a named `agy@NAME` route with the underlying
 model ID for Gemini or Chat Completions. Standalone Antigravity can use aliases
 from its native profile.
-Managed roles reject Orchestrator models. For an ID with effort already in its
-name, use `default` to let the CLI keep that effort. Explicit built-in
+Managed roles reject Orchestrator models. For a saved ID with effort already
+in its name, use `default` to let the CLI keep that effort. Explicit built-in
 levels are `none`, `low`, `medium`, `high`, `xhigh` and `max`, subject to
 the model's support. Speed must be `inherit`. The managed role selects its
 scope agent and permissions, so `--mode` is unavailable.

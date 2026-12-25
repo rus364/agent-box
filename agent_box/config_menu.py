@@ -725,14 +725,29 @@ def freehand_endpoint(connection):
                                   connection.get("claude", {}).get("url"))
 
 
-def candidate_efforts(spec, tree):
-    """Efforts a candidate may request: its CLI's, narrowed by a configured API model's declaration."""
+def _agy_catalog_levels(catalogs, model):
+    """Levels the Antigravity catalog lists for a model, or () when every level remains open."""
+    models = (catalogs or {}).get("agy")
+    if not isinstance(models, dict):
+        return ()
+    if model in models:
+        return models[model]
+    plain, _, level = model.rpartition("-")
+    return (level,) if level in models.get(plain, ()) else ()
+
+
+def candidate_efforts(spec, tree, catalogs=None):
+    """Efforts a candidate may request: its CLI's, narrowed by an API model or Antigravity catalog."""
     provider, api, value = spec["provider"], spec.get("api_provider"), spec["effort"]
     connection = tree["agents"]["external_apis"].get(api, {}) if api else {}
     endpoint = freehand_endpoint(connection) if provider == "freehand" else provider
     if not api or endpoint not in EXTERNAL_ENDPOINTS:
         if provider == "mcode" and spec["model"].partition("#")[0] == "minimax/MiniMax-M3":
             return tuple(dict.fromkeys(["default", value]))
+        if provider == "agy" and not api:
+            levels = _agy_catalog_levels(catalogs, spec["model"])
+            if levels:
+                return tuple(dict.fromkeys(["default", *levels, value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
     if provider == "agy" and draft_agy_gateway(connection):
         return ("default",)
@@ -1258,11 +1273,16 @@ def edit(config, *, project=None, personal=None):
             elif key in ("?", curses.KEY_F1):
                 full_help(screen, title, described(details[index], explanation))
 
-    def pick_model(screen, spec):
-        """``(provider, api, model)`` chosen together, or None; any CLI's model may serve any role."""
+    def model_catalog():
+        """Load every provider's catalog once, whether the picker or an effort menu asks first."""
         nonlocal model_suggestions
         if model_suggestions is None:
             model_suggestions = load_model_catalogs()
+        return model_suggestions
+
+    def pick_model(screen, spec):
+        """``(provider, api, model)`` chosen together, or None; any CLI's model may serve any role."""
+        catalogs = model_catalog()
         current = (spec["provider"], spec.get("api_provider", ""), spec["model"]) if spec else None
         apis = [(provider, '') for provider in AGENT_PROVIDERS]
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
@@ -1274,7 +1294,7 @@ def edit(config, *, project=None, personal=None):
             apis.insert(0, current[:2])
         from .agy import managed_model_error
         suggestions = [(provider, '', model, f'{model} [{provider}]')
-                       for provider in AGENT_PROVIDERS for model in model_suggestions.get(provider, ())
+                       for provider in AGENT_PROVIDERS for model in catalogs.get(provider, ())
                        if provider != 'agy' or not managed_model_error(model)]
         for provider, api in apis:
             connection = draft['agents']['external_apis'].get(api)
@@ -1306,7 +1326,9 @@ def edit(config, *, project=None, personal=None):
         details = [f'Type a model ID for {provider} through {api_source(provider, api)}.' for provider, api in apis]
         offset = len(rows)
         rows += [row[3] + (' (current)' if row[:3] == current else '') for row in suggestions]
-        details += [f'{model}: the saved ID, entered by hand; neither the {provider} CLI\'s model list nor a configured API lists it.'
+        details += [f'{model}: the saved ID, which includes its effort.'
+                    if unlisted and number == 0 and not api and provider == 'agy' and _agy_catalog_levels(catalogs, model)
+                    else f'{model}: the saved ID, entered by hand; neither the {provider} CLI\'s model list nor a configured API lists it.'
                     if unlisted and number == 0
                     else f'{model}: Freehand via the {api} connection.' if api and provider == 'freehand'
                     else f'{model}: configured under External APIs / {api} / {provider}, reached through that endpoint.' if api
@@ -1369,14 +1391,17 @@ def edit(config, *, project=None, personal=None):
                     # Standard tests CLI and API support without imposing the fast model allowlist.
                     if speed.configuration_error(provider, {**spec, "speed": "standard"}):
                         spec["speed"] = "inherit"
-                    # agy models gives no per-model effort support. Check other routes
-                    # without including the old effort among the choices.
-                    if (provider == "agy" and not api
-                            or spec["effort"] not in candidate_efforts({**spec, "effort": "default"}, draft)):
+                    # Antigravity lists levels per model; keep a compatible old effort and
+                    # reset the rest so the new candidate cannot carry a conflicting level.
+                    if provider == "agy" and not api:
+                        if spec["effort"] not in _agy_catalog_levels(model_catalog(), spec["model"]):
+                            spec["effort"] = "default"
+                    elif spec["effort"] not in candidate_efforts({**spec, "effort": "default"}, draft):
                         spec["effort"] = "default"
                     changed = True
             elif action == 1:
-                options = candidate_efforts(spec, draft)
+                catalogs = model_catalog() if spec["provider"] == "agy" and not spec.get("api_provider") else None
+                options = candidate_efforts(spec, draft, catalogs)
                 picked = choose(screen, list(options), f"{title} / {index + 1} / effort",
                                 options.index(spec["effort"]) if spec["effort"] in options else 0,
                                 explanation=effort_about, details=[EFFORT_HELP.get(option, effort_about) for option in options])

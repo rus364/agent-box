@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from agent_box.config import AGENT_PROVIDERS, Config, TrackerConnection
+from agent_box.config import AGENT_EFFORTS, AGENT_PROVIDERS, Config, TrackerConnection
 from agent_box import config_menu
 from agent_box.model_catalog import BUNDLED_MODELS
 
@@ -1198,12 +1198,12 @@ class ConfigMenuTests(unittest.TestCase):
         opened = [*select("workflow"), "\n", *select("review", path[:1]), "\n",
                   *select("tiers", path[:2]), "\n", curses.KEY_DOWN, "\n", "\n", "\n"]
         save = [*["\x1b"] * 4, curses.KEY_END, curses.KEY_UP, "\n"]
-        catalogs = {**BUNDLED_MODELS, "agy": ("gemini-4-neon-low", "gemini-custom", "gemini-next")}
+        catalogs = {**BUNDLED_MODELS, "agy": {"gemini-4-neon": ("low",), "gemini-custom": (), "gemini-next": ()}}
         codex = dict(provider="codex", model="gpt-6-astra", api_provider="", effort="high", speed="inherit")
-        agy = dict(codex, provider="agy", model="gemini-4-neon-low")
+        agy = dict(codex, provider="agy", model="gemini-4-neon")
         explicit = dict(agy, model="gemini-custom")
         for starting, picker_keys, expected in (
-            (codex, [*"gemini-4-neon-low", "\n"], dict(agy, effort="default")),
+            (codex, [*"gemini-4-neon", "\n"], dict(agy, effort="default")),
             (explicit, [*"gemini-next", "\n"], dict(explicit, model="gemini-next", effort="default")),
             (explicit, ["\n"], explicit),
             (explicit, ["\x1b"], explicit),
@@ -1219,6 +1219,90 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(saved.tiers["2"], [expected])
                 self.assertEqual(saved.final_reviewer, expected)
                 self.assertEqual(review.final_reviewer, starting)
+
+    def test_agy_effort_choices_follow_listed_levels_and_keep_saved_values(self):
+        """Unlisted levels would make Antigravity reject the candidate, while saved and manual choices stay usable."""
+        tree = Config().to_dict()
+        all_levels = tuple(AGENT_EFFORTS["agy"])
+        catalog = {"agy": {"gemini-4-neon": ("low", "high"), "product-max": ()}}
+        for label, model, effort, catalogs, expected in (
+            ("grouped", "gemini-4-neon", "default", catalog, ("default", "low", "high")),
+            ("saved value stays", "gemini-4-neon", "max", catalog, ("default", "low", "high", "max")),
+            ("saved grouped ID", "gemini-4-neon-low", "default", {"agy": {"gemini-4-neon": ("low", "high")}},
+             ("default", "low")),
+            ("saved grouped ID keeps current", "gemini-4-neon-low", "high",
+             {"agy": {"gemini-4-neon": ("low", "high")}}, ("default", "low", "high")),
+            ("name only looks like a level", "product-max", "default", catalog, all_levels),
+            ("alias owns the plain ID", "gemini-4-neon-low", "default", {"agy": {"gemini-4-neon-low": ("low",)}},
+             ("default", "low")),
+            ("unknown ID", "manual", "high", catalog, all_levels),
+            ("unknown encoded ID", "manual-low", "default", catalog, all_levels),
+            ("empty catalog", "gemini-4-neon-low", "default", {}, all_levels),
+            ("empty provider catalog", "gemini-4-neon", "default", {"agy": {}}, all_levels),
+            ("unreadable levels", "gemini-4-neon", "default", {"agy": ()}, all_levels),
+        ):
+            spec = {"provider": "agy", "api_provider": "", "model": model, "effort": effort}
+            with self.subTest(label=label):
+                self.assertEqual(config_menu.candidate_efforts(spec, tree, catalogs), expected)
+
+    def test_agy_saved_level_effort_submenu_loads_catalog_once_before_picker(self):
+        """Opening Effort first still restricts refused levels from one lazy catalog probe."""
+        import curses
+        config = Config()
+        config.workflow.scout.models = [dict(provider="agy", model="gemini-4-neon-low", api_provider="",
+                                             effort="default", speed="inherit")]
+        catalogs = {**BUNDLED_MODELS, "agy": {"gemini-4-neon": ("low", "high")}}
+        opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                  *select("models", ("workflow", "scout")), "\n", "\n",
+                  curses.KEY_DOWN, "\n"]
+        _, screen = self.edit(config, [*opened, *["\x1b"] * 5], catalogs=catalogs)
+        effort = next(frame for frame in screen.frames if "/ effort" in frame.splitlines()[0])
+        available = {line.partition("|")[0].strip() for line in effort.splitlines()} & set(config_menu.EFFORT_HELP)
+        self.assertEqual(available, {"default", "low"})
+
+    def test_agy_picker_groups_levels_and_saves_a_plain_model_with_chosen_effort(self):
+        """A managed scout must receive one plain Antigravity ID and the catalog level chosen in the menu."""
+        import curses
+        config = Config()
+        catalogs = {**BUNDLED_MODELS, "agy": {"gemini-4-neon": ("low", "high"),
+                                              "claude-opus-5-5": ("low",)}}
+        keys = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                *select("models", ("workflow", "scout")), "\n",
+                "\n", *"gemini-4-neon", "\n",
+                "\n", curses.KEY_DOWN, "\n",
+                curses.KEY_END, "\n",
+                "\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n", "\x1b"]
+        result, screen = self.edit(config, keys, catalogs=catalogs)
+        self.assertEqual(result.config.workflow.scout.models,
+                         [dict(provider="agy", model="gemini-4-neon", api_provider="",
+                               effort="high", speed="inherit")])
+        frames = [" ".join(frame.split()) for frame in screen.frames]
+        self.assertTrue(any("gemini-4-neon [agy]" in frame for frame in frames))
+        self.assertFalse(any("gemini-4-neon-low [agy]" in frame for frame in frames))
+        effort = next(frame for frame in screen.frames if "/ effort" in frame.splitlines()[0])
+        available = {line.partition("|")[0].strip() for line in effort.splitlines()} & set(config_menu.EFFORT_HELP)
+        self.assertEqual(available, {"default", "low", "high"})
+
+    def test_switching_agy_model_keeps_only_a_level_the_new_model_lists(self):
+        """A model switch must preserve a compatible effort and reset one the new model refuses."""
+        import curses
+        catalogs = {**BUNDLED_MODELS, "agy": {"gemini-4-neon": ("low", "high"),
+                                              "gemini-4-carbon": ("low",)}}
+        opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                  *select("models", ("workflow", "scout")), "\n", "\n", "\n"]
+        save = [*["\x1b"] * 3, curses.KEY_END, curses.KEY_UP, "\n", "\x1b"]
+        for starting, chosen, expected in (
+            ("gemini-4-neon", "gemini-4-carbon", "default"),
+            ("gemini-4-carbon", "gemini-4-neon", "high"),
+        ):
+            config = Config()
+            config.workflow.scout.models = [dict(provider="agy", model=starting, api_provider="",
+                                                 effort="high", speed="inherit")]
+            with self.subTest(starting=starting, chosen=chosen):
+                result, _ = self.edit(config, [*opened, *chosen, "\n", *save], catalogs=catalogs)
+                self.assertEqual(result.config.workflow.scout.models,
+                                 [dict(provider="agy", model=chosen, api_provider="",
+                                       effort=expected, speed="inherit")])
 
     def test_switching_candidate_keeps_only_compatible_effort(self):
         """Switching CLI or API preserves an effort only when the destination supports it."""

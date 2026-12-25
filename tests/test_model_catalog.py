@@ -150,7 +150,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(model_catalog.load_models("claude"), model_catalog.BUNDLED_MODELS["claude"])
 
     def test_agy_probes_the_resolved_cli_and_reads_tab_delimited_ids(self):
-        """Hints and malformed rows cannot become model suggestions or launch arguments."""
+        """Encoded levels group under their plain model while malformed rows never become suggestions."""
         executable = str(self.root / "verified-agy")
         self._probe.side_effect = [
             "1.5.30\n",
@@ -161,7 +161,8 @@ class CatalogTests(unittest.TestCase):
         ]
         with patch.object(model_catalog.agy, "in_managed_workspace", return_value=False), \
              patch.object(model_catalog.agy, "executable", return_value=executable) as resolve:
-            self.assertEqual(model_catalog.load_models("agy"), ("gemini-pro-orchestrator", "claude-sonnet-5-5-low"))
+            self.assertEqual(model_catalog.load_models("agy"), {"gemini-pro-orchestrator": (),
+                                                                "claude-sonnet-5-5": ("low",)})
         resolve.assert_called_once_with(bundled=False)
         version, catalog = self._probe.call_args_list
         self.assertEqual(version.args, ([executable, "--version"],))
@@ -185,7 +186,7 @@ class CatalogTests(unittest.TestCase):
                     resolve.return_value = executable
                     self._probe.reset_mock(side_effect=True)
                     self._probe.side_effect = output
-                    self.assertEqual(model_catalog.load_models("agy"), ())
+                    self.assertEqual(model_catalog.load_models("agy"), {})
                     self.assertEqual(self._probe.call_count, len(output))
 
     def test_builtin_catalogs_use_allowlisted_transport_after_restoring_named_api(self):
@@ -208,7 +209,8 @@ class CatalogTests(unittest.TestCase):
                 with self.subTest(provider=provider):
                     self._probe.reset_mock()
                     self._probe.side_effect = outputs
-                    self.assertEqual(model_catalog.load_models(provider), ("model",))
+                    expected = {"model": ()} if provider == "agy" else ("model",)
+                    self.assertEqual(model_catalog.load_models(provider), expected)
                     for call in self._probe.call_args_list:
                         child = call.kwargs["env"]
                         self.assertEqual(child["ALL_PROXY"], "http://builtin.example:3128")
@@ -232,7 +234,61 @@ class CatalogTests(unittest.TestCase):
                                    "gemini-4-neon\tGemini\nFixture\tSeparate ID\nactor\tfixture\n"]
         with (patch.object(agy, "in_managed_workspace", return_value=False),
               patch.object(agy, "executable", return_value="/fixture/agy")):
-            self.assertEqual(model_catalog.load_models("agy"), ("gemini-4-neon", "Fixture", "actor"))
+            self.assertEqual(model_catalog.load_models("agy"), {"gemini-4-neon": (), "Fixture": (), "actor": ()})
+
+    def test_agy_catalog_groups_levels_by_form_for_any_model_name(self):
+        """New families must group without code changes; ambiguous rows must not hide their real IDs."""
+        self._probe.side_effect = [
+            "1.5.30\n",
+            "\n".join((
+                "invented-aurora-low\tInvented Aurora (Low)",
+                "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+                "mismatch-low\tMismatch (High)",
+                "future-amber-max\tFuture Amber (MAX)",
+                "future-amber-none\tFuture Amber (None)",
+                "unknown-level-ultra\tUnknown Level (Ultra)",
+                "plain-model\tPlain Model",
+                "invented-aurora-xhigh\tInvented Aurora (XHigh)",
+                "gemini-4-neon-high\tGemini Neon (High)",
+                "gemini-4-neon\tGemini Neon",
+                "gemini-4-neon-low\tGemini Neon (Low)",
+                "gemini-4-neon-high\tGemini Neon (High)",
+                "gemini-4-neon-none\tGemini Neon (None)",
+            )) + "\n",
+        ]
+        with (patch.object(model_catalog.agy, "in_managed_workspace", return_value=False),
+              patch.object(model_catalog.agy, "executable", return_value="/fixture/agy")):
+            catalog = model_catalog.load_models("agy")
+        self.assertEqual(list(catalog), ["invented-aurora", "gemini-pro-orchestrator-neon", "mismatch-low",
+                                        "future-amber", "unknown-level-ultra", "plain-model", "gemini-4-neon"])
+        self.assertEqual(catalog, {
+            "invented-aurora": ("low", "xhigh"),
+            "gemini-pro-orchestrator-neon": (),
+            "mismatch-low": (),
+            "future-amber": ("none", "max"),
+            "unknown-level-ultra": (),
+            "plain-model": (),
+            "gemini-4-neon": ("none", "low", "high"),
+        })
+
+    def test_agy_catalog_does_not_group_onto_a_custom_plain_alias(self):
+        """Replacing a user's custom alias key with grouped levels would launch a different model."""
+        settings = paths.agy_settings_path()
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"customModelsConfig": {"customModels": {
+            "gemini-4-neon": {"modelName": "gemini-api://actor", "label": "Custom Neon"},
+        }}}))
+        self._probe.side_effect = [
+            "1.5.30\n",
+            "gemini-4-neon-low\tGemini Neon (Low)\n"
+            "gemini-4-neon-high\tGemini Neon (High)\n"
+            "gemini-4-neon\tCustom Neon\n",
+        ]
+        with (patch.object(model_catalog.agy, "in_managed_workspace", return_value=False),
+              patch.object(model_catalog.agy, "executable", return_value="/fixture/agy")):
+            self.assertEqual(model_catalog.load_models("agy"), {
+                "gemini-4-neon-low": ("low",), "gemini-4-neon-high": ("high",),
+            })
 
     def test_agy_catalog_uses_only_the_selected_native_billing(self):
         """Saved, prefixed and granted keys select Gemini without carrying a gateway into the probe."""
@@ -269,10 +325,10 @@ class CatalogTests(unittest.TestCase):
                 self._probe.reset_mock()
                 self._probe.side_effect = ["1.5.30", "gemini-test\tGemini"]
                 if expected is None and provider != "antigravity":
-                    self.assertEqual(model_catalog.load_models("agy"), ())
+                    self.assertEqual(model_catalog.load_models("agy"), {})
                     self._probe.assert_not_called()
                     continue
-                self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+                self.assertEqual(model_catalog.load_models("agy"), {"gemini-test": ()})
                 version, catalog = self._probe.call_args_list
                 self.assertNotIn(agy.API_KEY_ENV, version.kwargs["env"])
                 self.assertEqual(catalog.kwargs["env"].get(agy.API_KEY_ENV), expected)
@@ -292,7 +348,7 @@ class CatalogTests(unittest.TestCase):
                 with self.subTest(enabled=enabled):
                     current.agents.proxy.enabled = enabled
                     self._probe.side_effect = ["1.5.30", "gemini-test\tGemini"]
-                    self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+                    self.assertEqual(model_catalog.load_models("agy"), {"gemini-test": ()})
                     env = self._probe.call_args.kwargs["env"]
                     expected = current.agents.proxy.environment()
                     self.assertEqual({key: env[key] for key in old if key in env}, expected)
@@ -315,7 +371,7 @@ class CatalogTests(unittest.TestCase):
               patch.object(model_catalog.agy, "executable", return_value="/fixture/agy"),
               patch.object(model_catalog.agy, "check_local_image_mounts"),
               patch.object(model_catalog.agy, "state_mounted", return_value=True)):
-            self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+            self.assertEqual(model_catalog.load_models("agy"), {"gemini-test": ()})
             env = self._probe.call_args.kwargs["env"]
         self.assertEqual({key: env[key] for key in proxy}, proxy)
         self.assertNotIn(AGENT_PROXY_FILE, env)
@@ -334,7 +390,7 @@ class CatalogTests(unittest.TestCase):
         self._probe.side_effect = probe
         with patch.object(model_catalog.agy, "executable", return_value=None):
             self.assertEqual(model_catalog.load_model_catalogs(), {"codex": ("codex-new",), "claude": ("claude-new",),
-                                                                 "mcode": model_catalog.BUNDLED_MODELS["mcode"], "agy": ()})
+                                                                 "mcode": model_catalog.BUNDLED_MODELS["mcode"], "agy": {}})
         self.assertEqual(self._probe.call_count, 2)
         self.assertCountEqual([call.args[0] for call in self.which.call_args_list], ["codex", "claude"])
 

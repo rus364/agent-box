@@ -20,7 +20,7 @@ BUNDLED_MODELS = {
     "mcode": tuple(name + suffix for name in BUILTIN_MODELS for suffix in ("", "#thinking")),
     "codex": ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"),
     "claude": ("opus", "sonnet", "haiku", "claude-opus-5", "claude-sonnet-5"),
-    "agy": (),
+    "agy": {},
 }
 
 
@@ -77,6 +77,18 @@ def _probe(command, *, env, cwd=None, request=None, timeout=3):
         return output
 
 
+def _agy_level(model, label):
+    """Return (plain ID, level) when an Antigravity row encodes one known effort in both fields."""
+    normalized = label.strip().casefold()
+    for level in agy.EFFORTS:
+        if level == "default":
+            continue
+        suffix = "-" + level
+        if model.endswith(suffix) and normalized.endswith(f"({level})"):
+            return model[:-len(suffix)], level
+    return None
+
+
 def _agy_models():
     from . import runtime
     from .external_launch import builtin_environment
@@ -84,13 +96,13 @@ def _agy_models():
     bundled = agy.in_managed_workspace()
     executable = agy.executable(bundled=bundled)
     if not executable:
-        return []
+        return {}
     config = runtime.runtime_config_base()
     original = builtin_environment(os.environ)
     if bundled:
         agy.check_local_image_mounts()
         if not getattr(config, "_agy_state_mounted", False) or not agy.state_mounted():
-            return []
+            return {}
         runtime.strip_unforwarded_agy_credentials(config, original)
     settings = agy.native_settings()
     aliases = agy.custom_model_aliases(settings)
@@ -98,27 +110,34 @@ def _agy_models():
     if agy.native_model_provider(settings) == "gemini":
         key = agy.native_api_key(config, original, bundled=bundled)
         if not key:
-            return []
+            return {}
     env = agy.native_probe_environment(runtime.provider_transport_environment(config, original))
     env["PATH"] = paths.coordinator_path(env)
     # Project-local settings have no role in picking a built-in workflow model.
     with tempfile.TemporaryDirectory(prefix="agent-box-models-") as cwd:
         version = agy.version_tuple(_probe([executable, "--version"], env=env, cwd=cwd).strip())
         if version is None or version < agy.MIN_VERSION:
-            return []
+            return {}
         if key:
             env = env | {agy.API_KEY_ENV: key}
         output = _probe([executable, "models"], env=env, cwd=cwd, timeout=12)
-    models = []
+    grouped = {}
     for line in output.splitlines():
         model, tab, label = line.partition("\t")
-        if tab and label.strip() and "\t" not in label and agy.valid_model(model) and model not in aliases:
-            models.append(model)
-    return models
+        if not (tab and label.strip() and "\t" not in label and agy.valid_model(model) and model not in aliases):
+            continue
+        parsed = _agy_level(model, label)
+        if parsed:
+            plain, level = parsed
+            # A custom alias owns the plain ID, so this row keeps its full one.
+            grouped.setdefault(model if plain in aliases else plain, set()).add(level)
+        else:
+            grouped.setdefault(model, set())
+    return {model: tuple(sorted(levels, key=agy.EFFORTS.index)) for model, levels in grouped.items()}
 
 
 def load_models(provider):
-    """Each probe is bounded and failures stay quiet so the editor remains usable."""
+    """Return model IDs, or Antigravity's ``{model: listed levels}``, with probes bounded and quiet."""
     from . import runtime
     from .external_launch import builtin_environment
 
@@ -126,7 +145,7 @@ def load_models(provider):
         if provider == "mcode":
             return BUNDLED_MODELS[provider]
         if provider == "agy":
-            return tuple(dict.fromkeys(_agy_models()))
+            return _agy_models()
         original = builtin_environment(os.environ)
         search = paths.coordinator_path(original)
         executable = shutil.which(provider, path=search)

@@ -203,10 +203,11 @@ enter a custom model ID under `freehand` for ChatGPT plan billing or select
 a model under `freehand@NAME` for connection billing.
 Codex and Claude Code query the installed CLI and use bundled suggestions if
 the probe fails. MiniMax uses a bundled list. Antigravity queries `agy models`
-with the selected Google sign-in or Gemini API-key billing. Its managed picker
-excludes native custom aliases and Orchestrator. Enter a model ID manually
-if it is absent. Suggestions do not confirm account access, quota or supported
-effort. Antigravity role candidates always use a private managed profile that
+with the selected Google sign-in or Gemini API-key billing and groups each
+model's listed levels under one row. Its managed picker excludes native custom
+aliases and Orchestrator. Enter a model ID manually if it is absent.
+Suggestions do not confirm account access, quota or supported effort.
+Antigravity role candidates always use a private managed profile that
 agent-box creates for the run. See [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles)
 for billing, model and effort requirements.
 
