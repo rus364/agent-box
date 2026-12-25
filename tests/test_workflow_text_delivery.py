@@ -762,7 +762,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         def managed(route, role, root, prompt, **kwargs):
             if role == "scout":
                 return summarize(route, role, root, prompt, **kwargs)
-            self.assertEqual(prompt, native_prompt)
+            # Only a managed worker has a run limit, stated in one extra line.
+            limit = provider_runner.worker_time_limit_note(self.config.workflow.timeout_seconds) + "\n"
+            self.assertEqual(prompt.replace(limit, "", 1), native_prompt)
+            self.assertIn(limit, prompt)
             return "Done"
         with patch.object(workflow, "run", side_effect=managed) as run:
             self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
