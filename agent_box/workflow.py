@@ -60,7 +60,7 @@ from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, compact_time, finite, usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
                              checkout_storage_key, family_directory, lock, managed_checkout_key,
-                             managed_storage_key, open_directory, repository_family_key, scout_slot,
+                             managed_storage_key, one_command, open_directory, repository_family_key, scout_slot,
                              scratch, target_lock, task_lock, work_lock_holder)
 from . import review_results
 
@@ -5936,7 +5936,8 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "review-dismiss", "sync", "review", "
 
 def dispatch(args):
     # From the first provider probe on, a stop must prevent the paid launch, a summary scout included.
-    with cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext():
+    stoppable = cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext()
+    with stoppable, one_command():
         try:
             result = _dispatch(args)
         except _TaskAlias as alias:
@@ -6104,7 +6105,7 @@ def _task_command(args, root, binding, config, adapter, task):
     else:
         fingerprint = scope(root, base)
     # Refuse an unsupported evidence record before running validation or opening a round.
-    evidence(root, task, fingerprint, base)
+    read_evidence(root, task)
     if args.command == "validate":
         command = args.arguments
         if not command:

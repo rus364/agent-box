@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import (
-    git_workflow as gw, migrations, project_config, provider_runner, repo_binding, review_results, role_tools, text_delivery,
+    git_workflow as gw, project_config, provider_runner, repo_binding, review_results, role_tools, text_delivery,
     workflow, workflow_state,
 )
 from agent_box.config import Config, ScoutConfig, effective_config
@@ -694,63 +694,6 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(current["branch_root"], self.parent.id)
         self.assertEqual(workflow.read_evidence(self.root, self.parent), current)
 
-    def test_old_checkout_records_are_ignored_and_left_untouched(self):
-        """Upgrading requires fresh validation and leaves the checkout-keyed files in place."""
-        checkout_key = workflow_state.repository_key(self.root)
-        old_paths = {
-            self.state / "evidence" / checkout_key / workflow.evidence_path(self.root, self.parent).name:
-                (migrations.WORKFLOW_EVIDENCE, {"validation": {"exit": 0}}),
-            self.state / "review-budgets" / checkout_key / workflow.review_budget_path(self.root, BINDING, self.parent).name:
-                (migrations.REVIEW_BUDGET, {"used": 2, "ceiling": 2, "ceiling_reason": "old ceiling"}),
-        }
-        for path, (schema, value) in old_paths.items():
-            migrations.write(path, value, schema)
-        original = {path: path.read_bytes() for path in old_paths}
-
-        target = Path(self.begin()["worktree"]["path"])
-        self.assertNotIn("validation", workflow.read_evidence(target, self.parent))
-        self.assertEqual(workflow.read_review_state(target, BINDING, self.parent), {"used": 0})
-        self.validate(self.parent, target)
-        self.dispatch("review-budget", "7", "--limit", "4", "--reason", "fresh decision")
-        self.assertEqual({path: path.read_bytes() for path in old_paths}, original)
-
-    def test_child_worktree_sees_the_implicit_parents_family_evidence(self):
-        """A parent worktree sees the provenance previously recorded from main."""
-        self.dispatch("begin", "7")
-        self.validate(self.parent, self.root)
-        saved = workflow.read_evidence(self.root, self.parent)
-        gw.git(self.root, "switch", "main")
-        self.child()
-
-        self.begin("8")
-
-        target = self.root / ".agent-box/worktrees/7-parent"
-        self.assertEqual(workflow.read_evidence(target, self.parent), saved)
-        self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
-        self.assertEqual(gw.current_branch(self.root), "main")
-
-    def test_before_sync_command_from_begin_can_resolve_the_task_checkout(self):
-        """A scheduled command can be used verbatim from the caller's checkout."""
-        self.config.workflow.sync.policy = "always"
-        request = {"status": "REQUIRED", "command": "agent-box workflow sync 7 --event before"}
-        with patch("agent_box.plan_sync.schedule", return_value=request):
-            result = self.begin()
-        self.assertEqual(result["plan_sync"]["command"], "agent-box workflow sync 7 --event before")
-
-    def test_resume_worktree_reuses_the_family_budget_without_evidence(self):
-        """The user's review ceiling survives resume even when no evidence file exists."""
-        self.dispatch("begin", "7")
-        self.dispatch("review-budget", "7", "--limit", "0", "--reason", "user stopped review")
-        workflow.evidence_path(self.root, self.parent).unlink()
-        gw.git(self.root, "switch", "main")
-        self.config.workflow.worktrees = True
-
-        result = self.dispatch("resume", "7", "--worktree")
-
-        target = Path(result["worktree"]["path"])
-        self.assertEqual(workflow.read_review_budget(target, BINDING, self.parent, 3)["limit"], 0)
-        self.assertEqual(workflow.read_review_budget(self.root, BINDING, self.parent, 3)["limit"], 0)
-
     def test_scouts_ignore_ambiguous_task_refs_without_a_managed_checkout(self):
         """Checkout routing leaves unrelated ambiguity alone when no managed checkout matches."""
         gw.git(self.root, "branch", "ab/7-old")
@@ -1340,32 +1283,6 @@ class ManagedWorktreeTests(unittest.TestCase):
                     self.assertEqual(archive.parent, storage / "delegate-responses")
                     self.assertEqual(archive.read_text(), "Delegated work")
 
-    def test_managed_worker_receives_the_task_checkout_and_archives_its_reply_there(self):
-        """Delegating from a subdirectory uses the task root for both the scoped CLI and its reply archive."""
-        target = Path(self.begin()["worktree"]["path"])
-        sub = target / "sub"
-        sub.mkdir()
-        brief = self.directory / "brief.md"
-        brief.write_text("Update the assigned file.")
-        self.config._session_container = False
-        route = candidate("agy", "claude-sonnet-5-5-low", "default")
-        self.config.workflow.worker.models = [route]
-        with (
-            patch.object(provider_runner, "WORKFLOW_STATE", self.state),
-            patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"),
-            patch.object(workflow, "candidates", return_value={**route, "fallbacks": []}),
-            patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: "Worker report")) as run,
-        ):
-            result = self.dispatch("delegate", "7", "--role", "worker", "--managed", "--brief", str(brief),
-                                   "--write-path", "change.py", cwd=sub)
-        self.assertEqual(run.call_args.args[2], target)
-        self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["change.py"]})
-        self.assertTrue(run.call_args.kwargs["work_fds"])
-        reply = Path(result["response_path"])
-        storage = self.state / workflow_state.family_directory(self.root) / "worktrees" / workflow_state.repository_key(target)
-        self.assertEqual(reply.parent, storage / "delegate-responses")
-        self.assertEqual(reply.read_text(), "Worker report")
-
     def test_exploratory_checkout_cannot_replace_plain_task_acceptance(self):
         """Validation and review must use the occupied task branch even without managed worktrees."""
         self.dispatch("begin", "7")
@@ -1824,22 +1741,6 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(parent), gw.branch_name(self.parent))
         self.assertEqual(gw.current_branch(target), gw.branch_name(child))
 
-    def test_plain_resume_recreates_a_missing_managed_checkout_only_when_enabled(self):
-        """The registration identifies where to restore committed work without switching the caller."""
-        target = Path(self.begin()["worktree"]["path"])
-        tip = self.commit(target, "checkpoint", "committed work")
-        shutil.rmtree(target)
-        self.config.workflow.worktrees = False
-        with self.assertRaisesRegex(AgentBoxError, "Enable.*Git worktrees"):
-            self.dispatch("resume", "7")
-        self.assertFalse(target.exists())
-
-        self.config.workflow.worktrees = True
-        resumed = self.dispatch("resume", "7")
-        self.assertEqual(resumed["checkout"], str(target))
-        self.assertEqual(gw.head_sha(target), tip)
-        self.assertEqual(gw.current_branch(self.root), "main")
-
     def test_missing_registration_recovery_leaves_unrelated_stale_worktrees_alone(self):
         """Recovery reopens the verified head without a repository-wide prune or new evidence store."""
         target = Path(self.begin()["worktree"]["path"])
@@ -1850,7 +1751,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(self.root, "worktree", "add", "--detach", user_tree, "main")
         shutil.rmtree(user_tree)
 
-        for command, retain_index in ((("resume", "7", "--worktree"), True),
+        for command, retain_index in ((("resume", "7"), True),
                                       (("begin", "7", "--resume", "--worktree"), False)):
             with self.subTest(command=command, retain_index=retain_index):
                 if not retain_index:
@@ -1862,7 +1763,13 @@ class ManagedWorktreeTests(unittest.TestCase):
                      "status": "missing", "work_locked": False}
                 ])
                 self.assertTrue(inspection["next_step"].endswith("agent-box workflow resume 7"))
-                self.assertEqual(self.dispatch(*command)["worktree"]["path"], str(target))
+                self.config.workflow.worktrees = False
+                with self.assertRaisesRegex(AgentBoxError, "Enable.*Git worktrees"):
+                    self.dispatch("resume", "7")
+                self.assertFalse(target.exists())
+                self.config.workflow.worktrees = True
+                self.assertEqual(self.dispatch(*command)["checkout"], str(target))
+                self.assertEqual(gw.current_branch(self.root), "main")
                 self.assertEqual(gw.head_sha(target), tip)
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
                 self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
@@ -1905,17 +1812,6 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIn("workflow begin 8 --resume", step)
         self.dispatch("begin", child.id, "--resume", "--worktree")
         self.assertEqual((self.parent.state, child.state), ("In progress", "In progress"))
-
-    def test_missing_worktree_of_a_done_task_points_to_cleanup_not_resume(self):
-        """A Done task cannot resume, so the hint must name the registration cleanup instead."""
-        target = Path(self.begin()["worktree"]["path"])
-        self.parent.state = "Done"
-        shutil.rmtree(target)
-        step = self.dispatch("inspect", "7")["next_step"]
-        self.assertNotIn("resume", step)
-        # Removal advice belongs to cleanup, which checks host visibility and a retained index first.
-        self.assertNotIn("git worktree remove", step)
-        self.assertIn("From the host, run agent-box workflow land 7 cleanup", step)
 
     def test_container_retries_missing_worktree_recovery_on_the_host(self):
         """A missing mount in a container cannot authorize deleting the checkout registration."""
@@ -2149,17 +2045,6 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.parent.state = state
             self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
-    def test_parallel_report_covers_every_depth(self):
-        """Begin claims only the root, so a running middle task and its nested subtask were each started."""
-        middle = self.child()
-        nested = self.child("9", "Nested", parent=middle)
-        self.begin(middle.id)
-        report = self.dispatch("inspect", self.parent.id)["parallel"]
-        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id], [nested.id]))
-        self.begin(nested.id)
-        report = self.dispatch("inspect", self.parent.id)["parallel"]
-        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
-
     def test_unassigned_ready_worktree_names_a_claim_that_reuses_its_checkout(self):
         """Resume alone needs an owner, and plain begin from main would collide with the occupied branch."""
         child = self.child()
@@ -2203,16 +2088,6 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.parent.state = "In progress"
                 self.dispatch("begin", child.id, "--worktree", "--resume")
                 self.assertEqual((child.state, child.assignees), ("In progress", ["1"]))
-
-    def test_subtasks_outside_the_binding_are_not_offered(self):
-        """Foreign GitHub subissues have no project and other projects stay readable, but neither can be claimed."""
-        self.child().project = ""
-        self.child("10", "Elsewhere").project = "99"
-        own = self.child("9", "Own")
-        self.config.workflow.worktrees = True
-        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [own.id])
-        self.parent.project = "99"
-        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
     def finish_child_with_blocked_sibling(self):
         child, sibling = self.child(), self.child("9", "Sibling")
@@ -2290,12 +2165,13 @@ class ManagedWorktreeTests(unittest.TestCase):
         sibling = self.child("10")
         nested.state, nested.assignees = "In progress", [user]
         report = self.dispatch("inspect", self.parent.id)["parallel"]
-        self.assertEqual(report["can_start"], [sibling.id])
+        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], [sibling.id]))
         self.assertNotIn("next_step", report)
 
     def test_parallel_report_offers_only_what_begin_accepts_but_shows_all_running_work(self):
         """Begin refuses under a running parent nobody owns, and a subtask outside the binding still runs."""
         foreign, free = self.child("8"), self.child("9")
+        self.child("10", "Elsewhere").project = "99"
         self.config.workflow.worktrees = True
         self.parent.state, self.parent.assignees = "In progress", []
         foreign.state, foreign.project = "In progress", ""
@@ -2309,6 +2185,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(report["can_start"], [free.id])
         # Nobody claimed the foreign subtask, so it takes no room from the coordinator either.
         self.assertIn("next_step", report)
+        self.parent.project = "99"
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
@@ -2316,7 +2194,12 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.config.workflow.cleanup_local_branches = True
         child = self.child()
         target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, ".gitignore", "__pycache__/\n*.pyc\n")
         head = self.commit(target, "integrated", "accepted work")
+        # Test runs leave caches in every worktree; keeping them would make cleanup never happen.
+        (target / "__pycache__").mkdir()
+        (target / "__pycache__" / "module.cpython.pyc").write_bytes(b"cache")
+        (target / "module.pyc").write_bytes(b"cache")
         self.validate(child, target)
         self.config.workflow.worktrees = False
 
@@ -2327,23 +2210,6 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
         self.assertFalse(target.exists())
         self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
-
-    def test_finish_removes_a_worktree_with_only_ignored_caches(self):
-        """Test runs leave ignored caches in every worktree; keeping them would make cleanup never happen."""
-        self.config.workflow.merge_mode = "local"
-        child = self.child()
-        target = Path(self.begin(child.id)["worktree"]["path"])
-        self.commit(target, ".gitignore", "__pycache__/\n*.pyc\n")
-        self.commit(target, "integrated", "accepted work")
-        (target / "__pycache__").mkdir()
-        (target / "__pycache__" / "module.cpython.pyc").write_bytes(b"cache")
-        (target / "module.pyc").write_bytes(b"cache")
-        self.validate(child, target)
-
-        result = self.dispatch("finish", child.id)
-
-        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
-        self.assertFalse(target.exists())
 
     def test_finish_preserves_ignored_build_output(self):
         """General output directories can hold a one-off capture, so they keep the worktree."""

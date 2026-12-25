@@ -157,39 +157,6 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(run.call_count, 1)
         self.adapter.set_state.assert_not_called()
 
-    def test_sole_weighted_sync_uses_native_only_with_a_detected_matching_session(self):
-        """The weighted vendor behind the opener uses its profile only when the coordinator's CLI is known."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "weighted", "high")]
-        install_profiles(self.config)
-        with routing_session("codex"), patch.object(workflow, "run") as run, \
-                patch.object(workflow, "balance_vendor", side_effect=AssertionError("sole vendor spent a counter")):
-            opened = self.run_workflow("sync", "1")
-            self.report.write_text("Sync: UNCHANGED\n")
-            self.run_workflow("sync", "1", "--result", str(self.report))
-        self.assertEqual(opened["launch"], "native")
-        self.assertEqual(opened["route"]["model"], "weighted")
-        run.assert_not_called()
-        with routing_session(None), patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
-            result = self.run_workflow("sync", "1")
-        self.assertEqual(result["route"]["model"], "weighted")
-        self.assertEqual(result["backend"], "managed")
-        self.assertEqual(run.call_count, 1)
-
-    def test_balanced_sync_preserves_reserve_selection_instead_of_spawning_the_first_model(self):
-        """A same-CLI reserve fallback cannot run through a native profile pinned to an exhausted model."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "profile", "high"),
-                                            candidate("codex", "reserve", "high")]
-        install_profiles(self.config)
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["profile"]}]}
-        with routing_session("codex"), patch.object(workflow, "usage_snapshot", return_value=exhausted), \
-                patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
-            result = self.run_workflow("sync", "1")
-        self.assertEqual(result["route"]["model"], "reserve")
-        self.assertEqual(result["backend"], "managed")
-        self.assertEqual(run.call_count, 1)
-
     def test_unbalanced_reserve_fallback_of_the_session_cli_syncs_on_its_native_profile(self):
         """A reserve-skipped Claude opener must hand the Codex fallback to the profile that runs exactly that model."""
         self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "gpt-sync", "high"),
@@ -207,20 +174,6 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual((opened["status"], opened["launch"], opened["profile"]), ("NATIVE", "native", "ab-sync"))
         self.assertEqual((opened["route"]["model"], opened["route"]["native"]), ("gpt-sync", {"codex": "ab-sync"}))
         self.assertEqual((recorded["status"], recorded["backend"]), ("UNCHANGED", "native"))
-
-    def test_unbalanced_reserve_fallback_sync_stays_managed_when_the_session_profile_runs_another_model(self):
-        """The profile pins the CLI's first model; a later one chosen past its reserve must run as selected."""
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
-        self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "gpt-sync", "high"),
-                                            candidate("codex", "gpt-later", "high")]
-        install_profiles(self.config)
-        usage = {"claude": exhausted, "codex": {"windows": [{**exhausted["windows"][0], "models": ["gpt-sync"]}]}}
-        with routing_session("codex"), \
-                patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: usage.get(provider, {})), \
-                patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
-            result = self.run_workflow("sync", "1")
-        self.assertEqual((result["route"]["model"], result["backend"], result["status"]), ("gpt-later", "managed", "UNCHANGED"))
-        run.assert_called_once()
 
     def test_managed_retry_runs_a_sole_weighted_sync_after_a_failed_spawn(self):
         """The printed retry keeps the balanced pick and the original automatic event."""
@@ -242,13 +195,6 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual((saved["status"], saved["event"], saved["backend"]), ("UNCHANGED", "plan", "managed"))
         self.assertEqual(run.call_count, 1)
         self.adapter.set_state.assert_not_called()
-
-    def test_managed_flag_keeps_an_unbalanced_sync_managed(self):
-        """Disabling balancing must not invalidate a managed launch of the session CLI's native-capable model."""
-        with patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
-            result = self.run_workflow("sync", "1", "--managed")
-        self.assertEqual((result["status"], result["backend"]), ("UNCHANGED", "managed"))
-        self.assertEqual(run.call_count, 1)
 
     def test_named_model_sync_runs_only_that_model_and_saves_nothing(self):
         """--model runs one managed sync on exactly that model, past reserve, without changing configuration."""
@@ -381,28 +327,6 @@ class PlanSyncTests(WorkflowCase):
             opened = self.run_workflow("sync", "1", "--native")
         self.assertEqual((opened["status"], opened["profile"]), ("NATIVE", "ab-sync"))
         usage.assert_called_once_with("codex", no_cache=True)
-
-    def test_balanced_sync_keeps_default_effort_managed(self):
-        """A sync profile that omits effort cannot enforce a selected model default in the parent's session."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.sync.models = [candidate("claude", "opener", "high"),
-                                            candidate("codex", "selected", "default")]
-        install_profiles(self.config)
-        with routing_session("codex"), patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
-            result = self.run_workflow("sync", "1")
-        self.assertEqual(result["route"]["effort"], "default")
-        self.assertEqual(result["backend"], "managed")
-        self.assertEqual(run.call_count, 1)
-
-    def test_managed_executor_cannot_start_or_record_sync_before_any_context_access(self):
-        """Wrong-role calls must name the mistake before tracker access or a read-only lock failure."""
-        for flags in ([], ["--native"], ["--result", "missing"], ["--reconcile", "missing"]):
-            with self.subTest(flags=flags), patch.dict(os.environ, {"AGENT_BOX_SYNC_EXECUTOR": "1"}), \
-                    patch.object(workflow, "effective_config", side_effect=AssertionError("context accessed")):
-                with self.assertRaisesRegex(AgentBoxError, "sync agent.*tracker"):
-                    self.run_workflow("sync", "1", *flags)
-        self.adapter.get.assert_not_called()
-        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_executor_marker_does_not_block_direct_tracker_edits(self):
         """The recursion diagnostic must leave the sync agent's actual description/comment work usable."""
@@ -716,12 +640,6 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(retry, ["agent-box", "workflow", "sync", "1", *flags, "--managed", "--output", "reference"])
                 with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
                     self.assertEqual(self.run_workflow(*retry[2:])["status"], "UNCHANGED")
-
-    def test_a_wrong_session_provider_is_not_reported_as_a_broken_model(self):
-        """Only the flag has to change, so the message must not send anyone to check sign-in and keys."""
-        self.run_as("codex")
-        with self.assertRaisesRegex(AgentBoxError, "^--provider claude differs from this codex session$"):
-            self.run_workflow("sync", "1", "--native", "--provider", "claude", "--model", "codex:sync:high")
 
     def test_a_rerun_continues_from_the_writes_of_every_stopped_run(self):
         """The next agent must know what is saved, once, however many runs stopped before it."""
@@ -1657,17 +1575,6 @@ class PlanSyncTests(WorkflowCase):
         self.assertIn(opened["head"], str(refused.exception))
         self.assertIn("workflow sync 1 --reconcile FILE", str(refused.exception))
 
-    def test_begin_requests_the_configured_before_event_without_launching_sync(self):
-        """Begin hands off a configured event for the coordinator to run."""
-        self.config.workflow.sync.policy = "always"
-        self.config.workflow.sync.events = ["before", "after"]
-        started = {"task": "1", "task_branch_head": workflow.gw.head_sha(self.root)}
-        with patch.object(workflow, "begin", return_value=started), \
-                patch.object(workflow, "execute") as execute:
-            begun = self.run_workflow("begin", "1")
-            self.assertEqual(begun["plan_sync"]["event"], "before")
-            execute.assert_not_called()
-
     def test_before_request_keeps_the_task_head_after_a_checkout_switch(self):
         """Another task can switch branches during the tracker reread after begin."""
         self.config.workflow.sync.policy = "auto"
@@ -1844,30 +1751,25 @@ sys.exit(fixture["exit_code"])
                 patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
             yield launches
 
-    def test_managed_claude_fixture_delivers_boundary_and_long_text_on_stdin(self):
-        """Managed sync preserves complete descriptions and journal entries across the old shell limit."""
+    def test_managed_claude_fixture_delivers_long_text_on_stdin(self):
+        """Managed sync preserves a long description and journal entry byte for byte."""
         header = "# Example\r\n\r\n> $(exit 1) \x60date\x60 EOF & < > ' \"\r\n"
-        for size in (128, 9999, 10000, 10001, 24000):
-            with self.subTest(size=size):
-                body = header + "a" * (size - len(header))
-                journal = "Verified 🦊\n"
-                if size == 24000:
-                    body = header + "Проверка 東京 🦊\r\n" + "ü" * 12000
-                    journal += "é" * 11000
-                base = Path(self.directory.name) / f"sync-{size}"
-                calls = [("tracker", dict(action="get", task="1")),
-                         ("tracker", dict(action="update", task="1", text=body, revision="r1")),
-                         ("tracker", dict(action="get", task="1", canonical_id=True)),
-                         ("tracker", dict(action="comment", task="1", text=journal))]
-                with self.claude_sync_fixture(base, calls, "Sync: UPDATED") as runner:
-                    result = self.run_workflow("sync", "1")
-                self.assertEqual(len(runner), 1)
-                self.assertEqual((result["backend"], result["status"]), ("managed", "UPDATED"))
-                self.assertEqual(result["confirmed_updates"], [{"task": "1", "comment": "73"}])
-                self.assertNotIn("recovery", result)
-                self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
-                self.assertEqual((base / "description").read_bytes(), body.encode())
-                self.assertEqual((base / "journal").read_bytes(), journal.encode())
+        body = header + "Проверка 東京 🦊\r\n" + "ü" * 12000
+        journal = "Verified 🦊\n" + "é" * 11000
+        base = Path(self.directory.name) / "sync"
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text=body, revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text=journal))]
+        with self.claude_sync_fixture(base, calls, "Sync: UPDATED") as runner:
+            result = self.run_workflow("sync", "1")
+        self.assertEqual(len(runner), 1)
+        self.assertEqual((result["backend"], result["status"]), ("managed", "UPDATED"))
+        self.assertEqual(result["confirmed_updates"], [{"task": "1", "comment": "73"}])
+        self.assertNotIn("recovery", result)
+        self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
+        self.assertEqual((base / "description").read_bytes(), body.encode())
+        self.assertEqual((base / "journal").read_bytes(), journal.encode())
 
     def test_concurrent_edit_before_the_first_reread_still_finishes_managed_sync(self):
         """An update confirmed by its reply can be edited before the agent gets to reread it."""

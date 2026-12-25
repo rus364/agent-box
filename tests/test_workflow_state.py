@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -116,3 +117,21 @@ for _ in range(int(sys.argv[1])):
         self.assertEqual((launches.count("claude"), launches.count("codex")), (60, 20))
         self.assertEqual(json.loads(self.path.read_text())["keys"]["worker:none"]["credits"],
                          {"claude": 0, "codex": 0})
+
+
+class OneCommandTests(unittest.TestCase):
+    def test_the_repository_of_a_checkout_is_asked_once_and_forgotten_after_the_command(self):
+        """A later command may find another repository at the same path; its records must not follow the old one."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "checkout"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+                with workflow_state.one_command():
+                    first = workflow_state.repository_family_key(root)
+                    self.assertEqual(workflow_state.repository_family_key(root), first)
+            self.assertEqual(git.call_count, 1)
+            shutil.rmtree(root)
+            moved = Path(directory) / "moved.git"
+            subprocess.run(["git", "init", "-q", f"--separate-git-dir={moved}", root], check=True)
+            with workflow_state.one_command():
+                self.assertNotEqual(workflow_state.repository_family_key(root), first)

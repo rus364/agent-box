@@ -27,16 +27,43 @@ CHECKOUT_HASH = r"[0-9a-f]{24}"
 CHECKOUT_KEY = rf"(?:{CHECKOUT_HASH}\.)?{CHECKOUT_HASH}"
 _CHECKOUT_CONTEXT = ContextVar("workflow_checkout", default=None)
 _WORK_LOCK_NOTE = ContextVar("workflow_work_lock_note", default=None)
+_COMMON_DIRS = ContextVar("workflow_common_dirs", default=None)
 
 
 def repository_key(root):
     return hashlib.sha256(str(Path(root).resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:24]
 
 
-def repository_family_key(root, *, common_dir=None, environ=None):
+@contextmanager
+def one_command():
+    """Ask Git once per command which repository a checkout belongs to.
+
+    Every record, lock and receipt path starts with that answer, and heads and
+    branches move while a checkout's shared Git directory does not. The memory
+    ends with the command: a later one may find another repository at the path.
+    """
+    token = _COMMON_DIRS.set({})
+    try:
+        yield
+    finally:
+        _COMMON_DIRS.reset(token)
+
+
+def _common_dir(root, environ):
     from .repo_binding import git_dir
 
-    return repository_key(common_dir if common_dir is not None else git_dir(root, common=True, environ=environ))
+    # A caller's own environment can point Git elsewhere, so only the process's is remembered.
+    known = None if environ is not None else _COMMON_DIRS.get()
+    if known is None:
+        return git_dir(root, common=True, environ=environ)
+    path = os.path.abspath(root)
+    if path not in known:
+        known[path] = git_dir(root, common=True)
+    return known[path]
+
+
+def repository_family_key(root, *, common_dir=None, environ=None):
+    return repository_key(common_dir if common_dir is not None else _common_dir(root, environ))
 
 
 def family_directory(root, *, common_dir=None, environ=None):
@@ -84,10 +111,7 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
     """Put only registered task worktrees inside the family grant."""
     if managed_main_checkout(root, environ=environ) is None:
         return None
-    from .repo_binding import git_dir
-
-    return managed_checkout_key(root, common_dir if common_dir is not None
-                                else git_dir(root, common=True, environ=environ))
+    return managed_checkout_key(root, common_dir if common_dir is not None else _common_dir(root, environ))
 
 
 def checkout_storage_key(root, *, common_dir=None, environ=None):
