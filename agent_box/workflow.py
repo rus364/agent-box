@@ -4509,9 +4509,13 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
                               budget=config.workflow.text_max_bytes - len(known.encode("utf-8")))
     except AgentBoxError:
-        # The stated cut must also suffice for a managed route.
-        refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
-                              budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
+        # The stated cut must suffice for every configured model, including its scope instructions.
+        if not native:
+            chain = {**models[0], "fallbacks": models[1:]}
+            fixed = managed_prompt(config.workflow, chain, args.role, root, fixed, assignment={"writes": writes}) or fixed
+            refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
+                                  budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8"))
+                                  - prompt_overhead(models))
         raise
     text_delivery.prepare(config)
     if native and args.model is None:

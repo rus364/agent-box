@@ -729,6 +729,19 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(self.run_workflow(*args)["response"], "Done")
             self.assertEqual(len(run.call_args.args[3].encode()), 65536)
 
+    def test_brief_reduction_accounts_for_the_scope_instructions_of_a_granted_worker(self):
+        """Following the stated cut once must be enough when write grants add their own mandatory text."""
+        self.config.workflow.scout.models = []
+        self.review_brief.write_text("x" * 70000)
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--write-path", "docs/")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as error:
+                self.run_workflow(*args)
+            cut = int(re.search(r"cut at least (\d+) UTF-8 bytes", str(error.exception))[1])
+            self.review_brief.write_text("x" * (70000 - cut))
+            self.assertEqual(self.run_workflow(*args)["response"], "Done")
+        run.assert_called_once()
+
     def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
         """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
         self.config.workflow.scout.models = []
