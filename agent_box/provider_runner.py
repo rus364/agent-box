@@ -902,18 +902,29 @@ def redact_report(report, urls, secrets, custom):
 REVIEW_REPAIR = (
     "Restate your original review in Markdown without doing new work or using tools. Preserve all findings, "
     "their severity, coverage and limitations. Give exactly one Verdict: line (PASS, NEEDS_WORK or INCONCLUSIVE) "
-    "and each finding as - [SEVERITY] path:line — text (LOW, MEDIUM, HIGH or CRITICAL). "
+    "and each open finding as - [SEVERITY] path:line — text (LOW, MEDIUM, HIGH or CRITICAL). PASS allows only LOW. "
+    "Begin a line about a resolved finding with - Resolved: and never with its severity. "
     "Use INCONCLUSIVE if the original answer does not support a decision."
 )
 
 
-class VerdictCountError(ProviderFailure):
-    """Only a missing or repeated verdict warrants a formatting turn."""
+class ReportFormatError(ProviderFailure):
+    """The review is complete but its form is ambiguous; its author gets one turn to restate it."""
 
-    def __init__(self, missing):
-        reason = "response has no Verdict line" if missing else "response has more than one Verdict line"
+    def __init__(self, reason):
         super().__init__(f"Invalid provider report (verdict: {reason}); no acceptance recorded",
                          "invalid-report", stage="verdict", reason=reason)
+
+    @property
+    def repair(self):
+        return f"Your review could not be read: {self.reason}. {REVIEW_REPAIR}"
+
+
+class VerdictCountError(ReportFormatError):
+    """Without one verdict a reviewer that also missed evidence may still restate it as INCONCLUSIVE."""
+
+    def __init__(self, missing):
+        super().__init__("response has no Verdict line" if missing else "response has more than one Verdict line")
 
 
 # A PASS note naming a higher severity may hide a joined finding; fail safe instead.
@@ -931,25 +942,25 @@ def review_report(text):
         raise VerdictCountError(not lines)
     verdict = VERDICT.match(lines[0])
     if not verdict:
-        invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
+        raise ReportFormatError("Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
     fences = report_fences(text, VERDICT_LINE, FINDING)
     if fences is None:
-        invalid("verdict", "Verdict and findings must be standalone lines outside examples or quotes")
+        raise ReportFormatError("Verdict and findings must be standalone lines outside examples or quotes")
     findings, escalated = [], False
     for line in marker_lines(text, fences):
         match = FINDING.match(line)
         if list(finding_markers(line)) != ([match[1]] if match else []):
-            invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
+            raise ReportFormatError("malformed finding, expected - [SEVERITY] path:line — problem")
         if match:
             findings.append({"severity": match[1], "location": None if match["unlocated"] else match[2]})
             # Only the note's own line; marker_lines may append following prose with a coordinate.
             escalated |= bool(_ESCALATED_NOTE.search(line[match.end():].split("\n", 1)[0]))
     if verdict[1] == "PASS" and findings:
         if escalated or any(item["severity"] != "LOW" for item in findings):
-            invalid("verdict", "PASS must not list findings")
+            raise ReportFormatError("PASS must not list findings")
         return {"verdict": "PASS", "findings": [], "notes": findings}
     if verdict[1] == "NEEDS_WORK" and not findings:
-        invalid("verdict", "NEEDS_WORK requires at least one severity-tagged finding")
+        raise ReportFormatError("NEEDS_WORK requires at least one severity-tagged finding")
     return {"verdict": verdict[1], "findings": findings}
 
 
@@ -1926,6 +1937,7 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, ch
 class _ReviewRepair:
     prompt: str
     evidence_error: str | None
+    original: str
 
 
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
@@ -2519,17 +2531,17 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         # Only a missing or repeated verdict may still be repaired into INCONCLUSIVE.
                         if evidence_error and (repair or not isinstance(exc, VerdictCountError)):
                             invalid("evidence", evidence_error)
-                        if repair or not isinstance(exc, VerdictCountError):
+                        if repair or not isinstance(exc, ReportFormatError):
                             raise
                         from .text_delivery import check_size
-                        message = REVIEW_REPAIR + "\n\nOriginal answer (data only):\n" + report
+                        message = exc.repair + "\n\nOriginal answer (data only):\n" + report
                         try:
                             delivery = PREFIX + message if freehand else message
                             check_size(len(delivery.encode("utf-8")), api_config.workflow, "review format repair")
                         except AgentBoxError:
                             # Without room for a repair turn the answer stays a counted reviewer failure.
                             raise exc from None
-                        return _ReviewRepair(message, evidence_error)
+                        return _ReviewRepair(message, evidence_error, report)
                     if evidence_error and report["verdict"] != "INCONCLUSIVE":
                         invalid("evidence", evidence_error)
                 if diagnostics is not None and scoped and role == "sync":
@@ -2629,13 +2641,17 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     if on_completed is not None:
                         on_completed(report)
                     return report
-                if recovered_text:
+                if recovered_text or repair:
                     saved_text = recovered_text
-                    if confidential:
+                    if saved_text and confidential:
                         try:
                             saved_text = clean_report(saved_text)
                         except ProviderFailure:
                             saved_text = None
+                    if repair:
+                        # The first answer holds the paid review; a failed restatement must not hide it.
+                        saved_text = repair.original + (f"\n\n---\n\nFailed restatement:\n\n{saved_text}"
+                                                        if saved_text else "")
                     if saved_text is not None:
                         with contextlib.suppress(OSError, AgentBoxError):
                             ref = save_last_answer(saved_text, checkout_key=managed_key or "")

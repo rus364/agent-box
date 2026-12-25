@@ -712,8 +712,8 @@ class CloudReviewTests(LandingCase):
         self.review()
         self.comments.append(self.request_comment())
         self.answer(CLAUDE_PASS.replace("Verdict: PASS", "- [LOW] TBD\nVerdict: NEEDS_WORK"))
-        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
-            self.review()
+        self.assertEqual(self.review()["review_budget"]["failures"], 0)
+        self.assertIn("could not be read: malformed finding", self.published())
 
     def test_an_answer_published_before_the_request_is_not_its_answer(self):
         """A repository that reviews every push already answered; this head was asked again."""
@@ -766,8 +766,8 @@ class CloudReviewTests(LandingCase):
         self.assertIn("Verdict: PASS|NEEDS_WORK|INCONCLUSIVE", self.published())
         self.comments.append({**self.request_comment(), "body": self.published()})
         self.answer(CLAUDE_PASS.replace("Verdict: PASS", "Verdict: PASS|NEEDS_WORK|INCONCLUSIVE"))
-        with self.assertRaisesRegex(AgentBoxError, "Verdict must be"):
-            self.review()
+        self.assertNotIn("verdict", self.review())
+        self.assertIn("could not be read: Verdict must be", self.published())
 
     def test_an_answer_without_the_base_line_ends_the_round_instead_of_waiting(self):
         """The echoed base was never seen from the live bots, so its absence must be visible at once."""

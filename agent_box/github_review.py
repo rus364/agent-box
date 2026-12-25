@@ -27,7 +27,7 @@ from . import git_workflow as gw
 from .delegation import REVIEW_SCOPE, review_language
 from .errors import AgentBoxError
 from .workflow_state import repository_family_key
-from .provider_runner import REVIEW_REPAIR, ProviderFailure, VerdictCountError, review_report
+from .provider_runner import ProviderFailure, ReportFormatError, review_report
 
 #: The reviewer is one GitHub account, not "some bot": another app's review of the
 #: same commit is not the answer we asked for, and a no-findings reading of it
@@ -510,10 +510,10 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             if rejected := state.get("rejected_cloud_answers"):
                 comments = [item for item in comments if item.get("html_url") not in rejected]
             report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
-            if isinstance(note, VerdictCountError):
+            if isinstance(note, ReportFormatError):
                 # The bot can read its original answer in the thread. Only a later, scope-bound reply
                 # can satisfy the follow-up, even when a previous poll lost the post acknowledgement.
-                repair = (f"@claude {REVIEW_REPAIR}\n\nOriginal answer: {quoted(url)}\n"
+                repair = (f"@claude {note.repair}\n\nOriginal answer: {quoted(url)}\n"
                           f"Keep these lines:\nReviewed-Commit: {head}\nReviewed-Base: {base_head}")
                 answered = next(moment(item["created_at"]) for item in comments if item.get("html_url") == url)
                 follow_up = find_request((item for item in comments if moment(item["created_at"]) >= answered), [repair])

@@ -1054,8 +1054,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.
-- **Format repair.** Zero or multiple `Verdict:` lines get one short request
-  for a restatement. For native review, send the returned `repair` to the
+- **Format repair.** An answer rejected only for the form of its verdict or
+  findings gets one short request, naming the problem, for a restatement. The
+  restated answer passes the same strict check. For native review, send the returned `repair` to the
   same reviewer session and resubmit its reply unchanged using the original
   `result_command`. Managed reviewers get the answer and format rules in a
   fresh request to the same candidate. A still-invalid answer can fall back

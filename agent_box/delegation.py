@@ -44,6 +44,7 @@ REPORT_FORMAT = REVIEW_SCOPE + (
     "MEDIUM — a reachable defect in a realistic edge or error path, or a test gap hiding one; "
     "LOW — a minor defect, misleading text, or needless complexity with a simpler alternative. "
     "PASS may include only advisory LOW notes. "
+    "Begin a line about a resolved earlier finding with `- Resolved:`, never with its severity. "
     "NEEDS_WORK requires at least one finding. INCONCLUSIVE states what could not be established about the code. "
     "Add a short summary and limitations after "
     "the verdict line."

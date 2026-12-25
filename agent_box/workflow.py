@@ -45,7 +45,7 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, cancellable,
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
                               format_limit, preflight, require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
 from .review_navigation import (
@@ -5542,8 +5542,8 @@ def native_result(args, root, binding, adapter, config, task):
     except ProviderFailure as exc:
         if input_error is not None:
             raise input_error from None
-        if isinstance(exc, VerdictCountError) and reserve_review_repair(root, binding, task, round_id):
-            return {"task": task.id, "round": round_id, "repair": REVIEW_REPAIR,
+        if isinstance(exc, ReportFormatError) and reserve_review_repair(root, binding, task, round_id):
+            return {"task": task.id, "round": round_id, "repair": exc.repair,
                     "next": "Send repair once to the same native reviewer and resubmit its unchanged reply "
                             "with the original result_command",
                     "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}

@@ -431,7 +431,8 @@ verify the affected tracker text and record recovery with `--reconcile`.
   `- [SEVERITY] path:line — text`. A missing line yields a null location
   while the Markdown retains the path. PASS keeps LOW observations as
   notes outside actionable findings and rejects higher severities.
-  Missing or multiple verdict lines allow one format-only turn per reviewer.
+  An ambiguous verdict or finding is never interpreted: its author gets one
+  format-only turn to restate the answer.
   Native review reserves it in the pending round for the same session.
   Managed Codex and Claude disable session persistence. MiniMax and
   Antigravity use disposable profiles. All four get a fresh request with

@@ -2510,7 +2510,11 @@ print(json.dumps(dict(type="turn.completed")))
 
     def test_one_format_turn_reuses_the_candidate_and_only_delivers_the_repaired_answer(self):
         """A verdict slip needs the answer and format rules, never another full assignment or receipt."""
-        for provider, original in (("claude", "All checks passed."), ("codex", "Verdict: PASS\nVerdict: PASS")):
+        for provider, original in (("claude", "All checks passed."), ("codex", "Verdict: PASS\nVerdict: PASS"),
+                                   # A follow-up that listed resolved findings under their severity.
+                                   ("claude", "Verdict: PASS\n- **HIGH: `--final` is ignored.** Fixed. `a.py:51` checks it."),
+                                   ("claude", "Verdict: NEEDS_WORK\n- [LOW] a.py:1 typo. [HIGH] b.py:3 — no check"),
+                                   ("codex", "Verdict: PASS\n- [HIGH] b.py:3 — no check")):
             turns = []
             completed = unittest.mock.Mock()
             route = dict(self.route, provider=provider)
@@ -2534,9 +2538,27 @@ print(json.dumps(dict(type="turn.completed")))
             completed.assert_called_once_with(self.report)
             self.assertEqual(len(turns), 2)
             prompt = turns[1].communicate.call_args.args[0]
-            for required in (original, "exactly one Verdict:", "- [SEVERITY] path:line — text"):
+            for required in (original, "could not be read: ", "exactly one Verdict:", "- [SEVERITY] path:line — text"):
                 self.assertIn(required, prompt)
             self.assertNotIn("private assignment", prompt)
+
+    def test_a_failed_restatement_keeps_the_original_review_beside_it(self):
+        """The first answer holds the paid findings, so its text must survive a repair that also fails."""
+        original = "Verdict: PASS\n- **HIGH: gap.** Fixed in `a.py:51`."
+        for restated in ("Verdict: PASS\n- HIGH a.py:51 — still odd", ""):
+            replies = iter([original, restated])
+
+            def launch(command, **kwargs):
+                kwargs["stdout"].buffer.write(json.dumps({"type": "result", "subtype": "success",
+                                                            "result": next(replies)}).encode())
+                return unittest.mock.Mock(returncode=0, pid=None)
+
+            with (self.subTest(restated=restated), patch.object(self.r.subprocess, "Popen", side_effect=launch),
+                  self.assertRaises(self.r.ProviderFailure) as caught):
+                self.r.run(self.route, "reviewer", self.root, "review")
+            saved = Path(caught.exception.diagnostic["last_answer_path"]).read_text()
+            self.assertTrue(saved.startswith(original))
+            self.assertIn(restated, saved)
 
     def test_repair_cannot_replace_the_original_reviewers_required_reads(self):
         """The format turn cannot manufacture a PASS for a reviewer that never read the evidence."""

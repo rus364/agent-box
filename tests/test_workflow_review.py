@@ -806,9 +806,11 @@ class ReviewWorkflowTests(WorkflowCase):
         with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())) as run:
             self.native_round(*LUNA_SPAWN_FLAGS)
             self.report.write_text("Verdict: MAYBE\n")
+            submit = ("review", "1", "--result", str(self.report), "--provider", "codex",
+                      "--model", "gpt-6-luna", "--effort", "max")
+            self.assertIn("repair", self.run_workflow(*submit))
             with self.assertRaisesRegex(AgentBoxError, "round ended as failure 1"):
-                self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
-                                  "--model", "gpt-6-luna", "--effort", "max")
+                self.run_workflow(*submit)
             other_effort = ("--project-native", "gpt-6-luna", "high")
             for flags in ((), other_effort):
                 with self.assertRaisesRegex(AgentBoxError, "Pass --project-native.*review 1 --managed"):
@@ -900,9 +902,10 @@ class ReviewWorkflowTests(WorkflowCase):
         with routing_session("codex"):
             opened = self.run_workflow("review", "1")
             self.report.write_text("Verdict: UNKNOWN\n")
+            submit = ("review", "1", "--result", str(self.report), "--provider", "codex", "--model", "selected")
+            self.assertIn("repair", self.run_workflow(*submit))
             with self.assertRaisesRegex(AgentBoxError, "failure 1 of 2.*workflow inspect 1$"):
-                self.run_workflow("review", "1", "--result", str(self.report),
-                                  "--provider", "codex", "--model", "selected")
+                self.run_workflow(*submit)
         self.assertFalse(self.delegation_input(opened).parent.exists())
         self.assertEqual(self.budget()["used"], 0)
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
@@ -1148,7 +1151,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_native_answer_fails_only_after_one_repair_per_round(self):
         """Repeated ambiguous answers stop review even across separate result submissions."""
-        for count, text in ((1, "Looks fine to me.\n"), (2, "Verdict: PASS\nVerdict: NEEDS_WORK\n")):
+        for count, text in ((1, "Looks fine to me.\n"), (2, "Verdict: PASS\n- **HIGH: gap.** Fixed.\n")):
             opened = self.native_round()
             repair = self.native_result(text)
             self.assertIn("repair", repair)
@@ -1175,6 +1178,7 @@ class ReviewWorkflowTests(WorkflowCase):
                     "<blockquote>\n<blockquote>Example</blockquote>\nVerdict: PASS\n</blockquote>")
         for count, example in enumerate(examples, 1):
             self.native_round()
+            self.assertIn("standalone lines", self.native_result(example)["repair"])
             with self.assertRaisesRegex(AgentBoxError, f"ended as failure {count}"):
                 self.native_result(example)
             self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, count))
