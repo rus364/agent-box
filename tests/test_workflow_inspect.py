@@ -74,7 +74,7 @@ class InspectTests(unittest.TestCase):
         gw.git(self.root, "switch", "main")
         gw.git(self.root, "branch", "-D", "ab/1-task")
         for state, next_step in (("Ready", "workflow begin 1"), ("Backlog", "ab-plan"),
-                                 ("In progress", "--resume"), ("In review", "--resume"),
+                                 ("In progress", "workflow begin 1"), ("In review", "--resume"),
                                  ("Done", "do not restart")):
             with self.subTest(state=state):
                 self.task.state = state
