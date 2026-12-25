@@ -36,7 +36,7 @@ def eligible_weights(config, models):
 
 
 def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
-           final_reviewer=None, unavailable_reviewer=None, model_source=None):
+           final_reviewer=None, unavailable_reviewer=None, model_source=None, final_choice=False):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -58,8 +58,9 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     elif final_reviewer is None:
         path, models = config.models_for(role, tier, authors)
     else:
-        path, models = "workflow.review.final_reviewer", [final_reviewer]
-    pinned = final_reviewer is None and role in config.pins
+        path = "--final-model" if final_choice else "workflow.review.final_reviewer"
+        models = [final_reviewer]
+    pinned = final_choice or (final_reviewer is None and role in config.pins)
     now = time.time() if now is None else now
     usage = usage or {}
     available = set(AGENT_PROVIDERS if available is None else available)
@@ -86,7 +87,9 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         allowed = usable
     if not allowed:
         raise AgentBoxError(f"No {role} candidate configured in {path}")
-    reason = f"Pinned for this session by --{role}" if pinned else "First available candidate"
+    reason = ("Selected for this final round by --final-model" if final_choice
+              else f"Pinned for this session by --{role}" if pinned
+              else "First available candidate")
     if final_reviewer is None and unavailable_reviewer is None and not pinned and config.balance.mode == "weighted":
         group = allowed
         if role == "reviewer" and authors and config.review.other_vendor_first:

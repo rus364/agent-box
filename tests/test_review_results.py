@@ -741,3 +741,24 @@ class ReviewResultTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentBoxError, "seal.*changed"):
             self.retry(result)
         self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+
+    def test_review_result_records_user_chosen_final_model_across_head_moves(self):
+        """A --final-model receipt keeps chosen_by_user and chosen_reviewer after the head moves."""
+        review = self.config.workflow.review
+        review.policy = "always"
+        review.final_review = True
+        review.final_reviewer = fixtures.candidate("codex", "final", "high")
+        review.models.append(review.final_reviewer)
+        with fixtures.routing_session("claude"):
+            with patch.object(workflow, "run", return_value=self.response()):
+                self.review()
+            with patch.object(workflow, "run", return_value=self.response()):
+                chosen = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        self.assertTrue(chosen["final_review"]["chosen_by_user"])
+        self.assertEqual(chosen["final_review"]["chosen_reviewer"]["model"], "m")
+        self.assertEqual(chosen["final_review"]["stage"], "complete")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "head moved")
+        history = self.run_workflow("review-result", "1", f"--round={chosen['round']}")
+        self.assertTrue(history["final_review"]["chosen_by_user"])
+        self.assertEqual(history["final_review"]["chosen_reviewer"]["model"], "m")
+        self.assertNotIn("stage", history["final_review"])

@@ -2993,6 +2993,257 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
             self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
 
+    def test_final_reviewer_quota_in_preflight_offers_choices_without_spending_attempt(self):
+        """Exhausted reserve at the final stage keeps the first PASS and offers exact user choices."""
+        settings = self.config.workflow.review
+        first_model = settings.models[0]
+        unavailable_model = candidate("claude", "needs-login", "medium")
+        settings.models.append(unavailable_model)
+        reset_at = int(workflow.time.time()) + 3600
+        exhausted = {"provider": "codex", "windows": [{"remaining": 0, "reset_at": reset_at}]}
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+
+        def usage_for(provider, **_kwargs):
+            return exhausted if provider == "codex" else {}
+
+        def preflight_for(route):
+            if route["model"] == "needs-login":
+                raise workflow.ProviderFailure("Sign in required", "authentication", stage="preflight")
+
+        with (routing_session("claude"),
+              patch.object(workflow, "usage_snapshot", side_effect=usage_for),
+              patch.object(workflow, "preflight", side_effect=preflight_for),
+              patch.object(workflow, "run") as run):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief),
+                                  "--whole-diff", "--author", "codex")
+        run.assert_not_called()
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertIn("first reviewer's PASS is kept and no attempt was spent", caught.exception.message)
+        self.assertIn("reset_at", info)
+        self.assertIn(info["reset_at"], caught.exception.message)
+        self.assertIn("--brief", info["choices"]["rerun"])
+        self.assertIn("--whole-diff", info["choices"]["rerun"])
+        self.assertIn("--author codex", info["choices"]["rerun"])
+        self.assertEqual(info["choices"]["approve"], "agent-box workflow approve 1 --reason TEXT")
+        self.assertEqual([item["model"] for item in info["choices"]["models"]], ["claude:m:high"])
+        self.assertTrue(info["choices"]["models"][0]["first_pass"])
+        self.assertIn("--final-model claude:m:high", info["choices"]["models"][0]["command"])
+        self.assertIn("--author codex", info["choices"]["models"][0]["command"])
+        self.assertEqual([item["model"] for item in info["choices"]["unavailable_models"]], ["claude:needs-login:medium"])
+        self.assertNotIn("command", info["choices"]["unavailable_models"][0])
+        self.assertIn("Sign in required", info["choices"]["unavailable_models"][0]["reason"])
+        self.assertIn("gave the first PASS", caught.exception.message)
+        self.assertEqual(first_model["model"], "m")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual(inspected["budget"]["used"], 1)
+        self.assertEqual(inspected["final_review"]["stage"], "final")
+
+    def test_final_reviewer_quota_during_run_reads_cached_reset_and_keeps_first_pass(self):
+        """A runtime quota failure reads cached reset time without spending a paid call or attempt."""
+        reset_at = int(workflow.time.time()) + 7200
+        cached = {"provider": "codex", "windows": [{"remaining": 0, "reset_at": reset_at}]}
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+
+        def usage_for(provider, no_cache=False, _cache_only=False):
+            return cached if provider == "codex" and _cache_only else {}
+
+        def quota_error(*_args, **_kwargs):
+            raise workflow.ProviderFailure("429 quota exceeded", "quota")
+
+        with (routing_session("claude"),
+              patch.object(workflow, "usage_snapshot", side_effect=usage_for),
+              patch.object(workflow, "run", side_effect=quota_error)):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed")
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertEqual(info["category"], "quota")
+        self.assertIn("reset_at", info)
+        self.assertIn("first reviewer's PASS is kept and no attempt was spent", caught.exception.message)
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
+
+    def test_final_reviewer_missing_cli_offers_choices_and_empty_alternatives(self):
+        """A missing final CLI reports no available alternatives while keeping rerun and approve."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        self.config.workflow.review.models = [self.final]
+
+        def which_for(name, path=None):
+            return None if "codex" in name else name
+
+        with (routing_session("claude"),
+              patch.object(workflow.shutil, "which", side_effect=which_for),
+              patch.object(workflow, "run") as run):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed")
+        run.assert_not_called()
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertEqual(info["category"], "unavailable")
+        self.assertEqual(info["choices"]["models"], [])
+        self.assertEqual(info["choices"]["unavailable_models"], [])
+        self.assertIn("No other reviewer models are configured.", caught.exception.message)
+        self.assertIn("workflow approve 1 --reason TEXT", caught.exception.message)
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
+
+    def test_final_reviewer_crash_after_its_own_findings_offers_choices_without_claiming_a_first_pass(self):
+        """The final reviewer may have opened the review, so no other PASS exists to promise."""
+        self.config.workflow.review.models = [self.final, self.config.workflow.review.models[0]]
+        findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: findings)):
+            self.run_workflow("review", "1", "--managed")
+        self.fix()
+        with (routing_session("claude"),
+              patch.object(workflow, "run", side_effect=workflow.ProviderFailure("exit 1")),
+              self.assertRaises(workflow.ProviderFailures) as caught):
+            self.run_workflow("review", "1", "--managed")
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertEqual(info["category"], "provider-error")
+        self.assertEqual([(item["model"], item["first_pass"]) for item in info["choices"]["models"]],
+                         [("claude:m:high", False)])
+        self.assertIn("stays at the final stage", caught.exception.message)
+        self.assertNotIn("PASS is kept", caught.exception.message)
+
+    def test_final_reviewer_unavailable_does_not_open_for_invalid_answer(self):
+        """An invalid answer counts toward the failure streak instead of offering replacement choices."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+
+        def invalid_report(*_args, **_kwargs):
+            raise workflow.ProviderFailure("Missing verdict line", "invalid-report", stage="verdict")
+
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=invalid_report):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed")
+        self.assertIsNone(caught.exception.details)
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["failures"], 1)
+
+    def test_final_reviewer_native_reserve_offers_choices(self):
+        """Native final-stage selection blocked by reserve offers the same user choices."""
+        install_profiles(self.config)
+        reset_at = int(workflow.time.time()) + 1800
+        exhausted = {"provider": "codex", "windows": [{"remaining": 0, "reset_at": reset_at}]}
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        with (routing_session("codex"),
+              patch.object(workflow, "usage_snapshot",
+                           side_effect=lambda p, **_: exhausted if p == "codex" else {})):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--native")
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertEqual(info["category"], "quota")
+        self.assertIn("--native", info["choices"]["rerun"])
+        self.assertIn("reset_at", info)
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
+
+    def test_final_model_pass_completes_final_stage_and_records_user_choice(self):
+        """A user-chosen final model bypasses reserve, completes and carries, and retires on head move."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        exhausted = {"provider": "claude", "windows": [{"remaining": 0, "reset_at": int(workflow.time.time()) + 3600}]}
+        with (routing_session("claude"),
+              patch.object(workflow, "usage_snapshot", return_value=exhausted),
+              patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run):
+            passed = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0]["model"], "m")
+        self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
+        self.assertEqual(passed["final_review"]["stage"], "complete")
+        self.assertTrue(passed["final_review"]["chosen_by_user"])
+        self.assertEqual(passed["final_review"]["chosen_reviewer"]["model"], "m")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertFalse(inspected["required"])
+        self.assertTrue(inspected["final_review"]["chosen_by_user"])
+        self.assertEqual(inspected["final_review"]["chosen_reviewer"]["model"], "m")
+        history = self.run_workflow("review-result", "1", f"--round={passed['round']}")
+        self.assertTrue(history["final_review"]["chosen_by_user"])
+        self.assertEqual(history["final_review"]["chosen_reviewer"]["model"], "m")
+
+        # Clean base move carries the user-chosen final PASS.
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "base moved")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        carried = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual(carried["carried"]["round"], passed["round"])
+        self.assertEqual(carried["final_review"]["stage"], "complete")
+        self.assertTrue(carried["final_review"]["chosen_by_user"])
+
+        # A moved head retires the choice and returns to the configured final reviewer.
+        self.fix()
+        after = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(after["required"])
+        self.assertEqual(after["final_review"]["stage"], "final")
+        self.assertEqual(after["final_review"]["reviewer"], self.final)
+        self.assertNotIn("chosen_by_user", after["final_review"])
+
+    def test_final_model_needs_work_keeps_final_stage_with_configured_reviewer_next(self):
+        """A user-chosen final model applies to one round only; ordinary retry uses the configured model."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: findings)):
+            result = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        self.assertEqual(result["final_review"]["stage"], "final")
+        self.assertTrue(result["final_review"]["chosen_by_user"])
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            completed = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
+        self.assertEqual(completed["final_review"]["stage"], "complete")
+        self.assertNotIn("chosen_by_user", completed["final_review"])
+
+    def test_final_model_refused_outside_final_stage_and_with_conflicting_flags(self):
+        """--final-model is accepted only at stage=final and never mixed with native/result/round flags."""
+        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--native")
+        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--result", str(self.report))
+        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--round", "r1")
+        with self.assertRaisesRegex(AgentBoxError, "current stage is initial.*agent-box workflow review 1"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        self.config.workflow.review.final_review = False
+        with self.assertRaisesRegex(AgentBoxError, "Final review is off.*agent-box workflow review 1"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        self.config.workflow.review.final_review = True
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+            self.run_workflow("review", "1", "--final-model", "claude:m:high")
+        with self.assertRaisesRegex(AgentBoxError, "current stage is complete.*agent-box workflow review 1"):
+            self.run_workflow("review", "1", "--final-model", "claude:m:high")
+
+    def test_final_reviewer_cli_json_outputs_structured_choices(self):
+        """The CLI error output carries final_reviewer_unavailable alongside error and failures."""
+        import io
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        stdout = io.StringIO()
+        with (routing_session("claude"),
+              patch.object(workflow, "run", side_effect=timeout),
+              patch.object(workflow.sys, "stdout", stdout)):
+            code = workflow.main(["review", "1", "--managed"])
+        self.assertEqual(code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("error", payload)
+        self.assertEqual([item["category"] for item in payload["failures"]], ["timeout"])
+        self.assertEqual(payload["final_reviewer_unavailable"]["choices"]["rerun"],
+                         "agent-box workflow review 1 --managed")
+
+
 
 class ReviewerInputTests(unittest.TestCase):
 

@@ -979,6 +979,31 @@ fetch hides the original diff, inspect, validation and local review recover
 the merged fork from GitHub. Cloud opening verdicts also check the live fork
 and retain their original model and effort pins.
 
+When the configured final reviewer cannot run because of quota, usage reserve,
+sign-in, a missing or unsupported CLI, an outage, a crash or a timeout, nothing
+switches automatically. `workflow review` exits non-zero, keeps the first
+reviewer's PASS, spends no attempt, prints any known quota reset time, and
+includes the same facts under `final_reviewer_unavailable`. It lists three
+choices with exact commands: rerun later with the same flags, run one managed
+final round with `--final-model PROVIDER[@API]:MODEL[:EFFORT]`, or accept the
+head manually with `workflow approve TASK --reason TEXT`. The offered models
+come from the task's effective reviewer list (project and tier overrides
+included) without the unavailable final reviewer; unavailable alternatives
+appear with a short reason and no command, and the model that gave the first
+PASS is marked. The coordinator presents the choice and does not pick a
+replacement model or approve for the user. Interruption, invalid answers,
+findings, INCONCLUSIVE and an exhausted review budget do not open this choice.
+
+`--final-model` is valid only when final review is enabled and `stage=final`,
+and is refused with `--native`, `--result`, or `--round`. It runs one managed
+final round with no fallback, balancing, reserve check, or configuration
+change. Its PASS completes the final stage for that scope (and carries like the
+configured final reviewer's PASS), recording `chosen_by_user` and
+`chosen_reviewer` in the review result, `workflow review-result`, and
+`workflow inspect`. Its NEEDS_WORK or INCONCLUSIVE keeps `stage=final` with the
+configured final reviewer next, and moving the head retires the verdict as
+usual.
+
 ### Verdicts and acceptance
 
 Review launches follow the shared [delegation approval rule](#delegation-approvals).

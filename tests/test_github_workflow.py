@@ -933,6 +933,31 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
         self.assertEqual(self.run_land(merged=True)["state"], "Done")
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
+    def test_github_landing_accepts_user_chosen_final_pass_for_the_exact_scope(self):
+        """A PASS from a user-chosen --final-model unblocks GitHub landing without mutating final_reviewer."""
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        other = candidate("claude", "chosen-model", "high")
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [other, final], final.copy()
+        workflow.save_evidence(self.root, self.parent, {
+            **self.saved,
+            "validation": {"command": ["true"], "exit": 0},
+            "review": {"verdict": "PASS", "route": other, "chosen_by_user": True},
+        })
+        self.assertEqual(self.run_land()["state"], "Done")
+        self.assertEqual(settings.final_reviewer, final)
+
+        # A moved head retires the chosen verdict and blocks landing again.
+        self.advance()
+        self.pr["headRefOid"] = self.merged["headRefOid"] = workflow.gw.head_sha(self.root)
+        self.dispatch_with_pr(["validate", "7", "--", "true"], self.pr)
+        with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+            self.run_land()
+
     def test_lost_evidence_with_integrated_remote_only_base_requires_real_review(self):
         """A new clone must review current requirements even when the merged SHA was approved."""
         from agent_box import git_workflow as gw
