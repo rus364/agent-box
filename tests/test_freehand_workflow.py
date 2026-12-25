@@ -916,7 +916,9 @@ print(pathlib.Path(__file__).parent / "freehand")
                     else:
                         self.assertEqual(result["failures"][0]["stage"], "stream" if failure == "malformed" else "execution")
                         self.assertEqual(launch.call_count, 2)
-        with (patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "timeout")) as launch,
+        late = provider_runner.ProviderFailure("late", "timeout")
+        late.time_limit = True
+        with (patch.object(workflow, "run", side_effect=late) as launch,
               self.assertRaisesRegex(workflow.ProviderFailures, "kept in the checkout")):
             workflow.execute(policy, selected, "worker", self.repo, "after work")
         self.assertEqual(launch.call_count, 1)

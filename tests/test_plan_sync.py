@@ -1477,6 +1477,9 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(workflow.unjournaled_updates(writes), ["3"])
         self.assertEqual(workflow.unjournaled_updates([{
             "confirmed_updates": [{"task": "2", "comment": "71"}], "outstanding_updates": [{"task": "2"}]}]), ["2"])
+        # A lost reply hides whether the update landed; a comment without one still has its own obligation.
+        for action, expected in (("update", ["5"]), ("comment", [])):
+            self.assertEqual(workflow.unjournaled_updates([{"unconfirmed_write": {"action": action, "task": "5"}}]), expected)
         plan_sync.save(self.root, self.task, self.sync_scope, {
             "status": "ERROR", "backend": "managed", "event": "plan", "head": workflow.gw.head_sha(self.root),
             "outstanding_updates": writes[0]["outstanding_updates"]})

@@ -1325,11 +1325,10 @@ A rejected native or managed report is retained with its diagnostic.
 For managed runs this includes a redacted final answer that contradicts
 tracker activity, such as a claimed update without a confirmed comment.
 The stored status governs recovery even when the answer claims success.
-When a managed provider fails after reads alone, the runner can try the next
-configured candidate. If all candidates were unavailable or failed after
-reads alone, the sync stays `REQUIRED`. A scope violation or uncertain
-operation stops the run for inspection. A handled interruption stops
-automatic fallback. Restore an
+When a managed provider fails, the next configured candidate continues from
+the recorded writes. If all candidates were unavailable or failed after
+reads alone, the sync stays `REQUIRED`. An unconfirmed tracker write, three
+unusable answers or a handled interruption stop the list. Restore an
 available provider or correct the reported configuration error and rerun the same event.
 This includes an unreadable workspace proxy handoff before the CLI starts.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.

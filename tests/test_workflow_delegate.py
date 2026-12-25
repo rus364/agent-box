@@ -1398,12 +1398,13 @@ class DelegateCommandTests(WorkflowCase):
         def provider(route, *args, **kwargs):
             if route["model"].startswith("absent"):
                 raise provider_runner.ProviderFailure("missing CLI", "unavailable", stage="launch")
-            with (self.root / "change.py").open("a") as stream:
-                stream.write("more = True\n")
+            if route["model"] != "idle":
+                with (self.root / "change.py").open("a") as stream:
+                    stream.write("more = True\n")
             raise provider_runner.ProviderFailure("cut off", "provider-error")
 
         first = list(self.config.workflow.worker.models)
-        for names in (("absent",), ("two", "three", "four")):
+        for names in (("absent",), ("two", "three", "four"), ("idle",)):
             self.config.workflow.worker.models = first + [candidate("codex", name, "high") for name in names]
             with self.subTest(names=names), patch.object(workflow, "run", side_effect=provider), \
                     self.assertRaisesRegex(workflow.ProviderFailures, "Edits of an earlier worker are kept in the checkout"):

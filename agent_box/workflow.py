@@ -2961,12 +2961,15 @@ def previous_writes_note(writes):
 
 
 def unjournaled_updates(writes):
-    """Tasks whose saved description still needs its journal comment after these runs, in order."""
+    """Tasks whose description may be saved without its journal comment after these runs, in order."""
     tasks = {}
     for entry in writes:
         for item in entry.get("confirmed_updates", ()):
             tasks.pop(item["task"], None)
         tasks.update(dict.fromkeys(item["task"] for item in entry.get("outstanding_updates", ())))
+        # An update without a reply may have landed; only the reread can tell.
+        if (pending := entry.get("unconfirmed_write", {})).get("action") == "update":
+            tasks[pending["task"]] = None
     return list(tasks)
 
 
@@ -3057,7 +3060,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 cut_off = exc.category in PROVIDER_UNAVAILABLE | {"provider-error"}
                 if last or exc.time_limit or kept and not cut_off:
                     raise failure(f"Managed worker failed ({exc.category}): {exc} Any edits it made are kept in the checkout. "
-                                  "Check them, then continue with a new worker or finish yourself", failures) from None
+                                  f"Check them, then continue with a new worker or finish yourself{left_edits}", failures) from None
                 if kept:
                     note = successor_note(exc.category, before, after)
                     left_edits = ". Edits of an earlier worker are kept in the checkout; check them before you continue"
