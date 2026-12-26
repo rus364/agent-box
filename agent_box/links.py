@@ -491,6 +491,14 @@ def private_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def foreign_root() -> bool:
+    """Another user's directory in the shared /tmp holds none of our brokers."""
+    try:
+        return LINKS_RUNTIME_DIR.lstat().st_uid != os.getuid()
+    except FileNotFoundError:
+        return False
+
+
 def prepare_directory(workspace_id: str) -> None:
     private_directory(LINKS_RUNTIME_DIR)
     private_directory(directory(workspace_id))
@@ -513,9 +521,6 @@ def _kill(broker: int, path: Path) -> None:
 
 
 def stop(workspace_id: str) -> None:
-    with suppress(FileNotFoundError):
-        if LINKS_RUNTIME_DIR.lstat().st_uid != os.getuid():
-            return  # Another user's directory in /tmp holds none of our brokers.
     path = endpoint(workspace_id)
     broker = None
     try:

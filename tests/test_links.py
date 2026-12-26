@@ -396,11 +396,6 @@ class LinkPolicyTests(unittest.TestCase):
                     mock.patch.object(links.os, "getuid", return_value=os.getuid() + 1), \
                     self.assertRaisesRegex(ValueError, "another user"):
                 links.prepare("ws")
-            # The launch then continues without forwarding and must not fail over the same directory.
-            with mock.patch.object(links, "LINKS_RUNTIME_DIR", root / "runtime"), \
-                    mock.patch.object(links.os, "getuid", return_value=os.getuid() + 1), \
-                    mock.patch.object(Path, "unlink", side_effect=PermissionError("foreign")):
-                links.stop("ws")
 
     def test_a_stuck_broker_is_ended_with_its_settings_and_callback_routes(self):
         """Its routes follow the box name, and an extra bind such as /tmp can expose its socket to the next box."""

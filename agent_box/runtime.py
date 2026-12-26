@@ -1127,11 +1127,14 @@ def prepare_container_lifetime_state(
         (kubeconfigs.runtime_dir(runtime_state.root.name) / "cache").mkdir(mode=0o700, exist_ok=True)
         if config.box.persistent_cache:
             (STATE_ROOT / "cache/kube").mkdir(mode=0o700, parents=True, exist_ok=True)
-    if config.box.links.enabled:
-        links.prepare(runtime_state.root.name)
-    else:
-        # The name can be reused before the old broker's liveness check.
-        links.stop(runtime_state.root.name)
+    try:
+        if config.box.links.enabled:
+            links.prepare(runtime_state.root.name)
+        elif not links.foreign_root():
+            # The name can be reused before the old broker's liveness check.
+            links.stop(runtime_state.root.name)
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot end the previous link broker of this workspace: {exc}") from exc
     if config.tracker.enabled or config.workflow.enabled:
         if workflow_seed is not None:
             workflow_seed.mkdir(mode=0o700, parents=True, exist_ok=True)

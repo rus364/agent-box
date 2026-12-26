@@ -1441,6 +1441,17 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.assertEqual(context["policy"], self.config.box.links.to_dict())
         self.assertTrue(context["host_network"])
 
+    def test_creation_without_links_skips_only_another_users_broker_directory(self):
+        """The name can reach an old broker of ours, so an unfinished cleanup must stop the launch with a message."""
+        state = self.spec.runtime_state
+        self.enterContext(mock.patch.object(runtime, "seed_git_config", return_value=False))
+        with mock.patch.object(runtime.links, "stop", side_effect=PermissionError("read only")) as stop:
+            with mock.patch.object(runtime.links, "foreign_root", return_value=True):
+                runtime.prepare_container_lifetime_state(self.config, runtime_state=state)
+            stop.assert_not_called()
+            with self.assertRaisesRegex(AgentBoxError, "previous link broker.*read only"):
+                runtime.prepare_container_lifetime_state(self.config, runtime_state=state)
+
     def test_asking_for_links_in_a_box_without_them_warns_and_joins(self):
         """The box may lack forwarding because its directory was unavailable. The same command must still work."""
         container, _ = self._live_box()
