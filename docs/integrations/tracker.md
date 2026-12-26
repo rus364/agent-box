@@ -141,8 +141,8 @@ Its comment, assignment or write may have applied.
 loopback URLs through `host.containers.internal`.
 
 **Projects and boards.** A binding names a project ID, root only unless set up
-with `--recursive` (rerunning setup keeps the saved scope unless you pass
-`--recursive` or `--no-recursive`). Recursive projects are searched together,
+with `--recursive`. Rerunning setup for the same provider, server and project
+keeps the saved scope unless you pass `--recursive` or `--no-recursive`. Recursive projects are searched together,
 each with its own board; `audit --recursive` also checks children of a
 root-only binding. Projects outside the subtree are read-only. Each project
 needs one manually managed Kanban view with a bucket per state; its done bucket

@@ -61,7 +61,7 @@ is kept, and why.
 ## Vikunja
 
 - `board init` never infers names: an explicit mapping builds a plan, `--plan`
-  applies exactly that plan, and a changed board refuses. Lifecycle columns are
+  previews it, `--apply` writes exactly that plan, and a changed board refuses. Lifecycle columns are
   ordered first. Bucket updates keep the ID and limit and apply the planned
   title and position. No card moves, column merges or deletions. Discovery
   fetches no cards. API contract:
