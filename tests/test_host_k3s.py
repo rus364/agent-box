@@ -1685,6 +1685,7 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
                     return subprocess.CompletedProcess(args, 0, "podman version 5.0.0", "")
                 return subprocess.CompletedProcess(args, 125, "", f"Error: {refusal}")
             with self.subTest(refusal=refusal), mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(runtime.host_podman.os, "geteuid", return_value=1000), \
                  mock.patch.object(runtime.host_podman.shutil, "which", return_value="/usr/bin/podman"), \
                  mock.patch.object(runtime.host_podman, "_run", side_effect=podman), \
                  mock.patch.object(runtime.host_podman, "namespace_policy", return_value=None), \

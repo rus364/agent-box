@@ -13,7 +13,7 @@ from unittest import mock
 
 from agent_box import (
     agy, cli, config as config_module, external_launch, herdr, launch_options, paths, personal_config, project_config, runtime,
-    statusline, usage,
+    statusline, usage, usage_process,
 )
 from agent_box.config import AGENT_PROXY_FILE, Config
 from agent_box.usage_config import Layout
@@ -59,7 +59,7 @@ class AgyUsageTests(unittest.TestCase):
         now = usage.parse_epoch("2026-12-16T17:06:47Z")
         result = subprocess.CompletedProcess([], 0, json.dumps(data), "")
         with (mock.patch.object(usage.time, "time", return_value=now),
-              mock.patch.object(usage.subprocess, "run", return_value=result) as run):
+              mock.patch.object(usage_process, "run", return_value=result) as run):
             snapshot = usage.usage_snapshot("agy")
             self.assertEqual(snapshot["source"], "live")
             with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -104,7 +104,7 @@ class AgyUsageTests(unittest.TestCase):
         self.token.write_text("different oauth token")
         with (mock.patch.object(statusline, "format_prompt", return_value="prompt") as prompt,
               mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["agy", "agy-third-party"]})),
-              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
+              mock.patch.object(usage_process, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
                              "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— │ Third-party 33/100 · 1h0m/30m")
@@ -137,15 +137,15 @@ class AgyUsageTests(unittest.TestCase):
     def test_cache_only_after_expiry_and_on_demand_fallback(self):
         """Neither a cold status line nor an expired observation may invoke the provider."""
         with (mock.patch.object(usage.time, "time", return_value=1000),
-              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result())):
+              mock.patch.object(usage_process, "run", return_value=self.quota_result())):
             self.assertTrue(usage.usage_snapshot("agy")["fresh"])
-        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")):
+        with mock.patch.object(usage_process, "run", side_effect=AssertionError("queried provider")):
             with mock.patch.object(usage.time, "time", return_value=1030):
                 self.assertTrue(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
             with mock.patch.object(usage.time, "time", return_value=1061):
                 self.assertFalse(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
         with (mock.patch.object(usage.time, "time", return_value=1061),
-              mock.patch.object(usage.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 2.5))):
+              mock.patch.object(usage_process, "run", side_effect=subprocess.TimeoutExpired("agy", 2.5))):
             snapshot = usage.usage_snapshot("agy", no_cache=True)
         self.assertEqual(snapshot["source"], "cache")
         self.assertFalse(snapshot["fresh"])
@@ -165,7 +165,7 @@ class AgyUsageTests(unittest.TestCase):
         with (mock.patch.object(usage, "configured_usage_layout", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
               mock.patch.object(statusline, "format_prompt", return_value="prompt"),
-              mock.patch.object(usage.subprocess, "run", side_effect=timeout) as run):
+              mock.patch.object(usage_process, "run", side_effect=timeout) as run):
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                 cli.usage_command(["--panel"])
             self.assertEqual(out.getvalue().strip(), line)
@@ -194,31 +194,31 @@ class AgyUsageTests(unittest.TestCase):
 
     def test_account_change_and_logout_cannot_reuse_cache_or_racing_cli_results(self):
         """Observation, lookup and publication use the same native login."""
-        with mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()):
+        with mock.patch.object(usage_process, "run", return_value=self.quota_result()):
             self.assertTrue(usage.usage_snapshot("agy")["fresh"])
         self.token.write_text("second account")
-        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+        with mock.patch.object(usage_process, "run", side_effect=AssertionError("redraw queried provider")):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
 
         def logout(*args, **kwargs):
             self.token.unlink()
             return self.quota_result()
 
-        with mock.patch.object(usage.subprocess, "run", side_effect=logout):
+        with mock.patch.object(usage_process, "run", side_effect=logout):
             snapshot = usage.usage_snapshot("agy")
         self.assertFalse(snapshot["fresh"])
         self.assertIn("login changed", snapshot["error"])
         self.assertEqual(snapshot["windows"], [])
-        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+        with mock.patch.object(usage_process, "run", side_effect=AssertionError("redraw queried provider")):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
         self.assertEqual(len(list(self.cache.iterdir())), 1)
 
     def test_a_rejected_file_login_withdraws_its_quota_from_redraws(self):
         """The token file can stay behind after its login was revoked, so its name proves nothing."""
-        with mock.patch.object(subprocess, "run", return_value=self.quota_result()):
+        with mock.patch.object(usage_process, "run", return_value=self.quota_result()):
             self.assertTrue(usage.usage_snapshot("agy")["fresh"])
         rejected = subprocess.CompletedProcess([], 1, "", "Sign in first.")
-        with mock.patch.object(subprocess, "run", return_value=rejected):
+        with mock.patch.object(usage_process, "run", return_value=rejected):
             self.assertIn("Sign in", usage.usage_snapshot("agy", no_cache=True)["error"])
         self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], [])
 
@@ -232,32 +232,32 @@ class AgyUsageTests(unittest.TestCase):
         failure = subprocess.CompletedProcess([], 1, "", "backend failed")
 
         def redraw():
-            with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+            with mock.patch.object(usage_process, "run", side_effect=AssertionError("redraw queried provider")):
                 return usage.usage_snapshot("agy", _cache_only=True)["windows"]
 
         self.assertEqual(redraw(), [])
         for _ in range(2):
-            with mock.patch.object(usage.subprocess, "run", side_effect=[first, self.quota_result(), first]) as run:
+            with mock.patch.object(usage_process, "run", side_effect=[first, self.quota_result(), first]) as run:
                 self.assertEqual(usage.usage_snapshot("agy")["source"], "live")
                 self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
         self.assertEqual(redraw()[0]["remaining"], 50)
         cache, = self.cache.iterdir()
         self.assertNotIn("first@", cache.read_text())
-        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("reserve check queried provider")):
+        with mock.patch.object(usage_process, "run", side_effect=AssertionError("reserve check queried provider")):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
-        with mock.patch.object(usage.subprocess, "run", side_effect=[first, failure]):
+        with mock.patch.object(usage_process, "run", side_effect=[first, failure]):
             self.assertEqual(usage.usage_snapshot("agy")["windows"][0]["remaining"], 50)
         self.assertEqual(redraw()[0]["remaining"], 50)
 
         # Another account's quota is withdrawn even when its replacement cannot be read.
-        with mock.patch.object(usage.subprocess, "run", side_effect=[second, failure]):
+        with mock.patch.object(usage_process, "run", side_effect=[second, failure]):
             self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
         self.assertEqual(redraw(), [])
 
-        with mock.patch.object(usage.subprocess, "run", side_effect=[second, self.quota_result(), second]):
+        with mock.patch.object(usage_process, "run", side_effect=[second, self.quota_result(), second]):
             self.assertTrue(usage.usage_snapshot("agy")["fresh"])
         logout = subprocess.CompletedProcess([], 1, b"Sign in first.", b"")
-        with mock.patch.object(usage.subprocess, "run", side_effect=[logout]):
+        with mock.patch.object(usage_process, "run", side_effect=[logout]):
             self.assertIn("Sign in", usage.usage_snapshot("agy")["error"])
         self.assertEqual(redraw(), [])
 
@@ -268,12 +268,12 @@ class AgyUsageTests(unittest.TestCase):
         signed_out = subprocess.CompletedProcess([], 1, "", "Sign in first.")
         for event, responses in (("switch", [first, self.quota_result(), second]), ("logout", [first, signed_out])):
             with self.subTest(event=event):
-                with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
+                with mock.patch.object(usage_process, "run", side_effect=[first, self.quota_result(), first]):
                     self.assertTrue(usage.usage_snapshot("agy")["fresh"])
                 with mock.patch.object(agy, "executable", return_value=None):
                     self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
                 self.assertTrue(usage.usage_snapshot("agy", _cache_only=True)["windows"])
-                with mock.patch.object(subprocess, "run", side_effect=responses):
+                with mock.patch.object(usage_process, "run", side_effect=responses):
                     rejected = usage.usage_snapshot("agy", _background=True)
                 self.assertFalse(rejected["fresh"])
                 self.assertEqual(rejected["windows"], [])
@@ -286,9 +286,9 @@ class AgyUsageTests(unittest.TestCase):
         killed, missing = (subprocess.CompletedProcess([], code, b"", b"") for code in (-9, 127))
         for responses in ([timeout], [killed], [missing], [first, self.quota_result(), timeout]):
             with self.subTest(responses=responses):
-                with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
+                with mock.patch.object(usage_process, "run", side_effect=[first, self.quota_result(), first]):
                     self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
-                with mock.patch.object(subprocess, "run", side_effect=responses):
+                with mock.patch.object(usage_process, "run", side_effect=responses):
                     failed = usage.usage_snapshot("agy", _background=True)
                 self.assertFalse(failed["fresh"])
                 self.assertIn("Cannot check the Antigravity login", failed["error"])
@@ -297,9 +297,9 @@ class AgyUsageTests(unittest.TestCase):
     def test_redraw_requests_a_background_lookup_at_most_every_five_minutes(self):
         """Each lookup starts the Antigravity CLI, so redraws show the cache between spaced refreshes."""
         with (mock.patch.object(usage.time, "time", return_value=1000),
-              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result())):
+              mock.patch.object(usage_process, "run", return_value=self.quota_result())):
             usage.usage_snapshot("agy")
-        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+        with mock.patch.object(usage_process, "run", side_effect=AssertionError("redraw queried provider")):
             for now, refresh, text in ((1061, False, "50/— · 8m/—"), (1299, False, "50/— · 5m/—"),
                                        (1300, True, "50/— · 5m/—"), (1601, True, "")):
                 with self.subTest(now=now), mock.patch.object(usage.time, "time", return_value=now):
@@ -308,7 +308,7 @@ class AgyUsageTests(unittest.TestCase):
                     self.assertEqual(usage.format_snapshot(snapshot),
                                      f"Gemini {text}" if text else usage.PLACEHOLDER_USAGE)
         with (mock.patch.object(usage.time, "time", return_value=1300),
-              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+              mock.patch.object(usage_process, "run", return_value=self.quota_result()) as run):
             self.assertEqual(usage.usage_snapshot("agy", _background=True)["source"], "live")
             run.assert_called_once()
 
@@ -338,7 +338,7 @@ class AgyUsageTests(unittest.TestCase):
                   mock.patch.object(runtime, "runtime_config_base", return_value=config),
                   mock.patch.object(agy, "in_managed_workspace", return_value=bundled),
                   mock.patch.object(agy, "state_mounted", return_value=True),
-                  mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run):
+                  mock.patch.object(usage_process, "run", side_effect=[account, self.quota_result(), account]) as run):
                 self.assertEqual(usage.usage_snapshot("agy", no_cache=True)["source"], "live")
                 self.assertEqual([call.args[0][1:] for call in run.call_args_list],
                                  [["login", "--status"], ["usage", "--json"], ["login", "--status"]])
@@ -353,7 +353,7 @@ class AgyUsageTests(unittest.TestCase):
         settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text('{"modelProvider": "gemini"}')
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
-              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
+              mock.patch.object(usage_process, "run", side_effect=AssertionError("queried provider"))):
             self.assertIn("API-key billing has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
 
     def test_box_subscription_billing_uses_only_the_forwarded_gemini_key(self):
@@ -365,7 +365,7 @@ class AgyUsageTests(unittest.TestCase):
               mock.patch.object(runtime, "runtime_config_base", return_value=config),
               mock.patch.object(agy, "in_managed_workspace", return_value=True),
               mock.patch.object(agy, "state_mounted", return_value=True),
-              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+              mock.patch.object(usage_process, "run", return_value=self.quota_result()) as run):
             self.assertEqual(usage.usage_snapshot("agy")["source"], "live")
             self.assertNotIn("GEMINI_API_KEY", run.call_args.kwargs["env"])
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["source"], "cache")
@@ -389,7 +389,7 @@ class AgyUsageTests(unittest.TestCase):
                 return usage.usage_snapshot(provider, no_cache, allow_refresh=allow_refresh)
 
         with (mock.patch.object(usage, "_builtin_snapshot", side_effect=builtin_snapshot) as read_original,
-              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
+              mock.patch.object(usage_process, "run", side_effect=AssertionError("queried provider"))):
             for original, error in (
                 ({}, "requires GEMINI_API_KEY"),
                 ({agy.API_KEY_ENV: "built-in-key"}, "has no Antigravity subscription quota"),
@@ -417,7 +417,7 @@ class AgyUsageTests(unittest.TestCase):
               mock.patch.object(personal_config, "current", return_value=({}, [])),
               mock.patch.object(runtime, "POLICY_RUNTIME_DIR", self.root / "policy"),
               mock.patch.object(agy, "state_mounted", return_value=True),
-              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
+              mock.patch.object(usage_process, "run", side_effect=AssertionError("queried provider"))):
             for prefix, flags, expected in (
                 ({}, [], "fixture-saved-key"),
                 ({f"AGENT_BOX_ENV_{gemini}": "fixture-overlay-key"}, [], "fixture-overlay-key"),
@@ -479,9 +479,9 @@ class AgyUsageTests(unittest.TestCase):
                   mock.patch.object(runtime, "KEEPER_PATH", keeper),
                   mock.patch.object(agy, "state_mounted", return_value=True),
                   mock.patch.object(agy, "executable", wraps=self.resolver) as resolve,
-                  mock.patch.object(usage.subprocess, "run", side_effect=[
+                  mock.patch.object(usage_process, "run", side_effect=[
                       account, self.quota_result(), account, account,
-                  ]) as run):
+                  ]) as run, mock.patch.object(subprocess, "run", run)):
                 self.assertFalse(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
                 resolve.assert_not_called()
                 run.assert_not_called()
@@ -494,7 +494,7 @@ class AgyUsageTests(unittest.TestCase):
                 for call in run.call_args_list[:3]:
                     self.assertEqual(call.kwargs["env"]["PATH"], str(host_bin))
         with (mock.patch.dict(os.environ, {"PATH": str(overlay_bin)}),
-              mock.patch.object(usage.subprocess, "run", return_value=account) as run):
+              mock.patch.object(subprocess, "run", return_value=account) as run):
             environment = os.environ | {herdr.AGY_EXECUTABLE_ENV: str(host_bin / "agy")}
             self.assertTrue(herdr.agy_native_account(paths.CONTAINER_AGY_ROOT, environment, {}))
             self.assertEqual(run.call_args.args[0], [str(host_bin / "agy"), "login", "--status"])
@@ -514,7 +514,7 @@ class AgyUsageTests(unittest.TestCase):
             with (self.subTest(boxed=boxed),
                   mock.patch.object(runtime, "runtime_config_base", return_value=config),
                   mock.patch.dict(os.environ, env),
-                  mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+                  mock.patch.object(usage_process, "run", return_value=self.quota_result()) as run):
                 self.assertFalse(usage.usage_snapshot("agy", no_cache=True, allow_refresh=False)["fresh"])
                 run.assert_not_called()
                 data = usage.usage_snapshot("agy", no_cache=True)
@@ -536,7 +536,7 @@ class AgyUsageTests(unittest.TestCase):
         account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
         with (mock.patch.dict(os.environ, overrides),
               mock.patch.object(runtime, "runtime_config_base", return_value=config),
-              mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run):
+              mock.patch.object(usage_process, "run", side_effect=[account, self.quota_result(), account]) as run):
             self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
             self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
             for call in run.call_args_list:

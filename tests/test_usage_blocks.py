@@ -71,6 +71,7 @@ import os, signal, threading
 from pathlib import Path
 from agent_box import cli, usage, usage_auth
 
+signal.signal(signal.SIGINT, signal.default_int_handler)
 refreshing = threading.Event()
 stalled = threading.Event()
 

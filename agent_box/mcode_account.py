@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import mcode, paths
+from . import mcode, paths, usage_process
 from .atomicio import read_shared_file
 from .errors import AgentBoxError, SharedFileConflict
 
@@ -185,9 +185,9 @@ def login(directory, environment, *, allow_refresh=False, allow_expired=False):
     env["MAVIS_REGION"] = region
     executable = mcode.managed_binary("mcode")
     try:
-        result = subprocess.run([executable, "provider", "list", "--json"],
-                                env=env, cwd=paths.HOST_HOME, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        result = usage_process.run([executable, "provider", "list", "--json"],
+                                   env=env, cwd=paths.HOST_HOME, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         if result.returncode in (126, 127):
             raise FileNotFoundError
     except FileNotFoundError:

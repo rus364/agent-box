@@ -1,7 +1,6 @@
 """Subscription usage reporting for the current account."""
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import http.client
@@ -9,7 +8,6 @@ import math
 import os
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -26,7 +24,7 @@ from typing import Any
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
-from . import agy, mcode_account, paths, usage_auth, usage_display
+from . import agy, mcode_account, paths, usage_auth, usage_display, usage_process
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
 from .usage_config import COLORS, GROUP_PREFIX, OUTPUT_MULTIPLE, POOLS, Layout
 from .usage_display import Block, Segment
@@ -577,25 +575,11 @@ def _structured_values(value, colors):
 def run_usage_command(command, *, structured=True):
     """Bound stdout and elapsed time even if a child inherits the shell's pipe."""
     try:
-        process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
-    except (OSError, ValueError):
-        return None
-
-    # A script has its own session, so Ctrl-C can end its reader without reaching the script.
-    def stop():
-        if process.returncode is not None:
-            return
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    with process, selectors.DefaultSelector() as selector:
-        deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
-        output = bytearray()
-        atexit.register(stop)
-        try:
+        with (usage_process.child(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True) as process,
+              selectors.DefaultSelector() as selector):
+            deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
+            output = bytearray()
             selector.register(process.stdout, selectors.EVENT_READ)
             while selector.select(max(0, deadline - time.monotonic())):
                 chunk = os.read(process.stdout.fileno(), CUSTOM_MAX_BYTES + 1 - len(output))
@@ -607,14 +591,8 @@ def run_usage_command(command, *, structured=True):
                     raise ValueError
             else:
                 raise ValueError
-        except KeyboardInterrupt:
-            stop()
-            raise
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            stop()
-            return None
-        finally:
-            atexit.unregister(stop)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
     if process.returncode:
         return None
     # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.
@@ -886,21 +864,22 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
             cached_windows = []
             cache.unlink(missing_ok=True)  # Redraws trust this file without asking Antigravity.
 
-        status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
+        check_login = partial(agy.oauth_status_fingerprint, executable, env, run=usage_process.run)
+        status = check_login() if identity is None else None
         if status == agy.UNKNOWN_LOGIN:
             raise AgentBoxError(login_check_failed)
         if identity is None and account != status:
             discard_cached_quota()
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")
-        result = subprocess.run([executable, "usage", "--json"], input="", env=env,
-                                text=True, capture_output=True, timeout=10)
+        result = usage_process.run([executable, "usage", "--json"], input="", env=env,
+                                   text=True, capture_output=True, timeout=10)
         if result.returncode:
             if "sign in" in result.stderr.lower():
                 discard_cached_quota()
                 raise AgentBoxError("Sign in with agy login to check subscription quota")
             raise AgentBoxError("Antigravity usage command failed")
-        after = agy.oauth_status_fingerprint(executable, env) if status is not None else None
+        after = check_login() if status is not None else None
         if after == agy.UNKNOWN_LOGIN:
             raise AgentBoxError(login_check_failed)
         if identity != _agy_file_identity() or after != status:
@@ -1046,11 +1025,13 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
     if background:
         request["_background"] = True
     try:
-        result = subprocess.run(
+        result = usage_process.run(
             [sys.executable, "-B", "-I", "-S", str(launcher), "_usage_snapshot"],
-            env=environment, input=json.dumps(request), text=True, capture_output=True, check=True,
+            env=environment, input=json.dumps(request), text=True, capture_output=True,
+            start_new_session=True, interrupt=not (cache_only or background),
             timeout=0.6 if cache_only else 22 if background else None,
         )
+        result.check_returncode()
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None

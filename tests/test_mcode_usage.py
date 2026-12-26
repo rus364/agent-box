@@ -5,16 +5,19 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage, usage_refresh
+from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage, usage_process, usage_refresh
 from agent_box.usage_config import Layout
 from agent_box.errors import SharedFileConflict
+from run_suite import isolated_environment
 
 
 class MiniMaxUsageTests(unittest.TestCase):
@@ -65,6 +68,58 @@ class MiniMaxUsageTests(unittest.TestCase):
             file.write_text(json.dumps(data))
         return directory
 
+    def test_interrupt_reaps_a_parallel_login_renewal(self):
+        """A renewal left running after Ctrl-C could still replace the account's credentials."""
+        from agent_box.config import Config, save_config
+        from agent_box.external_launch import BASELINE_ENV
+
+        env = isolated_environment(self.root)
+        env["MINIMAX_DATA_DIR"] = str(self.expired())
+        save_config(Config(usage={"enabled": ["codex", "mcode"]}), self.root / "config/config.json")
+        baseline = self.root / "baseline.json"
+        baseline.write_text("{}")
+        executable = self.root / "bin/mcode"
+        executable.parent.mkdir()
+        executable.write_text(f"""#!{sys.executable}
+import os, signal, time
+from pathlib import Path
+Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+os.kill(int(os.environ["USAGE_TEST_PID"]), signal.SIGINT)
+time.sleep(30)
+""")
+        executable.chmod(0o700)
+        # The isolated snapshot starts a fresh interpreter. Both launches
+        # must select the fixture on PATH even inside a managed workspace.
+        launcher = self.root / paths.HOST_LAUNCHER.name
+        launcher.write_text(f"""
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(paths.PACKAGE_ROOT.parent)!r})
+import agent_box
+from agent_box import cli, paths, runtime
+agent_box.__path__.insert(0, os.getcwd())
+runtime.inside_box = lambda: False
+paths.HOST_HOME = Path.cwd()
+signal.signal(signal.SIGINT, signal.default_int_handler)
+os.environ.setdefault("USAGE_TEST_PID", str(os.getpid()))
+cli.main()
+""")
+        record = executable.with_suffix(".pid")
+        for extra in ({}, {BASELINE_ENV: str(baseline)}):
+            with self.subTest(environment=extra):
+                record.unlink(missing_ok=True)
+                try:
+                    result = subprocess.run([sys.executable, launcher, "usage", "all", "--json"],
+                                            cwd=self.root, env=env | extra, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 130, result.stderr)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(record.read_text()), 0)
+                except BaseException:
+                    if record.exists():
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(int(record.read_text()), signal.SIGKILL)
+                    raise
+
     def test_explicit_usage_renews_the_selected_profile_before_fetching_quota(self):
         """A native refresh can replace the login, so only the revalidated token may reach the quota service."""
         for args in (["mcode"], ["mcode", "--json", "--no-cache"], [], ["all", "--json"]):
@@ -87,7 +142,7 @@ class MiniMaxUsageTests(unittest.TestCase):
             self.http.reset_mock()
             with (self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output,
                   mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["mcode"]})),
-                  mock.patch.object(subprocess, "run", side_effect=renew) as run):
+                  mock.patch.object(usage_process, "run", side_effect=renew) as run):
                 cli.usage_command(args)
                 run.assert_called_once()
                 self.assertNotIn("renewed", output.getvalue())
@@ -135,7 +190,7 @@ class MiniMaxUsageTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {BASELINE_ENV: str(baseline), "MINIMAX_PROFILE": "named",
                                           "MINIMAX_API_KEY": "named-fixture"}),
               mock.patch.object(runtime, "runtime_config_base", return_value=config),
-              mock.patch.object(subprocess, "run", side_effect=run),
+              mock.patch.object(usage_process, "run", side_effect=run),
               mock.patch.object(self.http, "side_effect", quota),
               contextlib.redirect_stdout(io.StringIO()) as output):
             cli.usage_command(["mcode", "--no-cache", "--json"])
@@ -146,7 +201,7 @@ class MiniMaxUsageTests(unittest.TestCase):
     def test_only_an_expired_consistent_login_can_start_native_renewal(self):
         """Redraws, reserve checks and signed-out profiles must never start an interactive sign-in."""
         directory = self.expired()
-        with (mock.patch.object(subprocess, "run") as run,
+        with (mock.patch.object(usage_process, "run") as run,
               mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["mcode"]}))):
             usage.usage_segments({})
             self.assertFalse(usage.usage_snapshot("mcode", no_cache=True)["fresh"])
@@ -165,7 +220,7 @@ class MiniMaxUsageTests(unittest.TestCase):
 
         for effect in (None, FileNotFoundError(), subprocess.TimeoutExpired("mcode", 10), switched):
             self.expired()
-            with self.subTest(effect=effect), mock.patch.object(subprocess, "run", side_effect=effect) as run:
+            with self.subTest(effect=effect), mock.patch.object(usage_process, "run", side_effect=effect) as run:
                 result = usage.usage_snapshot("mcode", allow_refresh=True)
                 self.assertFalse(result["fresh"])
                 self.assertTrue(result["error"])
@@ -177,13 +232,13 @@ class MiniMaxUsageTests(unittest.TestCase):
         for failure, advice in ((FileNotFoundError(), "desktop launcher's PATH"),
                                 (subprocess.TimeoutExpired("mcode", 10), "at least 15 seconds")):
             with (self.subTest(failure=failure), mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
-                  mock.patch.object(subprocess, "run", side_effect=failure) as run):
+                  mock.patch.object(usage_process, "run", side_effect=failure) as run):
                 self.expired()
                 result = usage.usage_snapshot("mcode", no_cache=True, allow_refresh=True)
                 self.assertFalse(result["fresh"])
                 self.assertIn(advice, result["error"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
-        with (mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()),
+        with (mock.patch.object(usage_process, "run", side_effect=FileNotFoundError()),
               contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
             cli.usage_command(["mcode"])
         self.assertEqual(stdout.getvalue().strip(), usage.PLACEHOLDER_USAGE)
@@ -205,7 +260,7 @@ class MiniMaxUsageTests(unittest.TestCase):
               mock.patch.object(statusline, "format_prompt", return_value="prompt")):
             for failure, advice in ((FileNotFoundError(), "desktop launcher's PATH"),
                                     (subprocess.TimeoutExpired("mcode", 10), "at least 15 seconds")):
-                with (self.subTest(failure=failure), mock.patch.object(subprocess, "run", side_effect=failure) as run,
+                with (self.subTest(failure=failure), mock.patch.object(usage_process, "run", side_effect=failure) as run,
                       contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
                     cli.usage_command(["--panel"])
                     self.assertEqual(out.getvalue().strip(), f"Codex fixture │ {usage.PLACEHOLDER_USAGE}")
@@ -227,7 +282,7 @@ class MiniMaxUsageTests(unittest.TestCase):
         from agent_box.config import Config
 
         with (mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
-              mock.patch.object(subprocess, "run", side_effect=AssertionError("started mcode"))):
+              mock.patch.object(usage_process, "run", side_effect=AssertionError("started mcode"))):
             self.assertTrue(usage.usage_snapshot("mcode")["fresh"])
             self.expired()
             with mock.patch.object(usage.time, "time", return_value=self.now / 1000 + 3700):
@@ -257,7 +312,7 @@ class MiniMaxUsageTests(unittest.TestCase):
               mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
               mock.patch.object(usage, "configured_usage_layout", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
-              mock.patch.object(subprocess, "run", side_effect=renew) as run,
+              mock.patch.object(usage_process, "run", side_effect=renew) as run,
               contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
             cli.usage_command(["--panel"])
             self.assertTrue(out.getvalue().startswith("Codex fixture │ 20/72 · "))

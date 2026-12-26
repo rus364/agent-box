@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from agent_box import agy, paths, runtime, statusline, usage, usage_refresh
+from agent_box import agy, paths, runtime, statusline, usage, usage_process, usage_refresh
 from agent_box.config import Config, save_config
 from agent_box.external_launch import BASELINE_ENV
 from run_suite import isolated_environment
@@ -225,7 +225,7 @@ class UsageRefreshTests(unittest.TestCase):
             mock.patch.object(runtime, "runtime_config_base", return_value=Config()),
             mock.patch.object(agy, "in_managed_workspace", return_value=False),
             mock.patch.object(agy, "executable", return_value="/fixture/agy"),
-            mock.patch.object(subprocess, "run", return_value=result) as run,
+            mock.patch.object(usage_process, "run", return_value=result) as run,
             mock.patch.object(time, "time", return_value=10_000) as clock,
         ):
             token = paths.agy_oauth_paths()[0]
