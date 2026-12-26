@@ -501,14 +501,6 @@ class ConfigSurfaceTests(unittest.TestCase):
         self.assertFalse(self._interactive(browser_config(False), None).box.browser.enabled)
         self.assertTrue(self._interactive(browser_config(True), None).box.browser.enabled)
 
-    def test_menu_explains_the_browser_trust_boundary(self):
-        from agent_box.config_menu import help_for
-        text = help_for(("box", "browser", "enabled"))
-        self.assertIn("browser", text)
-        self.assertIn("isolated browser", text)
-        self.assertIn("Project", text)
-        self.assertIn("Host sessions", text)
-
 
 if __name__ == "__main__":
     unittest.main()

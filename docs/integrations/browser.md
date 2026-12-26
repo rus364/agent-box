@@ -14,20 +14,23 @@ image is not rebuilt.
 ```bash
 agent-box codex
 agent-box --host claude
-agent-box --no-browser codex       # no browser for this launch
+agent-box --no-browser codex       # no isolated browser for this launch
 ```
 
 Your own MCP servers and configuration stay. A same-named server is kept and
 reported. If setup fails, the launcher says why and starts without a browser.
 
-For MiniMax and Antigravity (`~/.gemini/config/mcp_config.json`), agent-box adds a
-temporary entry to the profile's MCP file while a session runs and removes only unchanged entries. After an interrupted
-launch, `config apply`, uninstall or the next enabled launch cleans it up;
-`agent-box config check agy` reports conflicts. Close editors on the registry
-first. For Freehand enable the browser globally, run `agent-box config apply` on
-the host and check with `agent-box [--host] freehand mcp tools agent_box_browser`, or
-ask Freehand to run `freehand mcp tools agent_box_browser` from its Bash tool. Each new Freehand MCP process starts a fresh
-profile, so cookies do not survive between calls.
+MiniMax (`mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json`) share
+temporary entries across sessions. Each session gets only its granted tools.
+Close registry editors before launching. Cleanup removes only unchanged entries.
+After an interruption, use `config apply` or relaunch with browsing enabled.
+If ownership is unclear, inspect the reported record and registry.
+
+For Freehand, enable the browser globally and run `agent-box config apply` on the
+host. Check with `agent-box [--host] freehand mcp tools agent_box_browser`.
+From Freehand's Bash tool use `freehand mcp call agent_box_browser` with a listed
+tool and its arguments. Each MCP process starts a fresh profile. Project settings
+or `--no-browser` can withhold access despite the shared registration.
 
 ## What it can reach
 
@@ -43,8 +46,9 @@ its own sandbox, so the container is the boundary. Do not trust page content.
 Read-write project mounts let the browser change files. This is **not** your
 signed-in desktop browser; see [personal browser](#personal-desktop-browser).
 
-Automatically named files go to the session's output directory (under agent-box
-state). A file only in the box's `/tmp` is not visible: put uploads in the project
+Find automatically named files under `browser/<session>/output` in the workspace
+runtime or `runtime/host-browser-output/<workspace>/<session>` in host state.
+The browser cannot see the box's private `/tmp`. Put uploads in the project
 or a mount. Detaching keeps the browser; agent exit and `agent-box stop` end it. If
 `stop` reports a browser cleanup error, run it again.
 
@@ -54,10 +58,10 @@ or a mount. Detaching keeps the browser; agent exit and `agent-box stop` end it.
 missing image is fetched by the next enabled session online. Then ask the agent to
 open a local page and save a screenshot.
 
-- **No Podman:** set up local rootless Podman. `--host` needs it only when the
-  browser is enabled.
-- **Download fails:** retry online or use `--no-browser`.
-- **Host services:** the box needs an explicit [network](../networking.md) setting.
+- **No Podman:** both browsers need local rootless Podman, even with `--host`.
+- **Download fails:** retry online. Use `--no-browser` to skip the isolated
+  browser and `--no-personal-browser` to skip desktop access.
+- **Host loopback services:** choose a [network route](../networking.md).
 - **Broker unavailable:** restart the session; its log is next to the output
   directory (host Freehand: `runtime/host-sessions/<workspace>/browser/<session>/broker.log`).
 
@@ -75,9 +79,9 @@ It is off by default and `.agent-box.json` cannot enable it; use global or
 `--[no-]personal-browser` overrides it for one launch. Freehand gets only the isolated browser.
 
 **Browser** picks the preference (Auto prefers Chrome). **Profiles** lists profiles
-of both browsers with extension status: tick some or **All profiles**; with nothing
-ticked, the last-used profile. Saved names are like `chrome:Default` or
-`chromium:Profile 2`. No profile is copied or mounted.
+of both browsers with extension status. Tick some or **All profiles**. A bare
+directory name uses the preferred browser. An empty selection uses its last
+profile. No profile is copied or mounted.
 
 ```bash
 agent-box --personal-browser codex
@@ -129,14 +133,16 @@ agent-box config set --personal host.personal_browser.auto_connect=true   # or f
 **While it is on, any session with personal browser access can act in the chosen
 signed-in profiles without a click.** For each connection agent-box reads only this
 extension's token from the profile's storage on the host and never saves it; the
-browser receives it in the extension URL on its command line. If the token cannot
+browser receives it in the extension URL on its command line. The extension's
+management page may open to create the token. If the token cannot
 be read, the consent page opens with a 45-second deadline: approve it, check the
 extension is enabled and current, and repeat (wait a minute after rotating the
 token). Profiles whose directory cannot be resolved still ask.
 
-To revoke: turn the setting off, then disconnect clients in **Manage clients** or
-stop their sessions; **Rotate token** revokes old copies for new connections.
-Turning personal access off applies to future launches.
+To revoke access, disable personal browsing and **stop affected sessions**.
+Disabling auto-connect alone restores consent for new sessions. After a disconnect,
+a running session can reconnect on the next call using its original policy and
+the current token. **Rotate token** invalidates old copies for new connections.
 
 The host, not the box, talks to the browser: the box gets only a per-session MCP
 socket. Processes with access to your desktop account are not isolated from each

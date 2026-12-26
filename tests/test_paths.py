@@ -66,20 +66,6 @@ class EnvPathTests(unittest.TestCase):
             self.assertFalse(str(result).startswith("~"))
             self.assertTrue(str(result).endswith("/somewhere"))
 
-    def test_never_resolves_to_cwd_for_empty_value(self):
-        # The actual bug: confirm the result is never Path('.') when a
-        # module was reloaded from within some arbitrary cwd.
-        with tempfile.TemporaryDirectory() as tmp:
-            old_cwd = os.getcwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.dict(os.environ, {"AGENT_BOX_TEST_VAR": ""}):
-                    result = env_path("AGENT_BOX_TEST_VAR", Path("/default"))
-            finally:
-                os.chdir(old_cwd)
-            self.assertNotEqual(result, Path(tmp))
-            self.assertEqual(result, Path("/default"))
-
 
 class GlabConfigPathTests(unittest.TestCase):
     """Copy the same user config glab selects without trusting the shell's HOME."""

@@ -15,25 +15,31 @@ The box sees:
 - that root at the same absolute path as on the host;
 - `--mount` paths;
 - a linked worktree's common Git directory, writable unless one of those mounts covers it;
-- `~/.claude`, `~/.codex` and the shared `~/.agents` tree;
+- writable `~/.claude`, its existing default `~/.claude.json` and `~/.codex`
+  (a real `~/.codex/packages` directory is read-only unless your
+  workspace or a mount makes it, or a part of it, writable), plus the shared
+  [`~/.agents` tree](integrations/skills.md) and its symlink targets;
 - your host MiniMax and Antigravity logins, with their conversations and settings
   kept separately per workspace;
 - what the integrations you enabled expose.
 
-Git identity and provider transport settings are forwarded by default; every
-other credential and optional capability starts off. The
-[integration pages](integrations/README.md) say what each one exposes.
+Git identity and provider transport settings are forwarded by default. Check the
+[integration defaults](integrations/README.md) before sharing a box.
 
 ### Freehand home
 
-A [Freehand launch](usage.md#freehand) or `--freehand-state shell` gives a new
-box read/write access to the host's `~/.freehand`: ChatGPT sign-in, saved API
-keys, conversations and configuration. Every process in the box can read and
-change them, and hooks edited in the box run later on the host. Share this
-account only with trusted projects. Freehand itself provides no sandbox.
+A [Freehand launch](usage.md#freehand) beyond help or version, or
+`--freehand-state shell`, gives a new box read/write access to the host's
+`~/.freehand`. This includes ChatGPT sign-in, saved API keys, conversations
+and configuration. Every process in the box can read and change them. Hooks
+edited in the box run later on the host. Share this account only with trusted
+projects. Freehand itself provides no sandbox.
 
 ### Paths that are refused
 
+- Keep mounts clear of `/var/lib/agent-box/launch-env`, reserved for this box's
+  session settings. Leave private state directories in place. Symlinks to other
+  profiles can block launches.
 - Workspace, extra and browser mounts cannot overlap the Freehand home, even
   before it exists. Keep it outside the project and use a real directory.
 - Workspace and browser mounts cannot include Herdr Core, private host recovery

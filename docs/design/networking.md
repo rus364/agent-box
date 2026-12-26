@@ -1,11 +1,7 @@
 # Networking design
 
-Why the [workspace networking](../networking.md) interface looks as it does
-(task [#48](https://github.com/rus364/agent-box/issues/48), implemented in
-[#50](https://github.com/rus364/agent-box/issues/50)). Users asked for both traffic
-directions, loopback by default, explicit control of LAN exposure and explicit
-reauthorization of temporary access. Settings name a service and its destination
-so nobody needs pasta options.
+[Workspace networking](../networking.md) names each service and its destination
+so users can choose the direction and scope without knowing pasta options.
 
 The host, the box, the k3s sidecar, cluster pods and nested containers usually have
 separate network namespaces, so a port number alone does not name a route.
@@ -33,17 +29,10 @@ separate network namespaces, so a port number alone does not name a route.
 - A running box never changes its network. A join checks Podman's actual mode and
   bindings, not only the saved policy, and never widens access silently: temporary
   host access must be requested again. Running sessions are never interrupted.
-- Host mode still is a container, but shares localhost and ports, so loopback
-  defaults do not protect applications that listen on `0.0.0.0`; the UI says so.
-  It rejects publications and forwards rather than ignoring them. The k3s sidecar
-  never uses host mode; a host-mode box reaches its API directly.
+- `--network=host` shares localhost and ports, so loopback defaults cannot protect
+  applications listening on `0.0.0.0`. It rejects box publications and forwards.
+  The k3s sidecar keeps its own network so its publications still work.
 - Port conflicts are checked up front, but the actual bind is authoritative. An
   existing listener is never killed and a requested port never changed.
-- Messages name the destination, address, protocol, port and the address the
-  application must listen on, and separate a busy port from a missing application.
-
-## Limits of validation
-
-The design was checked on one Linux host with rootless Podman and pasta. A second
-computer on the LAN, firewalls, remote Podman, VPNs, proxies and other backends or
-platforms were not tested.
+- A successful bind cannot prove an application is listening. Messages show
+  both endpoints and the required listener so users can diagnose each side.

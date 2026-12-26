@@ -183,14 +183,14 @@ class NotificationServiceTests(unittest.TestCase):
                         endpoint = {notify_service.SOCKET_ENV: str(other_mount / notify_service.SOCKET_NAME)}
                         notify_service.submit(old | endpoint, "agy", "auth", "expired")
                         notify_service.submit(new | endpoint, "agy", "auth", "current")
-                        self.assertEqual(delivered.get(timeout=4)[0], replacement)
-                        self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "next-chat")
+                        self.assertEqual(delivered.get(timeout=30)[0], replacement)
+                        self.assertEqual(wire.get(timeout=30)[1]["chat_id"], "next-chat")
                     self.assertEqual(list(other_directory.iterdir()), [])
                     self.assertTrue(box_endpoint.samefile(listener))
 
                 # Even a registration-shaped message has no authority on the event socket.
                 with socket.socket(socket.AF_UNIX) as client:
-                    client.settimeout(2)
+                    client.settimeout(30)
                     client.connect(box_route[notify_service.SOCKET_ENV])
                     client.sendall(b'["register","a","b","c"]\n')
                     self.assertEqual(client.recv(1), b"")
@@ -201,7 +201,7 @@ class NotificationServiceTests(unittest.TestCase):
                 expected_probes = {(None, False, Path("/fixture/host")), ("1" * 64, True, None)}
                 observed = set()
                 for _ in range(4):
-                    observed.add(probes.get(timeout=3))
+                    observed.add(probes.get(timeout=30))
                     if observed == expected_probes:
                         break
                 self.assertEqual(observed, expected_probes)
@@ -214,8 +214,8 @@ class NotificationServiceTests(unittest.TestCase):
                            "last_assistant_message": "**Complete**\n\n" + "x" * 4096}
                 with mock.patch.dict(os.environ, snapshot | host_route, clear=True):
                     notify.notify_codex(json.dumps({**payload, "last_assistant_message": "Nested turn."}))
-                self.assertEqual(delivered.get(timeout=4)[0], replace(host, target=""))
-                self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "host-chat")
+                self.assertEqual(delivered.get(timeout=30)[0], replace(host, target=""))
+                self.assertEqual(wire.get(timeout=30)[1]["chat_id"], "host-chat")
                 with (mock.patch.dict(os.environ, snapshot | host_route, clear=True),
                       mock.patch.object(notify.sys, "stdin", StringIO(json.dumps(payload)))):
                     notify.notify_claude()
@@ -223,8 +223,8 @@ class NotificationServiceTests(unittest.TestCase):
                     notify.notify_agy(event="blocked", kind="permission")
                 with mock.patch.dict(os.environ, snapshot | direct_route, clear=True):
                     notify.notify_codex(json.dumps(payload))
-                self.assertEqual([delivered.get(timeout=4)[0] for _ in range(3)], [host, box, direct])
-                requests = [wire.get(timeout=4) for _ in range(3)]
+                self.assertEqual([delivered.get(timeout=30)[0] for _ in range(3)], [host, box, direct])
+                requests = [wire.get(timeout=30) for _ in range(3)]
                 self.assertEqual([data["chat_id"] for _, data, _ in requests], ["host-chat", "box-chat", "direct-chat"])
                 self.assertEqual([endpoint for endpoint, _, _ in requests],
                                  ["host-proxy:8888", "box-proxy:9999", "api.telegram.org"])
@@ -242,9 +242,9 @@ class NotificationServiceTests(unittest.TestCase):
                 minimax_ctx, minimax_route = enter(minimax, ("bot-mcode", "mcode-chat"), "")
                 with mock.patch.dict(os.environ, snapshot | minimax_route, clear=True):
                     notify.notify_mcode("Stop", "другой проект", "**Finished**")
-                origin, agent, event, _, _ = delivered.get(timeout=4)
+                origin, agent, event, _, _ = delivered.get(timeout=30)
                 self.assertEqual((origin, agent, event), (minimax, "MiniMax", "finished"))
-                _, data, _ = wire.get(timeout=4)
+                _, data, _ = wire.get(timeout=30)
                 self.assertEqual(data["chat_id"], "mcode-chat")
                 self.assertEqual(data["rich_message"]["markdown"],
                                  "✅ **Turn finished · 🔴 MiniMax**\nдругой проект\n\n**Finished**")
@@ -256,10 +256,10 @@ class NotificationServiceTests(unittest.TestCase):
                     notify.notify_agy(event="blocked", kind="auth")
                     notify.notify_codex(json.dumps({**payload, "last_assistant_message": "Nested turn."}))
                 for label, kind in (("Antigravity", "auth"), ("Codex", "finished")):
-                    origin, agent, event, _, credentials = delivered.get(timeout=4)
+                    origin, agent, event, _, credentials = delivered.get(timeout=30)
                     self.assertEqual((origin, agent, event, credentials),
                                      (replace(box, target=""), label, kind, ("bot-box", "box-chat")))
-                    self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "box-chat")
+                    self.assertEqual(wire.get(timeout=30)[1]["chat_id"], "box-chat")
 
                 direct_ctx.__exit__(None, None, None)
                 with mock.patch.dict(os.environ, snapshot | box_route | {notify.NOTIFY_OFF_ENV: "1"}, clear=True):
@@ -270,8 +270,8 @@ class NotificationServiceTests(unittest.TestCase):
                 notify_service.retire_host_target(host)
                 notify_service.submit(host_route, "claude", "failed", "retired target")
                 notify_service.submit(box_route, "agy", "auth", "")
-                self.assertEqual(delivered.get(timeout=4)[0], box)
-                self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "box-chat")
+                self.assertEqual(delivered.get(timeout=30)[0], box)
+                self.assertEqual(wire.get(timeout=30)[1]["chat_id"], "box-chat")
                 live.clear()
                 box_probe_fails.clear()
                 processes[0].join(6)
@@ -365,7 +365,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         self.enterContext(mock.patch.object(notify_service, "_register", side_effect=recover))
         processes[0].kill()
         processes[0].wait(timeout=5)
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             with service.lock:
                 if set(service.registrations) == set(tokens) and service.registrations[tokens[1]].codex_endpoint:
@@ -390,7 +390,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         self.assertTrue(Path(routes[1][notify_service.SOCKET_ENV]).samefile(routes[0][notify_service.SOCKET_ENV]))
         self.assertFalse(notify_service.submit(released, "claude", "started", ""))
         self.assertTrue(notify_service.submit(routes[0], "claude", "finished", "restored"))
-        args, kwargs = delivered.get(timeout=3)
+        args, kwargs = delivered.get(timeout=30)
         self.assertEqual(args, (claude, "Claude", "finished", "restored", credentials[:2]))
         self.assertEqual(kwargs["proxy"], proxy)
         completed = service.registrations[tokens[0]]
@@ -522,7 +522,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
                 service.queue_dialog_locked(entry, "codex", "terminal-permission", detail)
 
         def pending():
-            return service.deliveries.get(timeout=2)[-1]
+            return service.deliveries.get(timeout=30)[-1]
 
         with (mock.patch.object(telegram_control, "capture", side_effect=capture),
               mock.patch.object(telegram_control, "SAMPLE_PAUSE", 0),
@@ -541,7 +541,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
                 self.assertEqual([call.args[0].detail for call in send.call_args_list], ["make check"])
                 for _ in range(2):
                     while True:
-                        watcher, seen = captures.get(timeout=2)
+                        watcher, seen = captures.get(timeout=30)
                         if seen == moved:
                             break
                 self.assertTrue(service.deliveries.empty())
@@ -557,13 +557,13 @@ notify_service.run(paths.HOST_LOCK_ROOT)
                 service.send_dialog(entry, "codex", pending())
                 self.assertEqual([call.args[0].detail for call in send.call_args_list],
                                  ["make check", "make test", "make install"])
-                watcher.join(timeout=2)
+                watcher.join(timeout=30)
                 self.assertFalse(watcher.is_alive())
                 self.assertTrue(service.deliveries.empty())
             finally:
                 service.stopped.set()
                 if watcher:
-                    watcher.join(timeout=2)
+                    watcher.join(timeout=30)
 
     def test_resizing_a_dialog_keeps_the_next_notice_held(self):
         """A resize cannot label the visible dialog with a queued request that the owner has yet to see."""

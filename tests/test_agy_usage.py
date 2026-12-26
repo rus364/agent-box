@@ -476,7 +476,7 @@ class AgyUsageTests(unittest.TestCase):
                             contents = path.read_text()
                             rendered = json.loads(contents)
                             self.assertNotIn("env", rendered["box"])
-                            self.assertEqual(rendered["env_forward"], [forwarded, gemini])
+                            self.assertCountEqual(rendered["env_forward"], [forwarded, *saved.box.env.set])
                             for value in (*saved.box.env.set.values(), expected, "fixture-forwarded"):
                                 self.assertNotIn(value, contents)
                             loaded = runtime.runtime_config_base()

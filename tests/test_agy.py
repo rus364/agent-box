@@ -976,7 +976,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             rendered = snapshot.read_text()
             payload = json.loads(rendered)
             self.assertNotIn("env", payload["box"])
-            self.assertEqual(payload["env_forward"], ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+            self.assertEqual(payload["env_forward"], ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "SECRET_VAR"])
             self.assertNotIn("secret-val", rendered)
             self.assertNotIn(variables["ANTHROPIC_API_KEY"], rendered)
 
@@ -991,7 +991,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(env["GEMINI_API_KEY"], variables["GEMINI_API_KEY"])
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
             nested = json.loads(Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
-            self.assertEqual(nested["env_forward"], ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+            self.assertEqual(nested["env_forward"], payload["env_forward"])
             with mock.patch.dict(os.environ, {"AGENT_BOX_ENV_GEMINI_API_KEY": "override"}):
                 self.assertEqual(runtime.host_main("agy", args), 0)
                 self.assertEqual(call.call_args.kwargs["env"]["GEMINI_API_KEY"], "override")

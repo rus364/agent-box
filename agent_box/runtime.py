@@ -1279,10 +1279,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     network = config.box.network.to_dict()
     isolated_network = container and config.box.network.mode != "host"
     private_paths = session_private_paths(config) if policy else []
-    # Nested Antigravity needs grant names without restoring host environment settings.
+    # Nested agents need the grant names. The values stay in the session environment.
     env_forward = [*getattr(config, "_env_forward", ()), *config.box.env.forward]
-    if config.box.env.set.get(AGY_API_KEY_ENV):
-        env_forward.append(AGY_API_KEY_ENV)
+    env_forward.extend(name for name, value in config.box.env.set.items() if value)
     config = getattr(config, "_project_base", config)
     directory = TRACKER_RUNTIME_DIR if directory is None else directory
     if not policy and not (config.tracker.enabled or config.workflow.enabled):

@@ -62,8 +62,9 @@ so an unknown word is refused as a command instead of becoming a prompt. Launch 
 SPEC is {SPEC}, for example claude:opus:high or agy@lab:gemini-test:low.
 Antigravity workflow roles always run managed and need CLI 1.5.30 or newer.
 Host MiniMax and Antigravity logins are forwarded into every new box while
-keeping databases, sessions and settings per workspace. Gemini API-key billing
-in a box still needs --env GEMINI_API_KEY.
+keeping databases, sessions and settings per workspace.
+For Gemini API-key billing in a box, use --env GEMINI_API_KEY or grant the key
+in box.env.forward or box.env.set.
 
 {help_text()}
 
@@ -125,7 +126,7 @@ Environment:
   AGENT_BOX_CONFIG_DIR      Instead of ~/.config/agent-box
   AGENT_BOX_STATE_DIR       Instead of ~/.local/share/agent-box
   AGENT_BOX_AGENTS_DIR      Instead of ~/.agents
-  AGENT_BOX_STATUSLINE=0    Leave native status lines alone when applying
+  AGENT_BOX_STATUSLINE=0    Leave the Claude and Antigravity status lines alone when applying
 
 Examples:
   agent-box

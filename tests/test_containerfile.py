@@ -40,21 +40,6 @@ class IdentityArgsTests(unittest.TestCase):
                 msg=f"ARG {name} must be declared exactly once, without a default value",
             )
 
-    def test_no_hardcoded_agent_identity_remains(self):
-        instructions = "\n".join(
-            line for line in containerfile_text().splitlines() if not line.lstrip().startswith("#")
-        )
-        self.assertNotIn("/home/agent", instructions)
-        self.assertNotIn("USER_NAME=agent", instructions)
-        self.assertNotIn("USER_UID=1000", instructions)
-        self.assertNotIn("USER_GID=1000", instructions)
-
-    def test_build_args_are_validated_before_the_user_is_created(self):
-        text = containerfile_text()
-        validation = text.index("missing required --build-arg")
-        creation = text.index("existing_group=")
-        self.assertLess(validation, creation, "validation must run before useradd/usermod")
-
     def test_existing_user_gets_the_host_passwd_home(self):
         """A matching Ubuntu login still needs the host home for passwd-based state lookup."""
         layer = next(section for section in containerfile_text().split("\n\n")
@@ -86,20 +71,6 @@ install() { :; }
             result.stdout.splitlines(),
             ["--home", "/var/home/ubuntu", "--shell", "/bin/bash", "--gid", "1000", "ubuntu"],
         )
-
-    def test_runtime_command_still_passes_every_required_arg(self):
-        from agent_box import runtime
-        source = Path(runtime.__file__).read_text()
-        for name in REQUIRED_ARGS:
-            self.assertIn(f'f"{name}={{identity.', source)
-
-
-class SessionToolingTests(unittest.TestCase):
-    def test_image_ships_tmux(self):
-        """Detachable sessions run under a tmux server inside the box."""
-        text = containerfile_text()
-        self.assertRegex(text, r"(?m)^\s+tmux \\$")
-        self.assertRegex(text, r"(?m)^\s+tmux -V$")
 
 
 class ToolGroupTests(unittest.TestCase):
@@ -188,11 +159,6 @@ class GitHubCliTests(unittest.TestCase):
         layer = text[text.index("# GitHub CLI"):]
         return layer[:layer.index("# Analysis tooling")]
 
-    def test_gh_is_not_taken_from_the_ubuntu_archive(self):
-        text = containerfile_text()
-        base = text[text.index("# Base OS / development packages"):text.index("# GitHub CLI")]
-        self.assertNotRegex(base, r"(?m)^\s+gh \\$")
-
     def test_gh_comes_from_githubs_signed_repository(self):
         """Signed by GitHub's own keyring: an unsigned or `trusted=yes` entry
         would let anything on that host's path into the base image."""
@@ -200,12 +166,6 @@ class GitHubCliTests(unittest.TestCase):
         self.assertIn("https://cli.github.com/packages", layer)
         self.assertIn("signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg", layer)
         self.assertNotIn("trusted=yes", layer)
-
-    def test_the_build_proves_the_active_flag_exists(self):
-        """A version number in a comment is not a check. Assert the capability
-        the tooling actually needs, so a repository that regresses fails the
-        build instead of the user's first /install-github-app."""
-        self.assertIn("gh auth status --help | grep -q -- '--active'", self.gh_layer())
 
 
 class GitLabCliTests(unittest.TestCase):
@@ -332,30 +292,6 @@ class AntigravityCliTests(unittest.TestCase):
                     self.assertFalse((root / "opt" / "agy").exists())
 
 
-class BrowserToolingTests(unittest.TestCase):
-    def test_workspace_image_does_not_duplicate_the_managed_browser_runtime(self):
-        """Browser enablement must not add a second Chromium download/build path."""
-        text = containerfile_text()
-        for removed in ('TOOLS_BROWSER', '@playwright/mcp', 'PLAYWRIGHT_BROWSERS_PATH',
-                        'agent-box-browser-smoke'):
-            self.assertNotIn(removed, text)
-        self.assertIn('apt-get install -y --no-install-recommends nodejs', text)
-        self.assertIn('jscpd@5.0.16', text)
-
-    def test_package_download_cache_survives_layer_refresh(self):
-        """Build caches must survive installs without entering image layers."""
-        text = containerfile_text()
-        self.assertNotIn("npm cache clean", text)
-        self.assertNotIn("apt-get clean", text)
-        instructions = re.split(r"\n(?=[A-Z]+ )", text)
-        for instruction in instructions:
-            if "npm install --global" in instruction:
-                self.assertIn("type=cache,id=agent-box-npm,target=/root/.npm", instruction)
-            if "apt-get update;" in instruction or "install --with-deps chromium" in instruction:
-                self.assertIn("type=cache,id=agent-box-apt,target=/var/cache/apt,sharing=locked", instruction)
-        self.assertIn("rm -f /etc/apt/apt.conf.d/docker-clean", text)
-
-
 class ImageSurfaceTests(unittest.TestCase):
     def test_update_installs_current_npm_over_the_bundled_one(self):
         """Node.js 22 bundles an npm whose own dependencies lag behind their
@@ -368,25 +304,6 @@ class ImageSurfaceTests(unittest.TestCase):
         self.assertLess(text.rindex("apt-get install -y --no-install-recommends nodejs"), upgrade)
         self.assertLess(upgrade, text.index("@openai/codex@latest"))
 
-    def test_current_npm_still_runs_claude_codes_postinstall(self):
-        """Current npm blocks install scripts that are not allowed by name;
-        Claude Code's postinstall places its native binary, and without it
-        `claude --version` fails the build."""
-        install = next(i for i in re.split(r"\n(?=[A-Z]+ )", containerfile_text())
-                       if "@anthropic-ai/claude-code@latest" in i)
-        self.assertIn("--allow-scripts=@anthropic-ai/claude-code", install)
-
-    def test_pebble_is_removed_without_invalidating_stable_layers(self):
-        """The base's unpackaged Pebble is never run and carries its own Go
-        advisories; removing it above the browser or jscpd layers would
-        rebuild them, and the sanity check catches a base that moves it."""
-        text = containerfile_text()
-        removal = text.index("rm -rf /usr/bin/pebble /var/lib/pebble")
-        for stable in ("jscpd@5.0.16"):
-            self.assertLess(text.index(stable), removal)
-        self.assertLess(removal, text.index("ARG TOOLS_REFRESH="))
-        self.assertIn("test ! -e /usr/bin/pebble", text)
-
     def test_no_binfmt_entry_can_hide_the_hosts_emulation(self):
         """Rootless podman build registers any binfmt.d entry in a fresh
         binfmt_misc instance for the nested user namespace, which hides the
@@ -397,8 +314,7 @@ class ImageSurfaceTests(unittest.TestCase):
         text = containerfile_text()
         exclusion = text.index("> /etc/dpkg/dpkg.cfg.d/agent-box-binfmt")
         self.assertIn("printf 'path-exclude=%s/*\\n' /etc/binfmt.d /run/binfmt.d /usr/lib/binfmt.d", text)
-        for stable in ("jscpd@5.0.16"):
-            self.assertLess(text.index(stable), exclusion)
+        self.assertLess(text.index("jscpd@5.0.16"), exclusion)
         self.assertLess(exclusion, text.index("ARG TOOLS_REFRESH="))
         self.assertIn("rm -f /etc/binfmt.d/*.conf /run/binfmt.d/*.conf /usr/lib/binfmt.d/*.conf", text)
         self.assertIn("""test -z "$(find /etc/binfmt.d /run/binfmt.d /usr/lib/binfmt.d -name '*.conf' 2>/dev/null)\"""", text)

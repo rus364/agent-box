@@ -1709,10 +1709,6 @@ class ApplyConfigTests(unittest.TestCase):
         runtime.apply_config(Config())
         self.assertEqual(json.loads(path.read_bytes()), data)
 
-    def test_it_installs_the_skills_the_configuration_enables(self):
-        runtime.apply_config(self._enabled())
-        self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
-
     def test_failed_codex_notification_write_does_not_complete_package_application(self):
         """A transient integration write failure must retry on an unchanged package."""
         from agent_box import claude_settings

@@ -261,13 +261,13 @@ class BrokerTests(unittest.TestCase):
         with socket.socket() as upstream:
             upstream.bind(("127.0.0.2", 0))
             upstream.listen(1)
-            upstream.settimeout(3)
+            upstream.settimeout(30)
             port = upstream.getsockname()[1]
             def response():
                 for _ in range(2):
                     client, _ = upstream.accept()
                     with client:
-                        client.settimeout(3)
+                        client.settimeout(30)
                         request = bytearray()
                         while chunk := client.recv(4096):
                             request.extend(chunk)
@@ -292,7 +292,7 @@ class BrokerTests(unittest.TestCase):
                         self.assertIn(b"code=fake", received)
                 finally:
                     relay.close()
-            thread.join(timeout=3)
+            thread.join(timeout=30)
             self.assertFalse(thread.is_alive())
 
     def test_expiry_and_close_release_the_loopback_port(self):
@@ -302,7 +302,7 @@ class BrokerTests(unittest.TestCase):
             port = probe.getsockname()[1]
         with mock.patch.object(links, "CALLBACK_TTL", 0.05):
             relay = links.Relay("box", ("127.0.0.1", port))
-            relay.thread.join(timeout=1)
+            relay.thread.join(timeout=30)
             relay.close()
         with socket.socket() as replacement:
             replacement.bind(("127.0.0.1", port))

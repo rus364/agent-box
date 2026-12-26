@@ -29,8 +29,9 @@ volumes and third-party data are never converted by a package change.
 ## Stored formats
 
 Schema numbers describe representations, not product maturity, and are separate
-from package versions. Global configuration is `version: 4`, project configuration
-`version: 2`, and other stored records carry their own `format_version`.
+from package versions. Global, project and personal settings use `version` 4, 2
+and 1 respectively. Global proposals and workspace creation policies use
+`format_version: 2`. An omitted version means schema 1.
 
 agent-box refuses all earlier global formats. Move the old `config.json` out of its
 active path, keep it as a private backup and run `agent-box config` to recreate
@@ -38,7 +39,8 @@ your settings. Changing only the version number leaves the old format in place.
 
 Unreadable or unsupported records are refused without overwrite. A workspace
 policy or cluster ownership record that cannot be read never authorizes cleanup.
-User-edited and unowned skills, hooks and settings are kept.
+User-edited and unowned skills, hooks and settings are kept. A later save can
+remove abandoned `.agent-box.tmp.*` files over a day old in the same directory.
 
 ## Writing a migration
 

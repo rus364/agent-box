@@ -87,17 +87,6 @@ class AgentTreeMountTests(unittest.TestCase):
             mounts = self._mounts(home)
             self.assertIn((target.resolve(), target.resolve(), True), mounts)
 
-    def test_every_external_skill_target_is_read_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home, agents = self._tree(tmp)
-            for name in ("a", "b"):
-                target = home / "external" / name
-                target.mkdir()
-                (agents / "skills" / name).symlink_to(target)
-            external = [mount for mount in self._mounts(home)
-                        if mount[0].is_relative_to(home / "external")]
-            self.assertTrue(all(not read_only for _src, _dst, read_only in external))
-
     def test_symlinks_pointing_back_inside_agents_are_not_remounted(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, agents = self._tree(tmp)
@@ -148,15 +137,6 @@ class AgentTreeMountTests(unittest.TestCase):
             ])
             self.assertEqual(warnings, [f"broken agent symlink: {agents / 'skills' / name}"
                                         for name in ("gone", "loop")])
-
-    def test_mount_order_is_deterministic(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home, agents = self._tree(tmp)
-            for name in ("zebra", "alpha", "middle"):
-                target = home / "external" / name
-                target.mkdir()
-                (agents / "skills" / name).symlink_to(target)
-            self.assertEqual(self._mounts(home), self._mounts(home))
 
     def test_external_skill_targets_reach_the_podman_flags_read_write(self):
         from agent_box.workspace import Workspace

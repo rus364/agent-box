@@ -811,13 +811,20 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             self.assertIn("inside the workspace box", notices.getvalue())
             self.assertNotIn("caller's permissions", notices.getvalue())
 
-    def test_nested_launch_keeps_only_forwarded_provider_keys(self):
-        """A key a shell box inherited would silently pick Freehand's billing source."""
+    def test_nested_launch_keeps_only_granted_provider_keys(self):
+        """A shell's assigned and forwarded keys grant billing access. Other inherited keys must not."""
         self.config._freehand_state_mounted = True
         self.config.box.env.forward = ["OPENAI_API_KEY"]
+        self.config.box.env.set = {"DEEPSEEK_API_KEY": "fixture-assigned-key", "ANTHROPIC_AUTH_TOKEN": ""}
+        flags, shell = runtime.invocation_env(self.config, "shell")
+        self.assertIn("DEEPSEEK_API_KEY", flags)
+        snapshot = runtime.session_runtime(self.config, runtime_state=runtime.workspace_runtime_state(self.workspace))
+        self.assertNotIn("fixture-assigned-key", snapshot.read_text())
         mounted = f"5 1 1:2 / {self.home} rw - ext4 /dev/fixture rw\n".encode()
-        with (mock.patch.dict(os.environ, ANTHROPIC_API_KEY="inherited", ANTHROPIC_AUTH_TOKEN="inherited",
-                              OPENAI_API_KEY="granted"),
+        with (mock.patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(snapshot),
+                              ANTHROPIC_API_KEY="inherited", ANTHROPIC_AUTH_TOKEN="inherited",
+                              OPENAI_API_KEY="granted", DEEPSEEK_API_KEY=shell["DEEPSEEK_API_KEY"]),
+              mock.patch.object(runtime, "launch_config", return_value=runtime.runtime_config_base()),
               mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
               mock.patch.object(image_build, "probe_cli", return_value=(b"0.1.6", 0, {})),
@@ -829,6 +836,7 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         self.assertNotIn("ANTHROPIC_API_KEY", env)
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
         self.assertEqual(env["OPENAI_API_KEY"], "granted")
+        self.assertEqual(env["DEEPSEEK_API_KEY"], "fixture-assigned-key")
 
     def test_literal_provider_keys_travel_by_name_not_in_podman_argv(self):
         """A value in argv is readable from /proc by any local process."""

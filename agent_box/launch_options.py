@@ -76,7 +76,8 @@ OPTIONS = (
     Option("personal-browser", ACCESS, "Connect to the desktop browser through its Playwright extension", form="pair"),
     Option("personal-browser-profile", ACCESS, "Desktop browser profiles for this launch, such as chrome:Default,Profile 2, all or last (last used); does not enable access", "PROFILES"),
     Option("browser", ACCESS, "Do not start the agent browser MCP server", form="negated"),
-    Option("remote-control", ACCESS, "Claude, Codex and Antigravity Remote Control; with it on, Telegram cannot send text to Claude or Antigravity", form="pair"),
+    Option("remote-control", ACCESS, "Claude, Codex or agy. Turn off for Telegram follow-ups to Claude or agy",
+           form="pair"),
     Option("notify", ACCESS, "Telegram notifications; turning them on needs them set up in agent-box config",
            form="pair"),
 )

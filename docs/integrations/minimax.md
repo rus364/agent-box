@@ -20,22 +20,25 @@ to return to a session.
 
 `agent-box config check mcode` reports conflicting browser names, disabled or
 malformed hooks and a custom skills directory, without reading credentials.
-Select a profile with `MINIMAX_PROFILE`; `MINIMAX_DATA_DIR` wins over it. To check a
-workspace profile run it inside that box's shell.
+Select a profile with `MINIMAX_PROFILE`. `MINIMAX_DATA_DIR` wins. Checks and
+`usage mcode` use saved assignments. Override a saved directory with
+`AGENT_BOX_ENV_MINIMAX_DATA_DIR`. Check workspace profiles in the box's shell.
 
 - MiniMax allows 64 handlers and 256 KiB per hook file, and an existing `hooks.json`
-  runs events only with `"enabled": true`. agent-box leaves a disabled file disabled.
+  needs `"enabled": true`. Review other handlers before enabling it. The check
+  allows for all four agent-box events.
 - Close editors on `hooks.json` and `mcp.json` before starting or closing sessions.
   Hidden `.agent-box-*.pending` links and `.agent-box-retire-*` directories mark
   edits waiting for cleanup; look there if an edit seems lost. Your settings, edited
   entries and running sessions are preserved.
-- Custom directories are cleaned when selected in the shell running
-  `agent-box config apply`.
+- After interruption, relaunch or run `agent-box config apply`. It checks native
+  and workspace profiles in this state directory. Select any custom directory
+  in that shell. Symlinked workspace profiles are skipped.
 - Keep accounts out of agent-box's credential stores (rendered Git, GitHub CLI,
   GitLab CLI, registry, kubeconfig, cloud and tracker copies): login and launches
-  refuse them, and `stop`, `workspaces rm` or purge can delete an account left in a
-  snapshot. Uninstall and purge report edited scouts and recovery notes: move them
-  out of agent-box state before retrying.
+  refuse them. Workspace removal and purge can delete an account left there.
+  Close sessions and move accounts, edited scouts and recovery notes outside
+  agent-box state before retrying cleanup.
 - Use separate data directories for simultaneous host and box sessions, see
   [one account in both modes](../usage.md#one-minimax-account-in-both-modes).
   Private workspace profiles must be real directories, and do not move a profile
@@ -56,43 +59,45 @@ Requirements: `mcode --version` prints a plain `MAJOR.MINOR.PATCH` of 0.8.8 or
 newer. For a box, run `agent-box build`, stop and relaunch; for the host, update
 `@minimax-ai/code`. Sign in with `mcode login`; `agent-box usage mcode` renews an
 expired file login. For API key billing set `minimaxModelSource: minimax_api_key`
-and `minimax_api.apiKey`; `MAVIS_REGION` or the profile sets the region. Only Token
-Plan billing counts for the [subscription reserve](workflow.md#models-and-routing).
-An older box without the profile mount needs a relaunch.
+and a string `minimax_api.apiKey` in JSON or YAML (quote inline references,
+e.g. `minimax_api: {apiKey: "${TEAM_KEY}"}`). `MAVIS_REGION` or the profile sets
+the region. Roles never copy refresh tokens. Only Token Plan billing counts
+for the [subscription reserve](workflow.md#models-and-routing).
 
 Each role runs in a fresh profile without your MCP servers, hooks or the project's.
-Without `--write-path` a worker has ordinary file and command tools in the checkout,
-with your real home and tool environment; child agents, skills, web, MCP, advisor
-and goal tools are denied. With `--write-path`, and for scouts, reviewers and sync,
-it gets only scoped file tools: it reads project text and review evidence, edits only
-granted paths (`.` for all; end a new directory with `/`), cannot run project
-commands and cannot reach Git metadata, credential paths or `.agent-box.json`. Only
-sync may update the bound task's description and comments. If another writer
+Without `--write-path` a worker runs `exec --permission full` in the checkout
+with your real home and tool environment. Child agents, skills, web, MCP, advisor
+and goal tools are denied. Restricted workers, scouts, reviewers and sync use
+[scoped tools](workflow.md#roles) without project commands. These exclude Git
+metadata and known credentials. Restricted workers cannot edit `.agent-box.json` or
+replace setuid, setgid or capability-bearing files. Use `executable: true`
+on save for owner execution. Reviewers and sync read recorded commits. Only
+sync may update descriptions and append journal comments. If another writer
 interferes, check for `.agent-box-move-*`, `.agent-box-edit-*` and
 `.agent-box-retire-*` files before retrying. Keep unrelated secrets out of the
 checkout and review inputs.
 
-The runner checks exit status, model, tool calls and answer before accepting it; a
-reviewer must give a verdict. A failed run moves to the next
-candidate by the [shared rules](workflow.md#models-and-routing).
+A confirmed built-in tool refusal can leave an answer usable. An executed
+or unfinished forbidden call invalidates it. Invalid profile selection stops
+routing. See [fallback rules](workflow.md#models-and-routing).
 
 ## Native scout
 
 A MiniMax coordinator can run a read-only scout inside its own session. Set
 `workflow.scout.models` to a built-in model with an explicit effort, such as
 `mcode:minimax/MiniMax-M4:low`, run the coordinator with the same model and effort,
-native tool calls and advisor off, then ask `agent-box workflow inspect TASK` for the
-route:
+native tool calls and advisor off. For example, substitute your task ID.
 
 ```bash
-agent-box mcode exec --model minimax/MiniMax-M4#thinking --effort low --advisor off --no-ptc
+agent-box mcode exec --model minimax/MiniMax-M4#thinking --effort low --advisor off --no-ptc \
+  'Inspect TASK with agent-box workflow inspect TASK and report the scout route.'
 ```
 
-Pass the returned `task_call` to `task` and run `result_command` in the same session
-and directory. agent-box checks the child's model and tools and the paged reading
-before accepting; discard unverified results. Anything that does not match keeps the
-scout managed (`--managed` forces it). MiniMax workers, reviewers and sync are always
-managed.
+Use the [handoff from `workflow delegate`](workflow.md#text-delivery).
+The scout must read assignment pages one at a time before any research,
+even in the same batch. Discard unverified results. Conflicting or linked
+scout directories and missing active request evidence keep scouting managed
+(`--managed` forces it). Workers, reviewers and sync are always managed.
 
 If `agents/ab-scout` cannot be retired or a directory moved, `agent-box config check
 mcode` reports it and names a recovery note directory

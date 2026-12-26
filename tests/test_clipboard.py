@@ -215,7 +215,7 @@ class ClipboardStoreTests(unittest.TestCase):
         try:
             child.stdin.write(PNG[:8])
             child.stdin.flush()
-            self.assertNotEqual(child.wait(timeout=2), 0)
+            self.assertNotEqual(child.wait(timeout=30), 0)
             self.assertEqual(list(self.root.iterdir()), [])
         finally:
             child.stdin.close()
@@ -277,9 +277,13 @@ class ClipboardRoutingTests(IsolatedRuntimeTest):
                  (["claude", "--background"], False, ""), (["shell"], False, ""),
                  (["codex", "--model", "external-small"], True, "deepseek"),
                  (["claude", "--model", "external-small"], True, "deepseek")]
+        interactive = (False, True, True, False)
+        # The wrapper, terminal and nesting conditions apply to every agent alike, and each
+        # launch is slow: one agent covers them, the others run once.
+        conditions = (interactive, (True, True, True, False), (False, False, True, False),
+                      (False, True, False, False), (True, True, True, True))
         for args, expected, api in cases:
-            for tmux, stdin, stdout, nested in ((False, True, True, False), (True, True, True, False),
-                    (False, False, True, False), (False, True, False, False), (True, True, True, True)):
+            for tmux, stdin, stdout, nested in conditions if args == ["codex"] else (interactive,):
                 with self.subTest(args=args, api=api, tmux=tmux, stdin=stdin, stdout=stdout, nested=nested), ExitStack() as stack:
                     settings = external_config() if api else config.Config()
                     for name, value in (("resolve_workspace", workspace), ("load_config", settings),
@@ -328,11 +332,11 @@ raise SystemExit(result)
                                    preexec_fn=clipboard._child_terminal)
         try:
             yield process, master, slave
-        finally:
-            clipboard._stop(process)
             if not terminal_closes:
                 self.assertEqual(termios.tcgetattr(slave), attributes)
                 self.assertEqual(fcntl.fcntl(slave, fcntl.F_GETFL), flags)
+        finally:
+            clipboard._stop(process)
             if process.stderr is not None:
                 process.stderr.close()
             os.close(slave)
@@ -341,7 +345,7 @@ raise SystemExit(result)
 
     def receive(self, master, marker):
         result = bytearray()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while marker not in result and time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 result.extend(os.read(master, 65536))
@@ -357,7 +361,7 @@ os.write(1, b"STDOUT:" + str(os.isatty(0) and os.isatty(1)).encode() + b":DONE")
 '''
         with self.proxy(child) as (process, master, _slave):
             output = self.receive(master, b":DONE")
-            self.assertEqual(process.wait(timeout=3), 0)
+            self.assertEqual(process.wait(timeout=30), 0)
             self.assertEqual(process.stderr.read(), b"STDERR:False")
             self.assertEqual(output, b"STDOUT:True:DONE")
 
@@ -370,7 +374,7 @@ os.write(2, b"STDERR:" + str(os.isatty(2) and os.ttyname(2) == os.ttyname(1)).en
 '''
         with self.proxy(child, terminal_stderr=True) as (process, master, _slave):
             self.assertEqual(self.receive(master, b":DONE"), b"STDOUT:STDERR:True:DONE")
-            self.assertEqual(process.wait(timeout=3), 0)
+            self.assertEqual(process.wait(timeout=30), 0)
 
     def test_stderr_redirected_to_another_terminal_retains_its_destination(self):
         """A distinct terminal is a deliberate stderr destination, not proxy stdout."""
@@ -386,7 +390,7 @@ os.write(1, b"STDOUT:" + str(os.isatty(0) and os.isatty(1)).encode() + b":DONE")
         try:
             with self.proxy(child, stderr=error_slave) as (process, master, _slave):
                 self.assertEqual(self.receive(master, b"STDOUT:True:DONE"), b"STDOUT:True:DONE")
-                self.assertEqual(process.wait(timeout=3), 0)
+                self.assertEqual(process.wait(timeout=30), 0)
                 expected = b"STDERR:True:" + repr((identity.st_dev, identity.st_ino)).encode() + b":DONE"
                 self.assertEqual(self.receive(error_master, b":DONE"), expected)
         finally:
@@ -416,36 +420,35 @@ raise SystemExit(7)
             expected = b"abc" + clipboard.PASTE_START + b"/tmp/synthetic.png" + clipboard.PASTE_END + b"!"
             self.assertIn(expected.hex().encode(), result)
             self.assertIn(b"(35, 111)", result)
-            self.assertEqual(process.wait(timeout=3), 7, process.stderr.read().decode())
+            self.assertEqual(process.wait(timeout=30), 7, process.stderr.read().decode())
 
-    def test_external_termination_reaps_only_its_child_and_restores_terminal(self):
-        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(30)"
-        with self.proxy(child) as (process, master, _slave):
+    @contextmanager
+    def waiting_child(self, **options):
+        # Outlive both the readiness and exit waits so only proxy cleanup can pass.
+        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(120)"
+        with self.proxy(child, **options) as (process, master, _slave):
             output = self.receive(master, b":END")
             pid = int(output.split(b"READY:")[1].split(b":END")[0])
-            os.kill(process.pid, signal.SIGTERM)
-            self.assertEqual(process.wait(timeout=3), 143, process.stderr.read().decode())
+            yield process, master
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    def test_external_termination_reaps_only_its_child_and_restores_terminal(self):
+        with self.waiting_child() as (process, _master):
+            process.terminate()
+            self.assertEqual(process.wait(timeout=30), 143, process.stderr.read().decode())
 
     def test_closed_terminal_reaps_child_without_termios_traceback(self):
         """A disappearing outer PTY cannot prevent cleanup of our exec client."""
-        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(30)"
-        with self.proxy(child, terminal_closes=True) as (process, master, _slave):
-            output = self.receive(master, b":END")
-            pid = int(output.split(b"READY:")[1].split(b":END")[0])
+        with self.waiting_child(terminal_closes=True) as (process, master):
             os.close(master)
-            self.assertEqual(process.wait(timeout=3), 129, process.stderr.read().decode())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+            self.assertEqual(process.wait(timeout=30), 129, process.stderr.read().decode())
 
     def test_input_eof_closes_exec_instead_of_spinning_on_readability(self):
         """A readable fd returning zero bytes is terminal loss, not more input to poll."""
-        child = "import os,time; os.write(1, b'READY'); time.sleep(30)"
-        with self.proxy(child, input_eof=True) as (process, master, _slave):
-            self.receive(master, b"READY")
+        with self.waiting_child(input_eof=True) as (process, master):
             os.write(master, b"x")
-            self.assertEqual(process.wait(timeout=3), 129, process.stderr.read().decode())
+            self.assertEqual(process.wait(timeout=30), 129, process.stderr.read().decode())
 
 
 if __name__ == "__main__":

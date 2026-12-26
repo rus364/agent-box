@@ -42,10 +42,9 @@ like local development.
 - Python 3.11 or newer
 - Rootless Podman 5.0 or newer
 - Git
-- Optional: `gh`, to pass a GitHub token into the box
+- Optional `gh` for forwarding a token from your GitHub CLI login
 
-agent-box checks this before starting a box and prints the command that fixes
-what is missing. See [requirements](docs/installation.md#requirements).
+See [rootless setup](docs/installation.md#requirements).
 
 ## Installation
 
@@ -83,13 +82,13 @@ agent-box --host codex    # run the host's CLI directly, without a container
 agent-box doctor          # check the box and its integrations
 ```
 
-Options before the agent apply to one launch, for example
-`agent-box --mount ~/specs:ro --env DATABASE_URL claude`. See
-[Usage](docs/usage.md).
+Put launcher options before the agent. In `agent-box --mount ~/specs:ro --env
+DATABASE_URL claude`, the mount lasts for the [box](docs/usage.md#the-workspace-box)
+and the variable goes to that session.
 
-The first command in a project creates its box and later commands join it. The
-box exits when nothing runs in it. `--host` runs your installed CLI with your own
-environment and credentials; tracker, workflow and model routing work in both modes.
+The first box launch creates the box. Later sessions join it until nothing runs
+in it. `--host` runs your installed CLI with your own environment and credentials.
+Tracker, workflow and model routing work in both modes.
 
 ## Documentation
 

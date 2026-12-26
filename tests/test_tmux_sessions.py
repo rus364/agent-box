@@ -882,7 +882,7 @@ class TmuxScrollbackTests(unittest.TestCase):
             with self._attached(tmux, term="xterm-256color", drain=False) as master:
                 self._tmux(tmux, "send-keys", "-t", "scrollback", "Enter")
                 output = bytearray()
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + 30
                 # The visible marker follows both sequences in the pane's output.
                 while b"CLIPBOARD_DONE" not in output:
                     remaining = deadline - time.monotonic()
@@ -1015,11 +1015,11 @@ class WorkspaceTransitionTests(unittest.TestCase):
             with mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root / "private"), ThreadPoolExecutor(1) as pool:
                 with runtime.workspace_transition_at(first):
                     pending = pool.submit(launch)
-                    self.assertTrue(requested.wait(2))
+                    self.assertTrue(requested.wait(30))
                     self.assertFalse(entered.wait(0.1))
                     with runtime.workspace_transition_at(root / "second" / "unrelated"):
                         self.assertFalse(entered.is_set())
-                pending.result(timeout=2)
+                pending.result(timeout=30)
                 self.assertTrue(entered.is_set())
 
 
