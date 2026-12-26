@@ -1082,10 +1082,12 @@ def worktree_operation(root):
 
 
 def verify_task_worktree(root, path, branch, *, managed=True):
+    from .workflow_state import common_git_dir
+
     marker = path / ".git"
     valid_marker = marker.is_file() or (not managed and marker.is_dir())
     if (path.resolve() != path or marker.is_symlink() or not valid_marker
-            or repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True)
+            or repository_root(path, require_inside=True) != path or git_dir(path, common=True) != common_git_dir(root)
             or current_branch(path) != branch):
         ownership = "managed " if managed else ""
         raise AgentBoxError(f"Cannot verify {ownership}worktree at {path} for {branch}; inspect Git worktree state")

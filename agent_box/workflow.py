@@ -5991,7 +5991,11 @@ def _dispatch(args, *, resolved_binding=None):
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
     routed = root != invocation
-    config = effective_config(project_root=root if root is not None else command_root())
+    if root is None:
+        # Outside a checkout the switches below answer first; the lookup after them names the reason.
+        with contextlib.suppress(AgentBoxError):
+            root = repository_root()
+    config = effective_config(project_root=root)
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()
