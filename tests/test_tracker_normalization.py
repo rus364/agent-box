@@ -121,19 +121,48 @@ class NormalizationTests(unittest.TestCase):
                 raise TrackerError("offline", "transport", True)
             return post(path, body)
 
-        with patch.object(self.client, "post", side_effect=interrupted), self.assertRaises(TrackerError) as caught:
-            self.run_cli("normalized", "5", "6", "8")
+        with (patch.object(self.client, "post", side_effect=interrupted),
+              patch.object(self.client, "paginate", wraps=self.client.paginate) as pages,
+              self.assertRaises(TrackerError) as caught):
+            self.run_cli("normalized", "5", "005", "6", "8")
+        # Both spellings need one preflight and one confirmation of the change.
+        self.assertEqual(sum(path.startswith("/tasks/5?") for path in self.client.reads), 2)
+        self.assertEqual(sum(call.args[0] == "/labels" for call in pages.call_args_list), 1)
         self.assertEqual(cli.error_detail(caught.exception)["batch"],
                          {"changed": ["5"], "unchanged": ["6"], "failed": "8", "untouched": []})
 
     def test_new_candidate_can_depend_on_marked_task_without_renormalizing_it(self):
         """Candidate filtering must not become a prohibition on legitimate old-task links."""
         before = copy.deepcopy(self.client.tasks[6])
+        read = self.client.get
+
+        def offline(path):
+            if path == "/projects/1/views":
+                raise TrackerError("board offline", "transport", True)
+            return read(path)
+
+        with patch.object(self.client, "get", side_effect=offline), self.assertRaisesRegex(TrackerError, "board offline"):
+            self.run_cli("relation", "5", "blocked-by", "6")
+        self.assertEqual(self.client.writes, [])
+        self.client.reads.clear()
         changed = self.run_cli('relation', '5', 'blocked-by', '6')
+        reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+        self.assertEqual(reads, ["/tasks/5", "/tasks/6", "/tasks/5"])
         self.assertEqual(changed.blockers, ['6'])
         after = self.client.tasks[6]
         self.assertEqual(after['description'], before['description'])
         self.assertEqual(after['labels'], before['labels'])
+
+    def test_relation_cycles_use_the_same_endpoints_as_write_authorization(self):
+        """Parent and dependency checks need one fresh pair even when refusing the inverse edge."""
+        for kind, inverse in (("parent", "child"), ("blocks", "blocked-by")):
+            with self.subTest(kind=kind):
+                self.client.reads.clear()
+                self.adapter.relate("6", kind, "8")
+                reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+                self.assertCountEqual(reads, ["/tasks/6", "/tasks/8", "/tasks/6"])
+                with self.assertRaisesRegex(TrackerError, "cycle"):
+                    self.adapter.relate("6", inverse, "8")
 
     def test_mark_repeat_and_undo_preserve_backlog_and_other_labels(self):
         """The marker is processing state, not readiness or permission to replace labels."""

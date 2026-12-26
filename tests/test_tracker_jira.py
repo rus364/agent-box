@@ -15,6 +15,7 @@ from agent_box.tracker import cli
 from agent_box.tracker.core import ContextLinks, STATES, TrackerError, claim, ready_tasks, set_checkboxes, task_context
 from agent_box.tracker.jira import JiraAdapter
 from agent_box.tracker.jira_api import JiraClient
+from tracker_fixtures import check_relation_scope
 
 
 def issue(key="TEST-1", state="Ready", **fields):
@@ -81,6 +82,28 @@ def adapter(cloud=False):
 
 
 class JiraContractTests(unittest.TestCase):
+    def test_get_shows_the_journal_used_for_its_revision(self):
+        """Another comment can arrive between two reads, leaving the printed revision stale."""
+        tracker, fixture = adapter()
+        args = cli.parser().parse_args(["get", "1", "--comments"])
+        with (patch.object(cli, "context", return_value=(tracker, tracker.binding, None)),
+              patch.object(fixture, "pages", wraps=fixture.pages) as pages):
+            first = cli.dispatch(args)
+            fixture.journal.append({"id": "1", "body": "New decision"})
+            second = cli.dispatch(args)
+        self.assertEqual(pages.call_count, 2)
+        self.assertEqual(first["comments"], [])
+        self.assertEqual(second["comments"][0]["comment"], "New decision")
+        self.assertNotEqual(first["revision"], second["revision"])
+        self.assertNotIn("revision_comments", second)
+
+    def test_urgent_priority_checks_highest_in_the_same_list(self):
+        """A Jira site can spell the fourth priority Highest."""
+        tracker, fixture = adapter()
+        with patch.object(fixture, "request", return_value=[{"id": "4", "name": "Highest"}]) as read:
+            self.assertEqual(tracker.priority(4), {"id": "4"})
+        read.assert_called_once_with("GET", "/priority")
+
     def test_journal_allows_description_and_revision_changes_on_the_final_issue_read(self):
         """An intervening text edit changes Jira's revision without invalidating the human note."""
         tracker, fixture = adapter()
@@ -113,7 +136,12 @@ class JiraContractTests(unittest.TestCase):
         """A successful claim confirms the actor and state; comments invalidate stale checklist reads."""
         for cloud, user in ((False, "alice"), (True, "cloud-alice")):
             tracker, fixture = adapter(cloud)
-            task, started = claim(tracker, "TEST-1")
+            with patch.object(fixture, "request", wraps=fixture.request) as request:
+                task, started = claim(tracker, "TEST-1")
+                self.assertEqual(tracker.identity()["id"], user)
+            # Who asks and which project it is cannot change under one command.
+            asked = [call.args[1] for call in request.call_args_list if call.args[0] == "GET"]
+            self.assertEqual((asked.count("/myself"), asked.count("/project/TEST")), (1, 1), asked)
             self.assertTrue(started)
             self.assertEqual((task.state, task.assignees), ("In progress", [user]))
             text = set_checkboxes(task.description, [1], True)
@@ -237,6 +265,7 @@ class JiraContractTests(unittest.TestCase):
                        lambda: tracker.relate("TEST-1", "blocks", task.id)):
             with self.assertRaises(TrackerError):
                 action()
+        check_relation_scope(self, tracker, "TEST-1", task.id)
         self.assertFalse(fixture.writes)
 
     def test_managed_sync_follows_only_linked_external_issue_urls(self):
@@ -346,11 +375,12 @@ class JiraContractTests(unittest.TestCase):
                     return {"transitions": [{"id": target, "to": {"id": target}}]}
                 return request(method, path, *args, **kwargs)
 
-            with self.subTest(ready_available=ready_available), patch.object(fixture, "request", side_effect=staged):
+            with self.subTest(ready_available=ready_available), patch.object(fixture, "request", side_effect=staged) as reads:
                 if not ready_available:
                     with self.assertRaisesRegex(TrackerError, "available Jira transition"):
                         claim(tracker, "TEST-1")
                     self.assertEqual(fixture.writes, [])
+                    self.assertEqual(sum(call.args[1].endswith("/transitions") for call in reads.call_args_list), 1)
                     continue
                 task, started = claim(tracker, "TEST-1")
                 self.assertTrue(started)
@@ -432,8 +462,12 @@ class JiraContractTests(unittest.TestCase):
                         return None
                     return original(method, path, body, params)
 
-                fixture.request = request
-                tracker.relate("TEST-1", kind, "TEST-2")
+                fixture.request = Mock(side_effect=request)
+                with patch.object(cli, "context", return_value=(tracker, tracker.binding, None)):
+                    cli.dispatch(cli.parser().parse_args(["relation", "TEST-1", kind, "TEST-2"]))
+                # Both endpoints are checked again for changes. Only the changed side needs confirmation.
+                issues = [call.args[1] for call in fixture.request.call_args_list if call.args[1].startswith("/issue/")]
+                self.assertEqual(len(issues), 5 if kind == "blocks" else 6)
                 blocker, dependent = ("TEST-1", "TEST-2") if kind == "blocks" else ("TEST-2", "TEST-1")
                 self.assertEqual(tracker.get(blocker).blockers, [])
                 self.assertEqual(tracker.get(dependent).blockers, [blocker])

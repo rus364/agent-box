@@ -31,6 +31,16 @@ class HostPodmanTests(unittest.TestCase):
             info.return_value = result(output='{"host":{"serviceIsRemote":false,"security":{"rootless":true}}}')
             host_podman.require(cleanup_only=True)
 
+    def test_a_launch_does_not_ask_podman_info_what_unshare_already_proved(self):
+        """`podman info` takes seconds on a large store, and a client it would refuse cannot `unshare`."""
+        with mock.patch.dict(host_podman.os.environ, {}, clear=True), \
+             mock.patch.object(host_podman.os, "geteuid", return_value=1000), \
+             mock.patch.object(host_podman.shutil, "which", return_value="/usr/bin/tool"), \
+             mock.patch.object(host_podman.subprocess, "run",
+                               side_effect=[result(output="podman version 5.4.2"), result(output=MAPS)]) as run:
+            host_podman.require()
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["--version", "unshare"])
+
     def problem(self, found=("podman", "newuidmap", "newgidmap"), responses=(), release=CACHYOS, euid=1000):
         with mock.patch.object(host_podman.os, "geteuid", return_value=euid), \
              mock.patch.object(host_podman.shutil, "which",

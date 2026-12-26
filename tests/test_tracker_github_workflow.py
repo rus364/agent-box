@@ -117,7 +117,10 @@ class FinishTests(unittest.TestCase):
         gw.git(root, "add", "-A")
         gw.git(root, "commit", "-m", "child")
         step("validate", "2", "--", "true")
+        client.operations.clear()
         self.assertEqual(step("finish", "2")["state"], "Done")
+        # Branch resolution and blocker checks need the same parent.
+        self.assertEqual(sum(op == "Issue" and args["number"] == 1 for op, args in client.operations), 1)
         child = client.issues[(REPO, 2)]
         self.assertEqual((child["state"], child["stateReason"], child["status"]), ("CLOSED", "COMPLETED", "Done"))
         self.assertEqual(tracker.get("1").state, "In progress")

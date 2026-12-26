@@ -4,7 +4,11 @@ import io
 import itertools
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +28,81 @@ class UsageBlockTests(unittest.TestCase):
                 self.assertEqual(usage.usage_segments(), [])
                 snapshot.assert_not_called()
                 custom.assert_not_called()
+
+    def test_live_reads_run_together_and_keep_the_display_order(self):
+        """Serial reads added every provider's latency; the order of arrival must not reorder the output."""
+        together = threading.Barrier(2, timeout=10)
+
+        def claude(*, report):
+            together.wait()
+            time.sleep(0.05)
+            report("claude: last to arrive")
+            return "first"
+
+        def codex(*, report):
+            report("codex: first to arrive")
+            together.wait()
+            return "second"
+
+        messages = []
+        config = Config(usage={'enabled': ['claude', 'codex']})
+        with mock.patch('agent_box.config.effective_config', return_value=config), \
+                mock.patch.object(usage, 'claude_usage', claude), mock.patch.object(usage, 'codex_usage', codex):
+            blocks = usage.collect_usage_blocks(report=messages.append)
+        self.assertEqual([segment.text for block in blocks for segment in block.members.values()], ["first", "second"])
+        self.assertEqual(messages, ["claude: last to arrive", "codex: first to arrive"])
+
+    def test_snapshots_are_read_together_and_returned_as_asked(self):
+        """`usage --json` waited on each subscription service in turn."""
+        together = threading.Barrier(2, timeout=10)
+
+        def snapshot(provider, **options):
+            together.wait()
+            return {"provider": provider, **options}
+
+        with mock.patch.object(usage, 'usage_snapshot', snapshot):
+            found = usage.usage_snapshots(("codex", "claude"), no_cache=True)
+        self.assertEqual(found, [{"provider": "codex", "no_cache": True}, {"provider": "claude", "no_cache": True}])
+
+    def test_interrupt_exits_with_a_stalled_provider_and_releases_refresh_locks(self):
+        """The interpreter must not join a stalled reader or abandon Claude's credential locks."""
+        script = """
+import os, signal, threading, time
+from pathlib import Path
+from agent_box import cli, usage, usage_auth
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+refreshing = threading.Event()
+stalled = threading.Event()
+
+def request(url, body):
+    refreshing.set()
+    stalled.wait()
+
+def snapshot(provider, **options):
+    if provider == "claude":
+        path = Path("credentials.json")
+        return usage_auth.refresh(path, usage_auth.credentials(path)["claudeAiOauth"], request)
+    refreshing.wait()
+    # A signal that arrives just before the main thread blocks would not wake it.
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGINT)
+    stalled.wait()
+
+usage.usage_snapshot = snapshot
+usage.configured_usage_layout = lambda: usage.Layout({"enabled": ["claude", "codex"]})
+cli.main()
+"""
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "credentials.json"
+                original = '{"claudeAiOauth":{"accessToken":"old","refreshToken":"refresh","expiresAt":1}}'
+                path.write_text(original)
+                result = subprocess.run([sys.executable, "-c", script, "usage", "all", *flags],
+                                        cwd=tmp, timeout=4, capture_output=True)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_each_switch_gates_collection_in_both_displays(self):
         """All combinations keep enabled blocks and never touch disabled sources."""

@@ -12,7 +12,7 @@ import time
 import urllib.error
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from typing import Callable, Protocol
+from typing import Callable, NamedTuple, Protocol
 
 from ..errors import AgentBoxError
 from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker, table_line
@@ -223,11 +223,18 @@ class Task:
         return data
 
 
+class TaskRead(NamedTuple):
+    """Keep native link IDs with the checked task, outside its portable output and revision."""
+    task: Task
+    raw: dict
+
+
 class Adapter(Protocol):
     capabilities: frozenset[str]
 
     def task_url_id(self, text: str) -> str: ...
     def get(self, task_id: str) -> Task: ...
+    def read_task(self, task_id: str) -> TaskRead: ...
     def context_root(self, task_id: str) -> Task: ...
     def context_neighbor(self, task_id: str) -> Task: ...
     def context_relations(self, task_id: str, links: ContextLinks) -> None: ...
@@ -247,6 +254,7 @@ class Adapter(Protocol):
     def lifecycle_report(self, projects=None) -> list[dict]: ...
     def comments(self, task_id: str) -> list[dict]: ...
     def relate(self, task_id: str, kind: str, other: str, remove=False) -> Task: ...
+    def _relate_checked(self, source: TaskRead, kind: str, target: TaskRead, remove: bool) -> Task: ...
     def set_tier(self, task_id: str, tier: int) -> Task: ...
     def set_normalized(self, task_id: str, normalized: bool = True) -> Task: ...
     def move(self, tasks: list[Task], project: str, pending: dict,
@@ -255,6 +263,7 @@ class Adapter(Protocol):
     def rename_project(self, project_id: str, title: str) -> dict: ...
     def clone_project_tree(self, source: str, title: str, progress: dict,
                            checkpoint: Callable[[dict], None], apply=False) -> dict: ...
+    def inspect_staging(self, source: str, title: str, progress: dict, target: str) -> tuple[dict, list[Task]]: ...
     def preserve_external_relations(self, relations: list[dict], apply=False) -> list[dict]: ...
 
 
@@ -346,7 +355,21 @@ def root_task(task: Task, get: Callable[[str], Task]) -> Task:
     return task
 
 
-def blocking_reasons(task: Task, get: Callable[[str], Task], *, raise_transport=False) -> list[str]:
+def task_lookup(get, tasks=(), *, key=str):
+    """Reuse successful reads within one traversal. Failed lookups can be retried."""
+    known = {key(task.id): task for task in tasks}
+
+    def lookup(ident):
+        request = key(ident)
+        if request not in known:
+            known[request] = get(ident)
+        return known[request]
+
+    return lookup
+
+
+def blocking_reasons(task: Task, get: Callable[[str], Task], *, raise_transport=False, known=()) -> list[str]:
+    get = task_lookup(get, [*known, task])
     reasons = []
     try:
         own_root = root_task(task, get)
@@ -680,13 +703,15 @@ def check_transition(adapter, task, state):
 
 def start_path(adapter, task):
     """The states that lead to In progress; some boards let a Backlog task start only through Ready."""
+    prepare = getattr(adapter, "transition_check", None)
+    check = prepare(task) if prepare else lambda state: check_transition(adapter, task, state)
     try:
-        check_transition(adapter, task, "In progress")
+        check("In progress")
         return ("In progress",)
     except TrackerError as exc:
         if task.state != "Backlog" or exc.category != "configuration":
             raise
-    check_transition(adapter, task, "Ready")
+    check("Ready")
     return ("Ready", "In progress")
 
 

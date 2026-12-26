@@ -10,7 +10,7 @@ inventing requirements merely to make a report green.
 """
 from __future__ import annotations
 
-from .core import TrackerError, blocking_reasons, checkboxes
+from .core import TrackerError, blocking_reasons, checkboxes, task_lookup
 
 # Warnings and recommendations for the user. They are returned rather than
 # printed so the coordinator can render them in the user's own language.
@@ -126,8 +126,8 @@ def audit(tasks, get, lifecycle=(), language=""):
             "clean": not errors and not any(entry["problems"] for entry in lifecycle)}
 
 
-def audit_project(adapter, project, recursive=True, language=""):
-    tasks = adapter.search(project, "", recursive)
-    index = {task.id: task for task in tasks}
-    return audit(tasks, lambda ident: index.get(ident) or adapter.get(ident),
+def audit_project(adapter, project, recursive=True, language="", *, tasks=None):
+    if tasks is None:
+        tasks = adapter.search(project, "", recursive)
+    return audit(tasks, task_lookup(adapter.get, tasks),
                  adapter.lifecycle_report(adapter.subtree(project, recursive)), language)

@@ -22,6 +22,12 @@ class BoardPlanTests(unittest.TestCase):
         self.instance, self.client = adapter(boards={1: data}, tasks={5: task(5, 1, 10, 102, description="Keep me")})
         self.mapping = dict(zip(STATES, range(100, 105)))
 
+    def test_move_reuses_the_selected_boards_columns_for_task_state(self):
+        """The card changes, but its board definition stays the same throughout a move."""
+        extensions.run(self.instance, ["board", "move", "1", "--view", "10", "--task", "5", "--bucket", "101"])
+        self.assertEqual(self.client.reads.count("/projects/1/views"), 1)
+        self.assertEqual(self.client.reads.count("/projects/1/views/10/buckets"), 1)
+
     def test_root_only_setup_can_prepare_a_child_without_granting_other_writes(self):
         """Setup checks every child board before it can save a recursive binding."""
         instance, client = adapter(recursive=False, boards={2: board(20, 200, titles=())})

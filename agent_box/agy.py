@@ -581,13 +581,13 @@ def sync_host_login(workspace_root, *, timeout=LOGIN_LOOKUP_TIMEOUT, environ=Non
 UNKNOWN_LOGIN = ""
 
 
-def oauth_status_fingerprint(executable, environment):
+def oauth_status_fingerprint(executable, environment, *, run=None):
     from .host_k3s import probe_environment
 
+    run = run or subprocess.run
     try:
-        result = subprocess.run([executable, "login", "--status"],
-                                env=probe_environment(native_probe_environment(environment)),
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        result = run([executable, "login", "--status"], env=probe_environment(native_probe_environment(environment)),
+                     stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         status = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
             return hashlib.sha256(status).hexdigest()

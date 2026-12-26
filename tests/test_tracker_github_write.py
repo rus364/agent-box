@@ -5,6 +5,7 @@ from unittest.mock import patch
 from agent_box.tracker import github_api as api
 from agent_box.tracker.core import TrackerError, claim
 from github_fixtures import REPO, issue, project, writable
+from tracker_fixtures import check_relation_scope
 
 
 def raw(client, number, repo=REPO):
@@ -134,14 +135,19 @@ class LifecycleWriteTests(unittest.TestCase):
         tracker, client = writable([issue(1, status="Ready")])
         task, started = claim(tracker, "1")
         self.assertEqual((task.assignees, task.state, started), (["octocat"], "In progress", True))
+        # The token's user cannot change under one command.
+        tracker.identity()
+        self.assertEqual([name for name, _ in client.operations].count("Viewer"), 1)
 
 
 class BoundaryTests(unittest.TestCase):
     def test_issues_off_the_board_or_in_other_repositories_are_never_written(self):
+        """Both CLI endpoints and direct writes respect the same project and repository limits."""
         tracker, client = writable([issue(1), issue(2, repo="other/lib", status="Ready"), issue(3, status="Ready")])
         for task_id in ("1", "other/lib#2"):
             with self.subTest(task=task_id), self.assertRaisesRegex(TrackerError, "outside the repository binding"):
                 tracker.comment(task_id, "note")
+            check_relation_scope(self, tracker, "3", task_id)
         with self.assertRaisesRegex(TrackerError, "outside the repository binding"):
             tracker.relate("3", "blocked-by", "other/lib#2")
         self.assertEqual(client.writes, [])
@@ -202,6 +208,8 @@ class FieldWriteTests(unittest.TestCase):
         task = tracker.create("octo/2", "Child", "body", parent="1", priority=2)
         self.assertEqual((task.id, task.project, task.state, task.priority, task.parent),
                          ("2", "octo/2", "Backlog", 2, "1"))
+        # The link confirmation already includes the column and priority.
+        self.assertEqual(sum(op == "Issue" and args["number"] == 2 for op, args in client.operations), 2)
         self.assertEqual(tracker.get("1").children, ["2"])
 
     def test_create_finishes_when_the_project_auto_adds_the_issue_first(self):
@@ -275,6 +283,8 @@ class FieldWriteTests(unittest.TestCase):
         self.assertEqual(sorted(tracker.set_tier("1", 3).labels), ["ab:tier:3", "bug"])
         self.assertIn("ab:normalized", tracker.set_normalized("1").labels)
         self.assertEqual(sorted(tracker.set_normalized("1", False).labels), ["ab:tier:3", "bug"])
+        self.assertEqual(sum(op == "Repository" and args["label"] == "ab:normalized"
+                             for op, args in client.operations), 1)
 
 
 class RelationWriteTests(unittest.TestCase):
@@ -296,20 +306,31 @@ class RelationWriteTests(unittest.TestCase):
 
     def test_duplicate_closure_checks_unintegrated_work_before_writing(self):
         """The GitHub closing reason must obey the same branch check as Done."""
+        from agent_box import git_workflow
         from agent_box.tracker import cli
 
+        raw(self.client, 1)["parent"] = 2
         args = cli.parser().parse_args(["relation", "1", "duplicate", "2"])
-        with patch.object(cli, "context", return_value=(self.tracker, self.tracker.binding, "/repo")), \
-                patch.object(cli, "unintegrated", return_value="unmerged commits") as check:
-            with self.assertRaisesRegex(TrackerError, "unmerged commits"):
+        with (patch.object(cli, "context", return_value=(self.tracker, self.tracker.binding, "/repo")),
+              patch.object(git_workflow, "has_origin", return_value=False),
+              patch.object(git_workflow, "task_branches", return_value=["ab/1-work"]) as check):
+            with self.assertRaisesRegex(TrackerError, "ab/1-work"):
                 cli.dispatch(args)
             self.assertEqual(self.client.writes, [])
-            self.tracker.relate("1", "duplicate", "2")
-            args.remove = True
-            cli.dispatch(args)
-            check.assert_called_once()
+            check.assert_called_once_with("/repo", "1")
+            check.return_value = []
+            for remove in (False, True):
+                with self.subTest(remove=remove):
+                    args.remove = remove
+                    self.client.operations.clear()
+                    cli.dispatch(args)
+                    reads = [params["number"] for name, params in self.client.operations if name == "Issue"]
+                    self.assertEqual(reads, [1, 2, 1])
+                    self.assertEqual(check.call_count, 2)
 
     def test_every_kind_is_added_and_removed_natively(self):
+        from agent_box.tracker import cli
+
         cases = [("parent", lambda: self.tracker.get("1").parent == "2"),
                  ("child", lambda: "2" in self.tracker.get("1").children),
                  ("blocks", lambda: "1" in self.tracker.get("2").blockers),
@@ -317,7 +338,12 @@ class RelationWriteTests(unittest.TestCase):
                  ("related", lambda: "1" in self.tracker.get("2").related)]
         for kind, present in cases:
             with self.subTest(kind=kind):
-                self.tracker.relate("1", kind, "2")
+                self.client.operations.clear()
+                with patch.object(cli, "context", return_value=(self.tracker, self.tracker.binding, "/repo")):
+                    cli.dispatch(cli.parser().parse_args(["relation", "1", kind, "2"]))
+                # Preflight sees both issues. Only an outgoing block needs the other side again.
+                reads = [args["number"] for name, args in self.client.operations if name == "Issue"]
+                self.assertEqual(reads, [1, 2, 1, 2] if kind == "blocks" else [1, 2, 1])
                 self.assertTrue(present())
                 self.tracker.relate("1", kind, "2", remove=True)
                 self.assertFalse(present())

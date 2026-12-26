@@ -1,4 +1,4 @@
-"""Shared tracker test fixtures: a fake Vikunja client, its boards and tasks.
+"""Shared tracker test fixtures and CLI assertions.
 
 Test modules import these from here rather than from each other, so deleting
 one module's tests never breaks another's setup. The three clients are one
@@ -7,12 +7,28 @@ visible as an AssertionError instead of silently returning something plausible.
 """
 import copy
 import re
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from agent_box.repo_binding import Binding
-from agent_box.tracker import vikunja_api as api
+from agent_box.tracker import cli, vikunja_api as api
 from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError
 from agent_box.tracker.vikunja import VikunjaAdapter
+
+
+def check_relation_scope(test, adapter, inside, outside):
+    """The CLI must identify the first offending endpoint before any provider-specific link check."""
+    with patch.object(cli, "context", return_value=(adapter, adapter.binding, None)):
+        for source, target, message in (
+            (outside, inside, f"Tasks outside the repository binding: {outside}"),
+            (inside, outside, "Relations must stay inside the repository binding"),
+        ):
+            for kind in ("related", "parent"):
+                for flags in ([], ["--remove"]):
+                    with test.subTest(source=source, target=target, kind=kind, flags=flags):
+                        with test.assertRaises(TrackerError) as caught:
+                            cli.dispatch(cli.parser().parse_args(["relation", source, kind, target, *flags]))
+                        test.assertEqual((str(caught.exception), caught.exception.category), (message, "conflict"))
 
 
 def board(view_id, first, *, done_bucket=None, titles=("Backlog", "Ready", "In progress", "In review", "Done"),

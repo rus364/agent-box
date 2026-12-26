@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import subprocess
+from functools import cache
 from pathlib import Path
 
 
@@ -32,8 +33,13 @@ runtime = "crun"
 '''
 
 
+@cache
 def host_info() -> dict:
-    """Read effective Podman settings, including custom seccomp and ID mappings."""
+    """Read effective Podman settings, including custom seccomp and ID mappings.
+
+    Once per process: the query takes a second or more, and one launch needs it
+    for the image check, the network backend and the box arguments.
+    """
     result = subprocess.run(
         ["podman", "info", "--format=json"], text=True, capture_output=True,
     )

@@ -19,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 import zlib
 
 from .core import TrackerError, retry_read
+from .transport import build_opener
 
 DEFAULT_API = "https://api.github.com"
 REST_ISSUES_PAGE_SIZE = 100
@@ -243,7 +244,7 @@ class GitHubClient:
         self.url, self.graphql_url, self.web_host = endpoints(url)
         self.token = token
         self.timeout = timeout
-        self.opener = opener or urllib.request.build_opener(NoRedirect()).open
+        self.opener = opener or build_opener(NoRedirect())
 
     def request(self, method, url, body=None, *, write=False):
         headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "gzip",

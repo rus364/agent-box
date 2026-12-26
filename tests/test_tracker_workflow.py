@@ -124,11 +124,27 @@ class TrackerWorkflowTests(unittest.TestCase):
         tracker, client = adapter(tasks={17: task(17, 1, 10, 101)})
         ready = tracker.get("17")
         with patch.object(tracker, "identity", return_value={"id": 7}), \
-                patch.object(tracker, "get", side_effect=[ready, ready, replace(ready, assignees=["8"])]), \
-                self.assertRaisesRegex(core.TrackerError, "Assignment changed") as caught:
+                patch.object(tracker, "get", side_effect=[ready, replace(ready, assignees=["8"])]), \
+                self.assertRaisesRegex(core.TrackerError, "Task changed") as caught:
             core.claim(tracker, "17")
         self.assertNotIn("may already", str(caught.exception))
         self.assertFalse(client.writes)
+
+    def test_assignment_rechecks_ownership_only_after_an_intervening_patch(self):
+        """A concurrent reassignment during a field change must stop the separate assignment write."""
+        from tracker_fixtures import adapter, task
+
+        tracker, client = adapter(tasks={17: task(17, 1, 10, 101)})
+        ready = tracker.get("17")
+        changed = replace(ready, assignees=["8"])
+        with patch.object(tracker, "get", side_effect=[ready, changed]), patch.object(client, "put") as put:
+            self.assertEqual(tracker.update(ready, {"assignees": ["8"]}), changed)
+            put.assert_called_once()
+        with patch.object(tracker, "get", side_effect=[ready, changed]), patch.object(client, "put") as put, \
+                self.assertRaisesRegex(self.core().TrackerError, "Assignment changed") as caught:
+            tracker.update(ready, {"title": "New", "assignees": ["7"]})
+        put.assert_not_called()
+        self.assertFalse(caught.exception.write_refused)
 
     def test_claim_waits_for_sole_assignment_before_moving_a_ready_task(self):
         """A successful update can still return a stale task or another user's assignment."""

@@ -16,7 +16,7 @@ def _constraints(adapter, task):
 
     tasks = tree(adapter, task)
     reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]), states=("In review",))
-    reasons += blocking_reasons(task, adapter.get)
+    reasons += blocking_reasons(task, adapter.get, known=tasks)
     return reasons, tasks
 
 

@@ -7,16 +7,124 @@ import ssl
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, Mock, patch
 
 from agent_box import workflow
 from agent_box.repo_binding import Binding
-from agent_box.tracker import cli, core
+from agent_box.tracker import cli, core, github_api, transport
 from agent_box.tracker.github_api import GitHubClient
 from agent_box.tracker.jira_api import JiraClient
 from agent_box.tracker.vikunja import VikunjaAdapter
 from agent_box.tracker.vikunja_api import APIError, VikunjaClient
+
+
+class PlainKeepAlive(transport.KeepAliveHandler):
+    """The same handling over plain HTTP, so a test server needs no certificate."""
+    connection_class = http.client.HTTPConnection
+    handler_order = 400  # Ahead of urllib's own HTTP handler.
+    http_open = transport.KeepAliveHandler.https_open
+    http_request = urllib.request.AbstractHTTPHandler.do_request_
+
+
+class ConnectionReuseTests(unittest.TestCase):
+    def setUp(self):
+        test = self
+        self.requests, self.connections, self.closed = [], [], threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def setup(self):
+                super().setup()
+                test.connections.append(self.client_address)
+
+            def do_GET(self):
+                self.reply()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.reply()
+
+            def reply(self):
+                test.requests.append((self.command, self.path))
+                status = {'/missing': 404, '/moved': 302}.get(self.path, 200)
+                self.send_response(status)
+                if status == 302:
+                    self.send_header('Location', '/target')
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+                # Dropped without notice, as a server or proxy drops an idle connection.
+                self.close_connection = self.path == '/drop'
+
+        class Server(ThreadingHTTPServer):
+            def shutdown_request(self, request):
+                super().shutdown_request(request)
+                test.closed.set()
+
+            def handle_error(self, request, client_address):
+                pass  # The client drops connections with replies unread, on purpose.
+
+        server = Server(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.url = f'http://127.0.0.1:{server.server_address[1]}'
+        self.open = urllib.request.build_opener(urllib.request.ProxyHandler({}), PlainKeepAlive(),
+                                                github_api.NoRedirect()).open
+
+        def stop():
+            for connection, _ in transport._LOCAL.__dict__.pop('connections', {}).values():
+                connection.close()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+        self.addCleanup(stop)
+
+    def get(self, path, data=None):
+        with self.open(urllib.request.Request(self.url + path, data=data), timeout=10) as response:
+            return response.status, response.read()
+
+    def test_requests_of_one_command_share_a_connection_also_after_an_error_reply(self):
+        """A new TLS handshake per request took longer than the requests themselves."""
+        self.assertEqual(self.get('/first'), (200, b'{}'))
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.get('/missing')
+        with refused.exception as reply:
+            self.assertEqual((reply.code, reply.read()), (404, b'{}'))
+        self.assertEqual(self.get('/second', b'{}'), (200, b'{}'))
+        self.assertEqual(len(self.connections), 1)
+
+    def test_a_dropped_connection_is_replaced_and_the_write_sent_once(self):
+        """Writing into a connection the server closed would report an unknown outcome for nothing."""
+        self.get('/drop')
+        self.assertTrue(self.closed.wait(10))
+        self.assertEqual(self.get('/write', b'{}'), (200, b'{}'))
+        self.assertEqual(self.requests.count(('POST', '/write')), 1)
+        self.assertEqual(len(self.connections), 2)
+
+    def test_an_unread_reply_or_a_long_idle_connection_is_not_reused(self):
+        """Leftover bytes would be read as the next reply, and an old connection may be gone unnoticed."""
+        with self.open(self.url + '/unread', timeout=10):
+            pass
+        self.get('/second')
+        self.assertEqual(len(self.connections), 2)
+        with patch.object(transport, 'IDLE_SECONDS', -1):
+            self.get('/third')
+        self.assertEqual(len(self.connections), 3)
+
+    def test_a_redirect_is_still_not_followed(self):
+        """The token belongs to the configured endpoint, never a redirect destination."""
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.get('/moved')
+        with refused.exception as reply:
+            self.assertEqual(reply.code, 302)
+        self.assertEqual(self.requests, [('GET', '/moved')])
 
 
 class TransportTests(unittest.TestCase):
@@ -155,8 +263,9 @@ class TransportTests(unittest.TestCase):
             for status in (401, 403, 404, 408, 409, 412, 422, 429, 500, 502, 503, 504):
                 with self.subTest(method=method, status=status):
                     bodies = [io.BytesIO(b'{"detail":"fixture-secret failed","code":123}') for _ in range(3)]
-                    opener = Mock(side_effect=[urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
-                                               for body in bodies])
+                    # Unused HTTPError instances can emit a ResourceWarning into a later CLI diagnostic.
+                    opener = Mock(side_effect=(urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
+                                               for body in bodies))
                     client = VikunjaClient('https://example.invalid', 'fixture-secret', opener=opener)
                     with self.assertRaises(APIError) as caught:
                         client.request(method, '/tasks')

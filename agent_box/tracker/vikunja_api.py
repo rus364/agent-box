@@ -21,6 +21,7 @@ from pathlib import Path
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import server_identity
 from .core import TrackerError, retry_read
+from .transport import build_opener
 
 API_PREFIX = "/api/v2"
 DEFAULT_STATE_DIR = WORKFLOW_STATE / "imports/vikunja"
@@ -115,7 +116,7 @@ class VikunjaClient:
         self.token = token
         self.per_page = per_page
         self.timeout = timeout
-        self.opener = opener or urllib.request.build_opener(NoRedirect()).open
+        self.opener = opener or build_opener(NoRedirect())
         self.revisions = {}
 
     def request(self, method, path, body=None, headers=None):
@@ -809,15 +810,20 @@ def _view_label(view):
     return f"{view.get('title') or 'kanban'} (id {view['id']})"
 
 
-def resolve_kanban_view(client, project_id, reference=None):
+def kanban_views(client, project_id):
+    return [v for v in _items(client.get(f"/projects/{int(project_id)}/views"))
+            if v.get("view_kind") == "kanban"]
+
+
+def resolve_kanban_view(client, project_id, reference=None, *, views=None):
     """The kanban view whose buckets are the project's board.
 
     A project may carry several kanban views, so picking the first one silently
     would move cards on an arbitrary board. Ambiguity is an error here, exactly
     as it is for project and task titles.
     """
-    views = [v for v in _items(client.get(f"/projects/{int(project_id)}/views"))
-             if v.get("view_kind") == "kanban"]
+    if views is None:
+        views = kanban_views(client, project_id)
     if not views:
         raise NotFound(f"project id {project_id} has no kanban view")
     if reference is not None:
@@ -1024,22 +1030,23 @@ def projects_from_client(client):
     return client.paginate("/projects", {"format": "markdown", "is_archived": "true"})
 
 
-def inventory_from_client(client):
-    projects = projects_from_client(client)
+def inventory_from_client(client, *, projects=None):
+    if projects is None:
+        projects = projects_from_client(client)
     tasks = client.paginate("/tasks", {"format": "markdown", "expand": ["buckets"]})
-    labels = client.paginate("/labels")
-    return Inventory(projects, tasks, labels)
+    return Inventory(projects, tasks, client.paginate("/labels"))
 
 
-def import_inventory(client, plan, project=None):
+def import_inventory(client, plan, project=None, *, projects=None):
     """An explicit target root scopes the import to its subtree.
 
 The plan's root is a local name for that target, so importing into a renamed or
 nested staging root neither renames it nor creates an extra root above it.
 """
     if project is None:
-        return inventory_from_client(client)
-    projects = projects_from_client(client)
+        return inventory_from_client(client, projects=projects)
+    if projects is None:
+        projects = projects_from_client(client)
     root = ProjectIndex(projects).resolve(project)
     ids = descendants(projects, root["id"])
     names = {_normalize_path(task.project_path)[0] for task in plan.tasks}
@@ -1049,11 +1056,11 @@ nested staging root neither renames it nor creates an extra root above it.
     for p in projects:
         if int(p["id"]) == int(root["id"]):
             p.update(title=next(iter(names)), parent_project_id=0)
-    tasks = collect_tasks(client, project=str(root["id"]), recursive=True)
+    tasks = collect_tasks(client, project=str(root["id"]), recursive=True, projects=projects)
     return Inventory(projects, tasks, client.paginate("/labels"))
 
 
-def collect_tasks(client, query=None, project=None, recursive=False, filter_expr=None, *, buckets=True):
+def collect_tasks(client, query=None, project=None, recursive=False, filter_expr=None, *, buckets=True, projects=None):
     """List or search tasks server-side.
 
     The API matches `q` as a case-insensitive substring of title or description;
@@ -1067,7 +1074,8 @@ def collect_tasks(client, query=None, project=None, recursive=False, filter_expr
         if str(project).isdigit() and not recursive:
             ids = [int(project)]
         else:
-            projects = projects_from_client(client)
+            if projects is None:
+                projects = projects_from_client(client)
             resolved = ProjectIndex(projects).resolve(project)
             ids = (sorted(descendants(projects, resolved["id"])) if recursive else [int(resolved["id"])])
         clauses.append("project_id in " + ", ".join(str(i) for i in ids))
@@ -1102,10 +1110,13 @@ def _state_path(plan, state_dir):
 
 
 class Importer:
-    def __init__(self, client, plan, state_dir=DEFAULT_STATE_DIR, allow_create_root=False, project=None, *, server=None):
+    def __init__(self, client, plan, state_dir=DEFAULT_STATE_DIR, allow_create_root=False, project=None, *,
+                 server=None, get_projects=None):
         self.client = client
         self.plan = plan
-        self.project = str(ProjectIndex(projects_from_client(client)).resolve(project)["id"]) if project is not None else None
+        self._get_projects = get_projects or (lambda: projects_from_client(client))
+        self._initial_projects = self._get_projects() if project is not None else None
+        self.project = str(ProjectIndex(self._initial_projects).resolve(project)["id"]) if project is not None else None
         if self.project is not None and allow_create_root:
             raise ImportConflict("--project selects an existing root; do not combine it with --create-root")
         identity = server_identity(server or client.url) + "|" + (self.project or "")
@@ -1121,7 +1132,10 @@ class Importer:
         }
 
     def _prepare(self, scope=None, recursive=False):
-        inventory = import_inventory(self.client, self.plan, self.project)
+        projects, self._initial_projects = self._initial_projects, None
+        if projects is None:
+            projects = self._get_projects()
+        inventory = import_inventory(self.client, self.plan, self.project, projects=projects)
         if scope is not None:
             # Both checkpoint rows and native dependency IDs can become write targets.
             inventory.tasks = [task for task in inventory.tasks if str(task["project_id"]) in scope]
@@ -1239,10 +1253,15 @@ class Importer:
             place_in_bucket(self.client, *placements[action.key], task_ids[action.key])
             report["buckets_set"] += 1
 
-        refreshed = import_inventory(self.client, self.plan, self.project)
+        edges = list(self.plan.relation_edges())
+        if not edges:
+            return report
+        # An earlier run can already have linked some of them.
+        tasks = collect_tasks(self.client, project=self.project, recursive=self.project is not None, buckets=False,
+                              projects=None if report["projects_created"] else inventory.projects)
         resolved = {**{ref: int(ref) for ref in self.plan.tracker_references()}, **task_ids}
-        relations = existing_relation_keys(refreshed.tasks)
-        for base, kind, other in self.plan.relation_edges():
+        relations = existing_relation_keys(tasks)
+        for base, kind, other in edges:
             key = f"{base}:{kind}:{other}"
             numeric_key = (resolved[base], kind, resolved[other])
             if numeric_key in relations:
