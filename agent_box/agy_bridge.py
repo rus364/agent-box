@@ -14,7 +14,7 @@ import sys
 import time
 
 from . import agy, agy_settings, browser, browser_client, host_k3s, notify, paths, personal_browser, pidfd
-from .errors import AgentBoxError
+from .errors import AgentBoxError, SharedFileConflict
 
 LOCK = ".agent-box-agy.lock"
 CLIENT = Path(browser_client.__file__).read_text(encoding="utf-8")
@@ -191,7 +191,9 @@ def _display(message, folder, directory):
     return str(message).replace(str(_registry(folder).parent), str(directory))
 
 
-def cleanup(root, *, report=None):
+def cleanup(root, *, report=None, retry=False):
+    from .runtime import retry_shared_change
+
     directory = paths.agy_config_dir(root)
     path = paths.agy_mcp_path(root)
     marker = pending_registration(path)
@@ -206,11 +208,18 @@ def cleanup(root, *, report=None):
         return [f"Antigravity browser cleanup pending at {marker}. {exc}"]
     except OSError as exc:
         return [f"Antigravity: preserved {path} ({exc})"]
-    try:
+
+    def retire():
         agy_settings._check_directory(root, path)
         if not os.path.samestat(os.fstat(folder), directory.lstat()):
             raise ValueError("the configuration directory changed")
-        lines = _retire(folder)
+        try:
+            return _retire(folder)
+        except SharedFileConflict as exc:
+            raise SharedFileConflict(_display(exc, folder, directory)) from exc
+
+    try:
+        lines = retry_shared_change(retire, retry=retry)
         if report is not None:
             report.extend(_display(line, folder, directory) for line in lines)
     except (AgentBoxError, OSError, ValueError) as exc:

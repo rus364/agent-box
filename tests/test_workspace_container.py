@@ -461,6 +461,68 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.assertIs(cloud.call_args.args[0], spec.creation_config)
         self.assertIs(release.call_args.args[1], spec.creation_config)
 
+    def _box_with_desktop_links(self, *, open_browser):
+        links = runtime.links
+        self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
+        self.config.box.links.enabled = True
+        self.config.box.links.open_browser = open_browser
+        container, _ = self._live_box()
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=container))
+        spec = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+        links.prepare(spec.workspace_id)
+        local = {"desktop": True, "ssh": "", "ssh_port": 22, "coder": ""}
+        with mock.patch.object(links, "remote_context", return_value=local), mock.patch.object(links, "ping", return_value=True):
+            links.ensure(spec.workspace_id, spec.name, self.config.box.links)
+        self.enterContext(mock.patch.object(runtime, "container_has_workloads", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "cleanup_workspace_container_if_idle"))
+        return spec, local
+
+    def test_remote_join_must_withdraw_stale_desktop_access_if_the_context_save_fails(self):
+        """A broker already serving the box reads its opening policy again for each URL."""
+        links = runtime.links
+        spec, local = self._box_with_desktop_links(open_browser=True)
+        path = links.context_file(spec.workspace_id)
+        broker = links.Broker(spec.name, local, True, path)
+        with (mock.patch.object(links, "remote_context", return_value={**local, "desktop": False}),
+              mock.patch.object(links, "atomic_write_json", side_effect=OSError("disk full")),
+              mock.patch.object(runtime.subprocess, "Popen") as launch,
+              mock.patch.object(runtime, "warn") as warn):
+            launch.return_value.wait.return_value = 0
+            with (mock.patch.object(Path, "unlink", side_effect=PermissionError("read only")),
+                  self.assertRaisesRegex(AgentBoxError, "host browser.*read only")):
+                runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], [])
+            with (mock.patch.object(Path, "unlink", side_effect=PermissionError("read only")),
+                  mock.patch.object(runtime.host_podman, "require"),
+                  mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+                  mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+                  mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]),
+                  self.assertRaisesRegex(AgentBoxError, "host browser.*read only")):
+                runtime.attach_main([])
+            launch.assert_not_called()
+            self.assertEqual(runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], []), 0)
+            self.assertIn("disk full", str(warn.call_args_list))
+            with self.assertRaises(FileNotFoundError):
+                broker.handle({"url": "https://example.invalid/"})
+        with (mock.patch.object(links, "remote_context", return_value=local),
+              mock.patch.object(links, "ping", return_value=True),
+              mock.patch.object(runtime.subprocess, "Popen") as launch):
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], []), 0)
+        self.assertFalse(path.exists(), "a local join must not restore host opening for the remote session")
+
+    def test_remote_join_can_keep_a_read_only_context_when_the_broker_cannot_open_links(self):
+        """A broker started with browser opening disabled needs no desktop revocation."""
+        links = runtime.links
+        spec, _ = self._box_with_desktop_links(open_browser=False)
+        with (mock.patch.object(links, "remote_context", return_value={"desktop": False}),
+              mock.patch.object(links, "atomic_write_json", side_effect=OSError("read only")),
+              mock.patch.object(Path, "unlink", side_effect=PermissionError("read only")),
+              mock.patch.object(runtime.subprocess, "Popen") as launch, mock.patch.object(runtime, "warn") as warn):
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], []), 0)
+            self.assertIn("read only", str(warn.call_args_list))
+
     def test_explicit_shared_flags_match_existing_box_or_name_the_conflict(self):
         """Matching flags are useful for scripts; opposite shared switches require a new box."""
         enabled = runtime.Config()
@@ -475,12 +537,57 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 container, _ = self._live_box(config)
             for name in ("registries", "kubeconfigs", "cloud-profiles", "links", "git-config", "gh-config", "glab-config", "k3s"):
                 with self.subTest(name=name, value=value), \
+                     mock.patch.object(runtime, "runtime_config_base", return_value=enabled), \
                      mock.patch.object(runtime.k3s, "running_instance", return_value=("sidecar", "start")), \
                      mock.patch.object(runtime.k3s, "api_port", return_value=24443), \
                      mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
                     self.assertIsNotNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: value})))
                     with self.assertRaisesRegex(AgentBoxError, f"{name}.*agent-box stop"):
                         runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: not value}))
+
+    def test_join_with_empty_credential_selections_warns_without_activating_old_choices(self):
+        """An empty selection needs no mount, even if the box remembers unused names or switches."""
+        flags = ("registries", "kubeconfigs", "cloud-profiles")
+        for enabled in (False, True):
+            original = runtime.Config()
+            credentials = original.credentials
+            credentials.registries.enabled = credentials.kubernetes.enabled = credentials.cloud.enabled = enabled
+            if not enabled:
+                credentials.registries.helm_repositories = ["old"]
+                credentials.kubernetes.files = ["old"]
+                credentials.cloud.aws = ["old"]
+            container, _ = self._live_box(original)
+            with (self.subTest(enabled=enabled), mock.patch.object(runtime, "runtime_config_base", return_value=runtime.Config()),
+                  mock.patch.object(project_config, "load", return_value={}),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+                options = LaunchOptions(overrides=dict.fromkeys(flags, True))
+                spec = runtime.existing_workspace_spec(self.workspace, options)
+                config = runtime.launch_config(options, box_policy=spec.creation_config._box_policy)
+                warnings = runtime.ineffective(config, options.overrides)
+                for key in flags:
+                    self.assertTrue(any(f"--{key} has nothing to forward" in line for line in warnings))
+                self.assertFalse(config.credentials.registries.active or config.credentials.kubernetes.active
+                                 or config.credentials.cloud.active)
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides=dict.fromkeys(flags, False)))
+
+    def test_join_cannot_substitute_other_credentials_for_an_explicit_selection(self):
+        """A matching switch cannot supply a missing profile, kubeconfig or registry login."""
+        saved = runtime.Config()
+        saved.credentials.registries.helm_repositories = ["wanted"]
+        saved.credentials.kubernetes.files = ["wanted"]
+        saved.credentials.cloud.aws = ["wanted"]
+        original = runtime.Config()
+        original.credentials.registries.enabled = original.credentials.kubernetes.enabled = original.credentials.cloud.enabled = True
+        original.credentials.registries.hosts = ["other"]
+        original.credentials.kubernetes.files = ["other"]
+        original.credentials.cloud.yc = ["other"]
+        container, _ = self._live_box(original)
+        with (mock.patch.object(runtime, "runtime_config_base", return_value=saved),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+            for name in ("registries", "kubeconfigs", "cloud-profiles"):
+                with self.subTest(name=name), self.assertRaisesRegex(AgentBoxError, f"{name}.*agent-box stop"):
+                    runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: True}))
 
     def test_explicit_mount_and_kvm_requests_are_checked_against_live_capabilities(self):
         """A matching subset of existing mounts can be requested without repeating all of them."""

@@ -41,8 +41,10 @@ Any nonempty `AGENT_BOX_NOTIFY_OFF` suppresses notices.
 For configured notices or opt-outs, local interactive Codex gets
 `--no-daemon` only on versions advertising it. Otherwise the daemon can reuse
 another client's hook environment. With Codex `--remote`, the server's hooks
-apply. Agent-box warns that `--notify` or an opt-out cannot reach them and
-continues the launch. Manage notices on the server. Local Codex launches without
+apply. Agent-box warns and continues with `--notify`. It refuses an opt-out
+because the server could still send replies to Telegram. Turn notices off on
+the server and drop `--no-notify` or clear `AGENT_BOX_NOTIFY_OFF` (including
+inherited values), or omit `--remote`. Local Codex launches without
 confirmed isolation and Codex external API launches send notices only.
 
 Saving or `agent-box config apply` writes hooks into `~/.claude/settings.json` and

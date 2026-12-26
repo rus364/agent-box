@@ -282,10 +282,12 @@ def _ownership(path, primary, contents, *, validate=_string_list, empty=None, se
 def verify_workflow_permissions(root, *, workflow_box=None):
     """Refuse active managed grants beyond the saved host choice without editing the profile."""
     from .config import load_config
+    from .runtime import retry_shared_change
 
     path = paths.agy_settings_path(root)
     marker = paths.agy_permissions_marker_path(root)
-    try:
+
+    def verify():
         try:
             marker.lstat()
         except FileNotFoundError:
@@ -315,6 +317,9 @@ def verify_workflow_permissions(root, *, workflow_box=None):
             if active.difference(wanted):
                 message = f"Managed workflow permissions in {path} exceed the saved host policy"
                 raise AgentBoxError(". ".join([message, *report]))
+
+    try:
+        retry_shared_change(verify)
     except (AgentBoxError, OSError, RecursionError, ValueError) as exc:
         raise AgentBoxError(f"Cannot verify Antigravity workflow permissions. {str(exc).rstrip('.')}. "
                             "Resolve the reported problem and run agent-box config apply from a host terminal.") from exc

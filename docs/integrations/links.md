@@ -24,7 +24,8 @@ it needs `agent-box stop`. Detached sessions keep it until the box ends. Browser
 profiles and host commands are not exposed. Nested boxes have no broker and
 only print links. If the broker fails to start, agent-box warns and falls back
 to printing links. Once any session is remote or headless, automatic opening
-stays off until the box stops.
+stays off until the box stops. If agent-box cannot disable automatic opening
+for a remote or headless session, it refuses the join or attachment.
 
 ## Local workstation
 

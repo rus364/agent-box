@@ -201,7 +201,34 @@ class RemovalTests(WorkspacesTestCase):
              contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(workspaces.main(["prune", "--yes"]), 1)
         self.assertEqual(remove.call_count, 2)
-        self.assertIn("kept workspace", err.getvalue())
+        self.assertIn("in use", err.getvalue())
+
+    def test_failure_after_shutdown_names_the_incomplete_cleanup_and_retry(self):
+        """A failed data deletion cannot promise that the user's box or sessions survived."""
+        sessions = runtime.HOST_SESSIONS_ROOT / self.box
+        sessions.mkdir(parents=True)
+        self.podman.volumes[1]["Labels"][runtime.NESTED_PODMAN_LABEL] = self.box
+        self.removed.cluster.side_effect = [AgentBoxError("volume busy"), None]
+        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(workspaces.main(["rm", self.box, STATE_ONLY, "--yes"]), 1)
+        self.removed.box.assert_called_once_with("agent-box-live-" + self.box)
+        self.removed.host_sessions.assert_called_once_with(sessions, previously_stopped=[])
+        self.assertNotIn("kept workspace", err.getvalue())
+        self.assertIn("incomplete", err.getvalue())
+        self.assertIn("k3s", err.getvalue())
+        self.assertIn("volume busy", err.getvalue())
+        self.assertIn(runtime.nested_podman_volume(self.box), err.getvalue())
+        self.assertIn(f"agent-box workspaces rm {self.box}", err.getvalue())
+        self.assertIn(f"removed workspace {STATE_ONLY}", out.getvalue())
+
+    def test_single_removal_names_the_remaining_volume_if_podman_fails(self):
+        """A retry should target the workspace that still owns the failed volume."""
+        self.removed.podman.side_effect = OSError("disk error")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(workspaces.main(["rm", PODMAN, "--yes"]), 1)
+        self.assertIn(runtime.nested_podman_volume(PODMAN), err.getvalue())
+        self.assertIn("disk error", err.getvalue())
+        self.assertIn(f"agent-box workspaces rm {PODMAN}", err.getvalue())
 
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):
@@ -325,6 +352,7 @@ class RemovalTests(WorkspacesTestCase):
             self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 1)
         self.assertIn(str(runtime.workspace_state_root(STATE_ONLY)), err.getvalue())
         self.assertIn(str(sessions), err.getvalue(), "a session directory may hold an unconsumed credential file")
+        self.assertIn(f"agent-box workspaces rm {STATE_ONLY}", err.getvalue())
 
     def test_deleting_needs_a_terminal_or_yes(self):
         with mock.patch.object(workspaces.sys, "stdin", mock.Mock(isatty=mock.Mock(return_value=False))):

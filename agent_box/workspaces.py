@@ -203,20 +203,31 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
             links.stop(item.id)
         except (OSError, ValueError) as exc:
             runtime.warn(str(exc))  # The broker ends itself once its box is gone.
-        if podman:
-            k3s.remove(item.id, root / "k3s", data=True)
-            runtime.remove_nested_podman_volume(item.id)
-        for directory in runtime.workspace_state_dirs(item.id):
-            if directory == root:
-                for child in root.iterdir() if root.is_dir() else ():
-                    if child.is_dir():
-                        shutil.rmtree(child, ignore_errors=True)
-                    elif child.name != runtime.WORKSPACE_LOCK_FILE:
-                        child.unlink(missing_ok=True)
-            elif not left or directory not in host_paths:
-                shutil.rmtree(directory, ignore_errors=True)
-    return left + [str(directory) for directory in runtime.workspace_state_dirs(item.id)
-                   if directory.exists() and _has_state(directory) and not (left and directory in host_paths)]
+        keep_host = bool(left)
+        try:
+            if podman:
+                volume = f"nested Podman volume {runtime.nested_podman_volume(item.id)}"
+                pending = f"k3s resources for {k3s.name(item.id)}"
+                if item.podman_volume:
+                    pending += f" and {volume}"
+                k3s.remove(item.id, root / "k3s", data=True)
+                pending = volume
+                runtime.remove_nested_podman_volume(item.id)
+            pending = "workspace state"
+            for directory in runtime.workspace_state_dirs(item.id):
+                if directory == root:
+                    for child in root.iterdir() if root.is_dir() else ():
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        elif child.name != runtime.WORKSPACE_LOCK_FILE:
+                            child.unlink(missing_ok=True)
+                elif not keep_host or directory not in host_paths:
+                    shutil.rmtree(directory, ignore_errors=True)
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+            # The box is already gone. Keep state for a retry if a resource still needs it.
+            left.append(f"{pending} ({exc})")
+        return left + [str(directory) for directory in runtime.workspace_state_dirs(item.id)
+                       if directory.exists() and _has_state(directory) and not (keep_host and directory in host_paths)]
 
 
 def _resolve(targets: list[str], items: list[Entry]) -> list[Entry]:
@@ -283,21 +294,19 @@ def main(args: list[str]) -> int:
         return 1
     status = 0
     for item in chosen:
+        retry = f"Retry with agent-box workspaces rm {item.id}"
         try:
             left = remove(item, podman, only_vanished=command == "prune")
-        except AgentBoxError as exc:
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
             # One workspace in use must not keep the others from being removed.
             if len(chosen) == 1:
-                raise
-            status = 1
-            print(f"agent-box: kept workspace {item.id}: {exc}", file=sys.stderr)
-            continue
+                raise AgentBoxError(f"removal of workspace {item.id} incomplete: {exc}. {retry}") from exc
+            left = [str(exc)]
         if left is None:
             print(f"agent-box: kept workspace {item.id}: {item.path} exists again", file=sys.stderr)
         elif left:
             status = 1
-            print(f"agent-box: workspace {item.id} could not be removed completely; delete by hand: "
-                  + ", ".join(left), file=sys.stderr)
+            print(f"agent-box: removal of workspace {item.id} incomplete: {', '.join(left)}. {retry}", file=sys.stderr)
         else:
             print(f"agent-box: removed workspace {item.id} ({item.path or 'unknown directory'})")
     return status

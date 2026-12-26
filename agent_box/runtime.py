@@ -51,7 +51,7 @@ from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, Freehand
                      HerdrStateUnavailable, LaunchRaced, ProfileRefreshError, SharedFileConflict, retried)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
-from .launch_options import LaunchOptions, ineffective
+from .launch_options import CREDENTIAL_SELECTIONS, LaunchOptions, ineffective
 from .mounts import (
     MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
@@ -1426,6 +1426,10 @@ def launch_config(options=None, *, box_policy=None):
                                     "end it with agent-box stop and rerun")
         apply_box_policy(config, box_policy)
         apply_box_policy(config._project_base, box_policy)
+        # An empty request must not activate unused names remembered by the box on snapshot replay.
+        for key, section in CREDENTIAL_SELECTIONS.items():
+            if overrides.get(key) and not getattr(config.credentials, section).active:
+                del overrides[key]
         config.box.browser.off = not browser_enabled
     launch_options.apply(config, overrides)
     config.box.network = requested_network(config.box.network, options)
@@ -3246,19 +3250,23 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         problem = networking.inspection_problem(shared.box.network, current, api_port)
         if problem:
             raise AgentBoxError(f"running workspace network: {problem}; end it with agent-box stop and rerun")
-        shared_flags = {"registries": shared.credentials.registries.enabled,
-                        "k3s": shared.box.k3s.enabled,
-                        "kubeconfigs": shared.credentials.kubernetes.enabled,
-                        "cloud-profiles": shared.credentials.cloud.enabled,
+        shared_flags = {"k3s": shared.box.k3s.enabled,
                         "links": shared.box.links.enabled,
                         "git-config": shared.credentials.git.full_config,
                         "gh-config": shared.credentials.github.config,
                         "glab-config": shared.credentials.gitlab.config}
-        for key, actual in shared_flags.items():
-            if key in options.overrides and options.overrides[key] != actual:
-                flag = f"--{key}" if options.overrides[key] else f"--no-{key}"
-                raise AgentBoxError(f"{flag} conflicts with the running workspace box's shared {key} access; "
-                                    "end it with agent-box stop and rerun with that option")
+        for key, value in options.overrides.items():
+            if key in CREDENTIAL_SELECTIONS:
+                section = CREDENTIAL_SELECTIONS[key]
+                actual = getattr(shared.credentials, section)
+                requested = replace(getattr(saved.credentials, section), enabled=value)
+                if requested == actual or not (requested.active or actual.active):
+                    continue
+            elif key not in shared_flags or value == shared_flags[key]:
+                continue
+            flag = f"--{key}" if value else f"--no-{key}"
+            raise AgentBoxError(f"{flag} conflicts with the running workspace box's shared {key} access; "
+                                "end it with agent-box stop and rerun with that option")
         if not options.kvm and any(device.get("PathOnHost") == "/dev/kvm"
                                    for device in current.get("HostConfig", {}).get("Devices", []) or []):
             raise AgentBoxError("--no-kvm conflicts with the running workspace box's /dev/kvm device; "
@@ -4030,9 +4038,21 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
     return True
 
 
-def warn_links(exc) -> None:
-    """Link forwarding is a convenience: without its broker a box still starts and shows each URL."""
-    warn(f"host link forwarding is unavailable: {exc}; links opened in the box are only displayed")
+def refresh_workspace_links(workspace_id, name, *, creating=None) -> None:
+    """A new box has no old broker. A join must first rule out stale desktop access."""
+    try:
+        if creating is None:
+            links.reattach(workspace_id, name)
+        else:
+            links.ensure(workspace_id, name, creating.links, host_network=creating.network.mode == "host")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if creating is None:
+            try:
+                links.withdraw_stale_desktop(workspace_id)
+            except (OSError, ValueError) as failure:
+                raise AgentBoxError(f"Cannot disable automatic opening in the host browser ({failure}). "
+                                    "Restore access to the link settings or run agent-box stop and relaunch") from failure
+        warn(f"host link forwarding is unavailable: {exc}; open displayed links manually")
 
 
 def launch_in_workspace_container(
@@ -4127,14 +4147,8 @@ def launch_in_workspace_container(
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.creation_config.box.links.enabled:
-                try:
-                    if spec.admitted_id:
-                        links.reattach(spec.runtime_state.root.name, spec.name)
-                    else:
-                        links.ensure(spec.runtime_state.root.name, spec.name, spec.creation_config.box.links,
-                                     host_network=spec.creation_config.box.network.mode == "host")
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    warn_links(exc)
+                refresh_workspace_links(spec.runtime_state.root.name, spec.name,
+                                        creating=None if spec.admitted_id else spec.creation_config.box)
             # Only now does the box match this launch: a launch refused for
             # mounting differently must not rewrite a running box's logins.
             for problem in [*registries.sync(spec.creation_config, spec.runtime_state.root.name),
@@ -4220,15 +4234,19 @@ def notification_opt_out(config, environment):
 
 
 def check_codex_remote_notifications(agent, rest, config, env):
-    if agent != "codex" or not (
-        getattr(config, "_launch", {}).get("notify") is True or notification_opt_out(config, env)
-    ):
+    if agent != "codex":
+        return
+    off = notification_opt_out(config, env)
+    if not off and not getattr(config, "_launch", {}).get("notify"):
         return
     if host_interactive_invocation(agent, rest) and any(
         arg.partition("=")[0] == "--remote" for arg in codex_launch_tokens(rest)
     ):
-        warn("Codex --remote runs Stop hooks in the existing server's environment; this launch's notification "
-             "choice (--notify, --no-notify or AGENT_BOX_NOTIFY_OFF) does not reach it")
+        reason = "Codex --remote runs Stop hooks in the existing server's environment."
+        if off:
+            raise AgentBoxError(f"{reason} Replies could still reach Telegram. Turn notices off on the server "
+                                "and drop --no-notify or unset AGENT_BOX_NOTIFY_OFF, or omit --remote.")
+        warn(f"{reason} --notify does not reach the server")
 
 
 def codex_notification_session(config, rest, env, *, granted):
@@ -5327,10 +5345,7 @@ def _attach(args, workspace_root, observe_desktop, container_id, recovery_scope)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
             bridge = not inside_box() and bool(separator) and agent in LAUNCH_AGENTS
-            try:
-                links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                warn_links(exc)
+            refresh_workspace_links(workspace_runtime_state(workspace).root.name, workspace_name)
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
             argv = exec_argv(name, workspace, command, [])
@@ -5626,7 +5641,7 @@ def mark_agy_box_setup(root, container_id):
 
 def defer_agy_box_setup(root, errors):
     try:
-        agy_settings.clear_workspace_setup(root)
+        retry_shared_change(agy_settings.clear_workspace_setup, root)
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Could not defer Antigravity profile setup for {root} ({exc})")
 
@@ -5657,7 +5672,7 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
             profile = inspect_agy_box_profile(container, root)
             if profile is None:
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
-            receipt, _ = agy_settings.read_workspace_setup(root)
+            receipt, _ = retry_shared_change(agy_settings.read_workspace_setup, root)
             ready = receipt == f"{identifier}\n".encode()
             saved = load_config()
             if ready and not profile.skills_error and not os.path.lexists(
@@ -5672,7 +5687,7 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
                     raise AgentBoxError(profile.skills_error)
                 return [profile.skills_error, *report]
             if not ready:
-                mark_agy_box_setup(root, identifier)
+                retry_shared_change(mark_agy_box_setup, root, identifier)
             return report
     except (AgentBoxError, OSError, ValueError) as exc:
         if spec.check_agy or spec.requires_agy_profile:
@@ -5843,7 +5858,8 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
             home_error = str(exc)
     for path in instructions:
         try:
-            delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
+            retry_shared_change(delegation_grant.reconcile, path, enabled, report,
+                                retry=cleanup_errors is None, cleanup_errors=cleanup_errors)
         except (AgentBoxError, OSError) as exc:
             errors.append(f"Cannot reconcile delegation grant in {path} ({exc})")
     # Never downgrade a separate grant failure to an optional home problem.
@@ -5872,8 +5888,9 @@ def _freehand_integrations(config: Config | None, report, *, cleanup_errors=None
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
-        freehand_settings.reconcile(notifications=config is not None and config.host.notifications.usable,
-                                    isolated_browser=config is not None and config.box.browser.enabled, report=report)
+        retry_shared_change(freehand_settings.reconcile, retry=cleanup_errors is None,
+                            notifications=config is not None and config.host.notifications.usable,
+                            isolated_browser=config is not None and config.box.browser.enabled, report=report)
     except AgentBoxError as exc:
         errors.append(str(exc))
     if cleanup_errors is None and errors:
@@ -5886,6 +5903,12 @@ def _allow_host_apply(saved_host=False):
 
 #: Shorter than a launch's pauses: an editor's save takes a moment.
 APPLY_RACE_DELAYS = (0.2, 1.0)
+
+
+def retry_shared_change(operation, *args, retry=True, **kwargs):
+    """Retry before an integration collects errors as text. Uninstall keeps its original stop conditions."""
+    return retried(lambda: operation(*args, **kwargs), SharedFileConflict, warn,
+                   delays=APPLY_RACE_DELAYS if retry else ())
 
 
 def apply_config(config: Config, **options) -> list[str]:
@@ -5958,7 +5981,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
 
         def reconcile(operation, path, needed, **options):
             try:
-                if operation(root, report=report, **options):
+                if retry_shared_change(operation, root, report=report, **options):
                     report.append(f"reconciled Antigravity configuration in {path}")
             except (AgentBoxError, OSError, ValueError) as exc:
                 message = f"preserved {path} ({exc})"
@@ -5997,7 +6020,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
         saved = getattr(config, "_project_base", config)
         if not saved.host.herdr_desktop or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME):
             report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace, cleanup_errors=agy_errors))
-        agy_errors.extend(agy_bridge.cleanup(agy_workspace, report=report))
+        agy_errors.extend(agy_bridge.cleanup(agy_workspace, report=report, retry=True))
         check_agy_errors()
         return report
 
@@ -6059,9 +6082,8 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
                     reconcile_agy(root, container=True, skills_dir=None, revoke_only=True)
                 else:
                     reconcile_agy(root, container=True, skills_dir=profile.skills, workflow_box=profile.container)
-            agy_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
-            for root in profiles:
-                agy_errors.extend(agy_bridge.cleanup(root, report=report))
+            for root in (paths.CONTAINER_AGY_ROOT, *profiles):
+                agy_errors.extend(agy_bridge.cleanup(root, report=report, retry=True))
     # Shared homes use saved settings. A conflict in either profile must leave
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
@@ -6085,7 +6107,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     for root, profile in profiles.items():
         if profile is not None:
             try:
-                mark_agy_box_setup(root, profile.container["Id"])
+                retry_shared_change(mark_agy_box_setup, root, profile.container["Id"])
             except (AgentBoxError, OSError, ValueError) as exc:
                 receipt = root / agy_settings.WORKSPACE_SETUP
                 agy_errors.append(f"Could not record Antigravity workspace setup at {receipt} ({exc})")
@@ -6094,12 +6116,8 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     return report
 
 
-def _file_bytes(path: Path) -> bytes | None:
-    """For telling a change from a no-op: None when there is nothing readable."""
-    try:
-        return path.read_bytes()
-    except OSError:
-        return None
+class _DesktopFileConflict(SharedFileConflict, HerdrApplyError):
+    """Apply retries a concurrent save. A lasting one still defers Desktop setup at launch."""
 
 
 def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None,
@@ -6132,8 +6150,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                     claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=enabled, report=report)
             else:
                 statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
-                before = _file_bytes(settings)
-                claude_settings.reconcile_claude_settings(
+                changed = claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
                     telegram_control=bool(config.host.notifications.control_user),
                     herdr_desktop=enabled if manage else None, report=report, shared=True)
@@ -6148,7 +6165,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
         else:
             if not (first_use or hooks_only):
-                if _file_bytes(settings) != before:
+                if changed:
                     report.append(f"reconciled {settings}"
                                   + ("" if statusline is not None else " (status line left untouched)"))
                 elif statusline is None:
@@ -6182,7 +6199,8 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
     except HerdrApplyError:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
-        raise HerdrApplyError(f"{exc}. Resolve the reported problem and run agent-box config apply") from exc
+        error = _DesktopFileConflict if isinstance(exc, SharedFileConflict) else HerdrApplyError
+        raise error(f"{exc}. Resolve the reported problem and run agent-box config apply") from exc
     return report
 
 

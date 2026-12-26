@@ -1091,7 +1091,7 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                 prepare.assert_called_once_with(settings, workspace, "codex", [])
 
     def test_codex_remote_requires_server_owned_notifications_on_host_and_in_box(self):
-        """Say which client choices cannot reach the server, without refusing the connection."""
+        """A server can ignore the client's request for notices, but must never defeat an opt-out."""
         from agent_box import launch_options, project_config
 
         workspace = Workspace(Path(self._state_tmp.name), Path(self._state_tmp.name))
@@ -1100,23 +1100,25 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
         remote_equals = ["--remote=" + endpoint]
         off = notify.NOTIFY_OFF_ENV
         cases = (
-            (["--no-notify"], remote, {}, {}, True),
-            (["--notify"], remote_equals, {}, {}, True),
-            (["--env", off + "=1"], remote_equals, {}, {}, True),
-            ([], remote, {off: "1"}, {}, True),
-            ([], remote, {}, {off: "1"}, True),
-            ([], remote, {}, {}, False),
-            (["--env", off + "="], remote, {off: "1"}, {}, False),
-            (["--no-notify"], ["--", *remote_equals], {}, {}, False),
-            (["--no-notify", "--remote-control"], ["prompt"], {}, {}, False),
+            (["--no-notify"], remote, {}, {}, "refuse"),
+            (["--notify"], remote_equals, {}, {}, "warn"),
+            (["--env", off + "=1"], remote_equals, {}, {}, "refuse"),
+            (["--notify", "--env", off + "=0"], remote, {}, {}, "refuse"),
+            (["--env", off], remote, {off: "1"}, {}, "refuse"),
+            ([], remote, {off: "1"}, {}, "refuse"),
+            ([], remote, {}, {off: "1"}, "refuse"),
+            ([], remote, {}, {}, "allow"),
+            (["--env", off + "="], remote, {off: "1"}, {}, "allow"),
+            (["--no-notify"], ["--", *remote_equals], {}, {}, "allow"),
+            (["--no-notify", "--remote-control"], ["prompt"], {}, {}, "allow"),
         )
         for host in (False, True):
-            for flags, args, shell, saved, ignored in cases:
+            for flags, args, shell, saved, outcome in cases:
                 config = Config()
                 config.host.notifications = NotificationsConfig(True, "fixture", "42")
                 config.box.env.set = saved
                 options, rest = launch_options.parse([*flags, "codex", *args])
-                with (self.subTest(host=host, flags=flags, args=args, shell=shell, saved=saved, ignored=ignored),
+                with (self.subTest(host=host, flags=flags, args=args, shell=shell, saved=saved),
                       mock.patch.dict(os.environ, shell, clear=True),
                       mock.patch.object(project_config, "load", return_value={}),
                       mock.patch.object(runtime, "load_config", return_value=config),
@@ -1127,14 +1129,15 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                       mock.patch.object(runtime.shutil, "which", return_value="/fixture/codex"),
                       mock.patch.object(runtime, "workspace_runtime_state", side_effect=RuntimeError("launch admitted")),
                       mock.patch.object(runtime, "prepare_repository_guidance", side_effect=RuntimeError("launch admitted"))):
-                    with mock.patch.object(runtime, "warn") as warn, \
-                            self.assertRaisesRegex(RuntimeError, "launch admitted"):
+                    expected = (AgentBoxError, "Codex --remote.*off on the server.*drop") if outcome == "refuse" else (
+                        RuntimeError, "launch admitted")
+                    with mock.patch.object(runtime, "warn") as warn, self.assertRaisesRegex(*expected):
                         if host:
                             runtime.host_main(rest[0], rest[1:], options)
                         else:
                             runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options)
                     self.assertEqual(any("Codex --remote runs Stop hooks" in str(call) for call in warn.call_args_list),
-                                     ignored)
+                                     outcome == "warn")
 
     def test_host_and_box_grant_control_only_with_the_launch_policy_confirmed(self):
         """Keep outbound notices when Codex cannot prove per-launch hook isolation."""

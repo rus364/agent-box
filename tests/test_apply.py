@@ -15,10 +15,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, delegation_grant, paths, runtime, upgrades
+from agent_box import agy, agy_bridge, agy_settings, atomicio, claude_settings, codex_settings, cli, config as config_module, delegation_grant, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.config_menu import EditResult
-from agent_box.errors import AgentBoxError, AgyRefreshError, FreehandRefreshError, ProfileRefreshError, SharedFileConflict
+from agent_box.errors import AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, ProfileRefreshError, SharedFileConflict
 from agent_box.workspace import Workspace
 
 
@@ -91,6 +91,26 @@ class ApplyConfigTests(unittest.TestCase):
         config.workflow.enabled = True
         config.workflow.worker.tiers["1"] = [{"provider": "codex", "model": "chosen-model", "effort": "medium", "speed": "inherit", "api_provider": ""}]
         return config
+
+    @contextlib.contextmanager
+    def editor_save(self, *targets, contents=None):
+        """Replace each file once between stat and open, including reads through pinned directories."""
+        pending = set(targets)
+        lstat = Path.lstat
+
+        def save(path, *args, **kwargs):
+            observed = lstat(path, *args, **kwargs)
+            if any(path.name == target.name for target in pending) and (resolved := path.resolve()) in pending:
+                pending.remove(resolved)
+                replacement = path.with_suffix(".save")
+                replacement.write_bytes(path.read_bytes() if contents is None else contents)
+                replacement.replace(path)
+            return observed
+
+        with (mock.patch.object(Path, "lstat", save), mock.patch.object(runtime, "warn") as warn, mock.patch("time.sleep")):
+            yield warn
+        self.assertFalse(pending)
+        self.assertIn("trying again", str(warn.call_args_list))
 
     @contextlib.contextmanager
     def inspect_agy_box(self, workspace, *, running=True, current=True, mounts=()):
@@ -319,7 +339,8 @@ class ApplyConfigTests(unittest.TestCase):
             agy_settings.reconcile_settings(profile, workflow_permissions=True, statusline=True,
                                             container=True, workflow_box=container)
             before = _tree(profile)
-            self.assertEqual(runtime.prepare_agy_box_profile(spec, reconcile=False), [])
+            with self.editor_save(settings):
+                self.assertEqual(runtime.prepare_agy_box_profile(spec, reconcile=False), [])
             with self.mounted_workflow(replacement):
                 with self.assertRaisesRegex(AgentBoxError, "Cannot verify a writable Antigravity workflow bind"):
                     runtime.prepare_agy_box_profile(spec, reconcile=False)
@@ -1149,6 +1170,7 @@ class ApplyConfigTests(unittest.TestCase):
         config_module.save_config(self._fully_enabled())
         with (mock.patch.object(upgrades, "in_session", return_value=False),
               mock.patch.object(agy_settings, "reconcile_hooks", side_effect=SharedFileConflict("concurrent save")),
+              mock.patch("time.sleep"),
               contextlib.redirect_stderr(io.StringIO()) as log):
             upgrades.before_launch()
         self.assertIn("concurrent save", log.getvalue())
@@ -1361,7 +1383,7 @@ class ApplyConfigTests(unittest.TestCase):
             writer(path, *args, **kwargs)
 
         with mock.patch.object(upgrades, "in_session", return_value=False):
-            with mock.patch.object(delegation_grant, "write_shared_text", side_effect=conflict):
+            with mock.patch.object(delegation_grant, "write_shared_text", side_effect=conflict), mock.patch("time.sleep"):
                 with self.assertRaisesRegex(AgentBoxError, "AGENTS.md.*busy editor") as failure:
                     upgrades.reconcile()
             self.assertIn(f"overlapping hand-written delegation grant in {claude}", str(failure.exception))
@@ -1756,23 +1778,87 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.NOTIFY_HOOK])
 
     def test_a_save_that_raced_a_running_cli_is_applied_again(self):
-        """Claude and Codex save their settings while running; asking the user to repeat the command helps nobody."""
-        busy = SharedFileConflict("settings changed while saving")
-        with (mock.patch.object(runtime, "_apply_config", side_effect=[busy, ["applied"]]) as apply,
-              mock.patch.object(runtime, "warn") as warn, mock.patch("time.sleep")):
-            self.assertEqual(runtime.apply_config(Config()), ["applied"])
-        self.assertEqual(apply.call_count, 2)
-        self.assertIn("trying again", warn.call_args.args[0])
-        with (mock.patch.object(runtime, "_apply_config", side_effect=busy) as apply,
-              mock.patch.object(runtime, "warn"), mock.patch("time.sleep"),
-              self.assertRaisesRegex(SharedFileConflict, "changed while saving")):
+        """Retry against the editor's bytes and keep a persistent conflict eligible for a later refresh."""
+        config = self._fully_enabled()
+        config_module.save_config(config)
+        exchange = atomicio._exchange_files
+        for path in (self.claude / "settings.json", runtime.CODEX_HOME / "hooks.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for persistent in (False, True):
+                path.write_text("{}")
+                writes = 0
+
+                def save(staged, destination):
+                    nonlocal writes
+                    if destination == path:
+                        writes += 1
+                        if persistent or writes == 1:
+                            path.write_text(json.dumps({"editor": writes}))
+                    exchange(staged, destination)
+
+                with (self.subTest(path=path, persistent=persistent),
+                      mock.patch.object(atomicio, "_exchange_files", side_effect=save),
+                      mock.patch.object(runtime, "warn") as warn, mock.patch("time.sleep")):
+                    if persistent:
+                        with (mock.patch.object(upgrades, "in_session", return_value=False),
+                              mock.patch.object(cli.sys, "argv", ["agent-box", "config", "apply"]),
+                              contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaises(SystemExit) as result):
+                            cli.main()
+                        self.assertEqual(result.exception.code, 1)
+                        self.assertRegex(log.getvalue(), "changed during apply.*agent-box config apply")
+                        self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+                        self.assertEqual(writes, 3)
+                        self.assertEqual(json.loads(path.read_text()), {"editor": 3})
+                    else:
+                        runtime.apply_config(config)
+                        self.assertEqual(writes, 2)
+                        merged = json.loads(path.read_text())
+                        self.assertEqual(merged["editor"], 1)
+                        self.assertIn("Stop", merged["hooks"])
+                    self.assertEqual(sum("trying again" in str(call) for call in warn.call_args_list), writes - 1)
+
+    def test_provider_error_reports_do_not_hide_a_single_editor_save(self):
+        """An edit during the first read can be merged before reporting an incomplete refresh."""
+        config = self._fully_enabled()
+        config.workflow.delegation_grant = True
+        config.box.tools.groups["freehand"] = True
+        grant = self.claude / "CLAUDE.md"
+        hooks = paths.agy_hooks_path()
+        freehand = paths.FREEHAND_HOME / "config.json"
+        for path in (grant, hooks, freehand):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
+        # Disabling Desktop gives its independent cleanup pass the first read of hooks.json.
+        for target, expected, desktop in ((grant, "BEGIN AGENT-BOX delegation", True), (hooks, agy_settings.NOTIFY_KEY, True),
+                                          (freehand, "post_turn", True), (hooks, agy_settings.NOTIFY_KEY, False)):
+            config.host.herdr_desktop = desktop
+            with self.subTest(path=target, desktop=desktop), self.editor_save(target, contents=b'{"editor": true}'):
+                runtime.apply_config(config)
+                self.assertIn('"editor": true', target.read_text())
+                self.assertIn(expected, target.read_text())
+
+    def test_antigravity_maintenance_rechecks_busy_receipts_and_idle_browser_registrations(self):
+        """A concurrent save can finish while cleanup is waiting. Recheck ownership on retry."""
+        root = paths.agy_state_root(self.state, "0123456789abcdef")
+        root.mkdir(parents=True)
+        runtime.mark_agy_box_setup(root, "b" * 64)
+        receipt = root / agy_settings.WORKSPACE_SETUP
+        registry = self._temporary_agy_browser(root)
+        with self.editor_save(registry, receipt) as warn, self.inspect_agy_box(root) as container:
             runtime.apply_config(Config())
-        self.assertEqual(apply.call_count, 3)
-        # A customized profile is not a race: repeating would only slow every launch until it is fixed.
-        with (mock.patch.object(runtime, "_apply_config", side_effect=ProfileRefreshError("kept")) as apply,
+            self.assertEqual(receipt.read_text().strip(), container["Id"])
+            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
+            self.assertIn(str(registry), str(warn.call_args_list))
+        with self.editor_save(receipt), mock.patch.object(runtime, "agy_workspace_inventory", return_value=[]):
+            runtime.apply_config(Config())
+            self.assertFalse(receipt.exists())
+
+    def test_a_customized_profile_does_not_delay_every_apply(self):
+        """An owner edit needs a decision and cannot be cleared by a retry."""
+        with (mock.patch("agent_box.agent_profiles.sync", side_effect=ProfileRefreshError("kept")) as sync,
               self.assertRaises(ProfileRefreshError)):
             runtime.apply_config(Config())
-        self.assertEqual(apply.call_count, 1)
+        sync.assert_called_once()
 
     def test_broken_codex_config_does_not_block_other_launches(self):
         """A Claude launch has no use for the Codex file, so its repair is deferred and retried, not demanded."""
@@ -1860,6 +1946,24 @@ class ApplyConfigTests(unittest.TestCase):
         report = " ".join(runtime.apply_config(self._enabled()))
         self.assertIn("ab-tracker", report)
         self.assertIn(str(self.claude / "settings.json"), report)
+
+    def test_apply_report_never_opens_a_claude_settings_fifo(self):
+        """Opening the path for a before/after comparison would wait indefinitely for a writer."""
+        self.claude.mkdir(parents=True)
+        settings = self.claude / "settings.json"
+        os.mkfifo(settings)
+        read_bytes = Path.read_bytes
+
+        def guarded_read(path):
+            self.assertNotEqual(path, settings, "unsafe read of the settings FIFO")
+            return read_bytes(path)
+
+        with (mock.patch.object(Path, "read_bytes", guarded_read),
+              mock.patch("time.sleep") as pause,
+              self.assertRaisesRegex(HerdrApplyError, "non-regular settings file")):
+            runtime.apply_config(Config())
+        pause.assert_not_called()
+        self.assertTrue(settings.is_fifo())
 
     def test_a_repeated_apply_reports_no_change(self):
         """Naming untouched files and skills as applied hides the run that really changed something."""

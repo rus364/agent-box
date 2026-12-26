@@ -508,11 +508,13 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, telegram_c
 
 
 def reconcile_agy_hooks(enabled, root, *, cleanup_errors=None):
-    from . import agy_settings
+    from . import agy_settings, runtime
     path = paths.agy_hooks_path(root)
     report = []
     try:
-        if agy_settings.reconcile_hooks(root, herdr_desktop=enabled, report=report):
+        # Without an error list the conflict can still reach apply_config's outer retry.
+        if runtime.retry_shared_change(agy_settings.reconcile_hooks, root, herdr_desktop=enabled, report=report,
+                                       retry=cleanup_errors is not None):
             report.append(f"updated Herdr session identity hooks in {path}")
     except (AgentBoxError, OSError, ValueError) as exc:
         message = f"Herdr Desktop: preserved {path} ({exc})"

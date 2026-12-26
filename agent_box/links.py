@@ -591,6 +591,30 @@ def reattach(workspace_id: str, container: str) -> None:
            host_network=context.get("host_network", False))
 
 
+def withdraw_stale_desktop(workspace_id: str) -> None:
+    """After a failed join update, a live broker may still see the previous desktop."""
+    from .config import LinksConfig
+    path = context_file(workspace_id)
+    try:
+        context = read_json(path)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        context = None
+    if isinstance(context, dict):
+        if not context.get("desktop"):
+            return
+        policy = context.get("policy")
+        if isinstance(policy, dict) and policy.get("open_browser") is False:
+            return
+        if remote_context(LinksConfig.from_dict(policy))["desktop"]:
+            return
+    # The broker rereads this file for every URL. Without it, even a later
+    # local attachment cannot restore automatic opening until box recreation.
+    private_directory(LINKS_RUNTIME_DIR)
+    path.unlink(missing_ok=True)
+
+
 def main(args: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Open web links from a workspace box")
     sub = parser.add_subparsers(dest="action", required=True)

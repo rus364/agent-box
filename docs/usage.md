@@ -163,7 +163,8 @@ or run `agent-box stop` and relaunch. Shared settings take effect in the next bo
 
 For `--registries`, `--kubeconfigs` and `--cloud-profiles`, choose what to forward
 in `agent-box config`. If the selection is empty, agent-box warns and continues
-without those credentials.
+without those credentials, including when joining a box with nothing forwarded.
+An explicit selection must match the credentials already shared by the box.
 
 ```bash
 agent-box stop                  # end the box, its sessions and its k3s cluster
@@ -184,7 +185,9 @@ Both deletions list what they remove and ask first; `--yes` skips the question a
 is required without a terminal. `prune` leaves `(unknown)` directories alone,
 which `rm ID` removes. Workspaces with a box or cluster need Podman so shutdown
 can be verified. Save any needed workspace conversations and files first. If
-removal leaves data behind, inspect the reported paths before cleaning up.
+removal stops partway, the box and sessions may already be gone. Check the
+remaining resources, correct the reported problem and retry
+`agent-box workspaces rm ID`.
 
 ## Networking
 

@@ -85,6 +85,7 @@ BY_NAME = {option.name: option for option in OPTIONS}
 FLAGS = {**{f"--{o.name}": (o, True) for o in OPTIONS if o.form != "negated"},
          **{f"--no-{o.name}": (o, False) for o in OPTIONS if o.form != "switch"}}
 WORKFLOW_KEYS = {o.name for o in OPTIONS if o.group == WORKFLOW and o.name != "workflow"}
+CREDENTIAL_SELECTIONS = {"registries": "registries", "kubeconfigs": "kubernetes", "cloud-profiles": "cloud"}
 
 
 @dataclass
@@ -249,12 +250,8 @@ def apply(config, overrides):
             config.credentials.gitlab.config = value
         elif key == "git-config":
             config.credentials.git.full_config = value
-        elif key == "registries":
-            config.credentials.registries.enabled = value
-        elif key == "kubeconfigs":
-            config.credentials.kubernetes.enabled = value
-        elif key == "cloud-profiles":
-            config.credentials.cloud.enabled = value
+        elif key in CREDENTIAL_SELECTIONS:
+            getattr(config.credentials, CREDENTIAL_SELECTIONS[key]).enabled = value
         elif key == "k3s":
             config.box.k3s.enabled = value
         elif key == "links":
@@ -297,11 +294,10 @@ def apply(config, overrides):
 def ineffective(config, overrides, *, session=False):
     """Flags accepted for this launch that change nothing; the launch goes on without them."""
     lines = []
-    chosen = config.credentials.registries
-    if overrides.get("registries") and not (chosen.hosts or chosen.helm_repositories):
+    if overrides.get("registries") and not config.credentials.registries.active:
         lines.append("--registries has nothing to forward; choose registry hosts or Helm repositories "
                      "in agent-box config (Credentials > Container registries)")
-    if overrides.get("kubeconfigs") and not config.credentials.kubernetes.files:
+    if overrides.get("kubeconfigs") and not config.credentials.kubernetes.active:
         lines.append("--kubeconfigs has nothing to forward; choose kubeconfig files "
                      "in agent-box config (Credentials > Kubernetes configs)")
     if overrides.get("cloud-profiles") and not config.credentials.cloud.active:
