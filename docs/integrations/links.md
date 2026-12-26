@@ -23,10 +23,8 @@ The broker belongs to the whole box, so every process in it can use it. Changing
 it needs `agent-box stop`. Detached sessions keep it until the box ends. Browser
 profiles and host commands are not exposed. Nested boxes have no broker and
 only print links. If the broker fails to start, agent-box warns and prints
-links. The next join or attachment retries forwarding. If the broker loses its
-settings, agent-box restores forwarding only when the current global and
-personal settings allow links and the box has the broker socket mount. A
-one-time `--links` grant alone cannot restore lost settings.
+links. The next join or attachment retries forwarding using the box's original
+settings.
 
 Automatic opening stays off until the box stops if any session is remote or
 headless or the broker lost its settings. If agent-box cannot disable automatic

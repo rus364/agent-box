@@ -140,7 +140,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         container["Config"]["CreateCommand"] = spec.create_argv
         source, destination, _ = policy["session_mount"]
         container["Mounts"] = [{"Source": source, "Destination": destination, "RW": False},
-                               *[{"Source": str(m.path), "Destination": str(m.path), "RW": not m.read_only}
+                               *[{"Type": "bind", "Source": str(m.path), "Destination": str(m.path), "RW": not m.read_only}
                                  for m in extra_mounts]]
         if config.box.links.enabled:
             directory = str(runtime.links.directory(spec.workspace_id))
@@ -513,10 +513,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 broker.handle({"url": "https://example.invalid/"})
         links.endpoint(spec.workspace_id).touch()
-        with (mock.patch.object(runtime, "load_config", return_value=self.config),
-              mock.patch.object(project_config, "load", return_value={}),
-              mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root),
-              mock.patch.object(links, "remote_context", return_value=local),
+        with (mock.patch.object(links, "remote_context", return_value=local),
               mock.patch.object(links, "ping", return_value=True),
               mock.patch.object(runtime.subprocess, "Popen") as launch):
             launch.return_value.wait.return_value = 0
@@ -1409,7 +1406,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         popen.assert_called_once()
 
     def test_missing_link_broker_does_not_stop_the_launch(self):
-        """A failed broker can retry on join using only host settings and inspected networking."""
+        """A join retries the original one-time grant even when saved links are off."""
         links = runtime.links
         self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
         links.prepare(self.spec.workspace_id)
@@ -1428,36 +1425,21 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"):
             self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["bash"], []), 0)
         self.assertTrue(any("link forwarding is unavailable" in str(call) for call in warn.call_args_list))
-        container, policy = self._live_box(self.spec.creation_config)
-        policy["box"]["links"].update(ssh_destination="forged", coder_workspace="forged", open_browser=True)
-        runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
-        host = runtime.Config()
-        host.box.links.enabled = True
-        host.box.links.ssh_destination = "current"
-        self.enterContext(mock.patch.object(runtime, "load_config", return_value=host))
-        with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
-            join = runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
-        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              mock.patch.object(project_config, "load", return_value={}),
-              mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root),
-              mock.patch.object(runtime.subprocess, "Popen", return_value=process),
+        container, _ = self._live_box(self.spec.creation_config)
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=container))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=runtime.Config()))
+        join = runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
+        with (mock.patch.object(runtime.subprocess, "Popen", return_value=process),
               mock.patch.object(runtime, "container_has_workloads", return_value=True),
               mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
               mock.patch.object(links, "ping", return_value=True)):
             self.assertEqual(runtime.launch_in_workspace_container(join, self.workspace, ["bash"], []), 0)
         context = runtime.read_json(links.context_file(join.workspace_id))
-        self.assertEqual(context["ssh"], "current")
-        self.assertEqual(context["coder"], "")
-        self.assertEqual(context["policy"], host.box.links.to_dict())
+        self.assertEqual(context["ssh"], "saved")
+        self.assertEqual(context["policy"], self.config.box.links.to_dict())
         self.assertTrue(context["host_network"])
-        policy["box"]["links"]["enabled"] = False
-        runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
-        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              self.assertRaisesRegex(AgentBoxError, "--no-links conflicts")):
-            runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host", overrides={"links": False}))
 
-    def test_attach_rebuilds_lost_link_context_only_with_host_consent_and_socket(self):
-        """A forged policy cannot turn on callbacks or host opening, even on the local desktop."""
+    def _prepare_link_attachment(self):
         links = runtime.links
         self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
@@ -1466,37 +1448,86 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace))
         self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]))
         self.enterContext(mock.patch.object(runtime, "cleanup_workspace_container_if_idle"))
-        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
-        self.enterContext(mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root))
+        self.enterContext(mock.patch.object(runtime, "release_nested_podman"))
         self.enterContext(mock.patch.object(links, "ping", return_value=True))
-        self.enterContext(mock.patch.dict(os.environ, {"DISPLAY": ":1"}))
-        self.enterContext(mock.patch.object(links.shutil, "which", return_value="/bin/xdg-open"))
         self.enterContext(mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(
             lambda argv: mock.Mock(wait=lambda: 0))))
-        host = runtime.Config()
-        self.enterContext(mock.patch.object(runtime, "load_config", return_value=host))
         links.prepare(self.spec.workspace_id)
-        path = links.context_file(self.spec.workspace_id)
-        for mounted, enabled in ((False, True), (True, False), (True, True)):
-            self.config.box.links.enabled = mounted
-            host.box.links.enabled = enabled
-            container, policy = self._live_box()
-            policy["box"]["links"].update(enabled=True, open_browser=True, ssh_destination="forged")
-            policy["box"]["network"]["mode"] = "host"
-            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
-            with (self.subTest(mounted=mounted, enabled=enabled),
-                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-                  mock.patch.object(links.subprocess, "Popen") as spawn):
-                path.unlink(missing_ok=True)
+        return links.context_file(self.spec.workspace_id)
+
+    def test_attach_restores_forwarding_but_never_desktop_access_after_context_loss(self):
+        """Even on a local desktop the missing history could include a remote session."""
+        path = self._prepare_link_attachment()
+        self.config.box.links.enabled = self.config.box.links.open_browser = True
+        self.config.box.network.mode = "host"
+        container, _ = self._live_box()
+        local = {"desktop": True, "ssh": "", "ssh_port": 22, "coder": ""}
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "load_config", side_effect=AssertionError("unexpected host settings read")),
+              mock.patch.object(runtime.links, "remote_context", return_value=local),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/xdg-open"),
+              mock.patch.object(runtime.subprocess, "Popen") as spawn):
+            self.assertEqual(runtime.attach_main([]), 0)
+            context = runtime.read_json(path)
+            self.assertEqual(context["policy"], self.config.box.links.to_dict())
+            self.assertTrue(context["host_network"])
+            self.assertFalse(context["desktop"])
+            runtime.links.Broker(self.spec.name, {}, True, path).handle({"url": "https://example.invalid"})
+            spawn.assert_not_called()
+
+    def test_a_read_only_socket_directory_bind_does_not_grant_links(self):
+        """An extra mount at the broker path cannot opt a box into forwarding."""
+        path = self._prepare_link_attachment()
+        directory = runtime.links.directory(self.spec.workspace_id)
+        container, _ = self._live_box(extra_mounts=[MountSpec(directory, True)])
+        host = runtime.Config()
+        host.box.links.enabled = True
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "load_config", return_value=host),
+              mock.patch.object(runtime.links, "reattach", return_value=False) as reattach):
+            with self.subTest(command="join"):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={"links": False}))
+            with self.subTest(command="attach"):
                 self.assertEqual(runtime.attach_main([]), 0)
-                self.assertEqual(path.exists(), mounted and enabled)
-                if path.exists():
-                    context = runtime.read_json(path)
-                    self.assertEqual(context["policy"], host.box.links.to_dict())
-                    self.assertFalse(context["host_network"])
-                    self.assertFalse(context["desktop"])
-                    links.Broker(self.spec.name, {}, True, path).handle({"url": "https://example.invalid"})
-                spawn.assert_not_called()
+                reattach.assert_not_called()
+                self.assertFalse(path.exists())
+
+    def test_join_and_attach_reject_each_forged_link_setting_without_losing_the_session(self):
+        """The box cannot grant forwarding, redirect callbacks or authorize browser opening."""
+        path = self._prepare_link_attachment()
+        for key, value in (("enabled", True), ("ssh_destination", "other"), ("coder_workspace", "other"),
+                           ("open_browser", True)):
+            path.unlink(missing_ok=True)
+            self.config.box.links.enabled = key != "enabled"
+            container, policy = self._live_box()
+            policy["box"]["links"][key] = value
+            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+            with (self.subTest(key=key),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(runtime, "warn") as warn):
+                with self.subTest(command="join"), self.assertRaisesRegex(AgentBoxError, "access.*agent-box stop"):
+                    runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+                with self.subTest(command="attach"):
+                    self.assertEqual(runtime.attach_main([]), 0)
+                    self.assertFalse(path.exists())
+                    self.assertIn("link forwarding is unavailable: workspace access", warn.call_args.args[0])
+
+    def test_remote_attach_with_bad_creation_record_withdraws_stale_desktop_access(self):
+        """A running broker must lose its desktop permission even when recovery fails."""
+        path = self._prepare_link_attachment()
+        self.config.box.links.enabled = self.config.box.links.open_browser = True
+        container, policy = self._live_box()
+        changed = {**policy["box"], "network": {"mode": "host"}}
+        for problem, record in (("network", dict(policy, box=changed)), ("incomplete", dict(policy, box={})),
+                                ("id", dict(policy, policy_id=self.spec.policy_id))):
+            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), record, 0o600)
+            runtime.atomic_write_json(path, {"desktop": True, "policy": self.config.box.links.to_dict()}, 0o600)
+            with (self.subTest(problem=problem), mock.patch.dict(os.environ, {"SSH_TTY": "remote"}),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(runtime, "warn") as warn):
+                self.assertEqual(runtime.attach_main([]), 0)
+                self.assertFalse(path.exists())
+                self.assertIn("link forwarding is unavailable", warn.call_args.args[0])
 
     def test_a_lost_launch_race_starts_over_and_reports_a_persistent_one(self):
         """The user would only run the same command again, but a race that never clears must surface."""

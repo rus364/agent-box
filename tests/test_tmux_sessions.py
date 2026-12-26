@@ -441,9 +441,9 @@ class AttachAndStopTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def _box_with_links(self, container_id=None):
-        directory = str(runtime.links.directory(runtime.workspace_identity(self.workspace)))
-        return {"Id": container_id or self.name, "State": {"Status": "running"},
-                "Mounts": [{"Type": "bind", "Source": directory, "Destination": directory, "RW": False}]}
+        self.enterContext(mock.patch.object(runtime, "verified_workspace_policy",
+                                            return_value={"box": {"links": {"enabled": True}}}))
+        return {"Id": container_id or self.name, "State": {"Status": "running"}}
 
     def test_ordinary_attach_reports_the_recorded_agent_exit(self):
         """A clean tmux client exit cannot hide a failed detached provider."""

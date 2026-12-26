@@ -44,7 +44,7 @@ from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
-from .config import AgentProxyConfig, K3sConfig, environment_overrides
+from .config import AgentProxyConfig, BoxConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FILE_RACE_DELAYS, FreehandRefreshError, HerdrApplyError,
@@ -3189,14 +3189,22 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
 
 
 def workspace_access_hash(policy):
-    """Bind join decisions to Podman because the box can edit its copy of the policy."""
-    access = [policy["credentials"], policy.get("missing_snapshots", []), policy["box"]["k3s"]]
+    """Bind shared access to Podman because the box can edit its copy of the policy."""
+    box = policy["box"]
+    access = [policy["credentials"], policy.get("missing_snapshots", []),
+              box["k3s"], box["links"], box["network"]["mode"]]
     return hashlib.sha256(json.dumps(access, sort_keys=True).encode()).hexdigest()
 
 
-def workspace_links_mounted(workspace_id, container):
-    directory = str(links.directory(workspace_id))
-    return inspected_bind_mounts(container).get(directory) == (directory, True)
+def verified_workspace_policy(root: Path, labels: dict) -> dict:
+    policy_id = labels.get(WORKSPACE_CONTAINER_POLICY_LABEL, "")
+    if (labels.get(WORKSPACE_CONTAINER_SCHEMA_LABEL) != WORKSPACE_CONTAINER_SCHEMA
+            or not re.fullmatch(r"[0-9a-f]{32}", policy_id)):
+        raise AgentBoxError("running workspace box has no current creation policy; end it with agent-box stop and rerun")
+    policy = read_box_policy(root, policy_id)
+    if labels.get(WORKSPACE_CONTAINER_ACCESS_LABEL) != workspace_access_hash(policy):
+        raise AgentBoxError("workspace access differs from its creation policy; end it with agent-box stop and rerun")
+    return policy
 
 
 def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
@@ -3240,14 +3248,8 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             return None
         if labels.get(WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(package):
             raise AgentBoxError("running workspace box uses a different agent-box runtime; end it with agent-box stop and rerun")
-        policy_id = labels.get(WORKSPACE_CONTAINER_POLICY_LABEL, "")
-        if labels.get(WORKSPACE_CONTAINER_SCHEMA_LABEL) != WORKSPACE_CONTAINER_SCHEMA or not re.fullmatch(r"[0-9a-f]{32}", policy_id):
-            raise AgentBoxError("running workspace box has no current creation policy; end it with agent-box stop and rerun")
         try:
-            policy = read_box_policy(state.root, policy_id)
-            if labels.get(WORKSPACE_CONTAINER_ACCESS_LABEL) != workspace_access_hash(policy):
-                raise AgentBoxError("workspace access differs from its creation policy; end it with agent-box stop and rerun")
-            policy["box"]["links"]["enabled"] = workspace_links_mounted(state.root.name, current)
+            policy = verified_workspace_policy(state.root, labels)
             shared = apply_box_policy(Config(), policy)
             source, destination, read_only = policy["session_mount"]
             if not isinstance(source, str) or not isinstance(destination, str) or not isinstance(read_only, bool):
@@ -3357,7 +3359,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         spec = WorkspaceContainerSpec(
             name, workspace_identity(workspace), labels.get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL, ""),
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
-            policy_id, current["Id"], current["Image"],
+            policy["policy_id"], current["Id"], current["Image"],
             joined_cluster=cluster,
             recovery_config_hash=labels.get(WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL, ""),
             browser_mounts=browser_mounts,
@@ -3514,8 +3516,8 @@ def _confirm_creation_policy(container: dict, spec: WorkspaceContainerSpec) -> N
         raise LaunchRaced("a workspace box appeared while this launch was starting")
 
 
-def ensure_workspace_container(spec: WorkspaceContainerSpec) -> dict | None:
-    """Create/start a workspace box or return the inspected box admitted for a join."""
+def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
+    """Create a workspace box or confirm the admitted box is still running."""
     current = inspect_workspace_container(spec.name)
     require_workspace_state(current)
     if current is not None:
@@ -3528,7 +3530,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> dict | None:
                 or current.get("State", {}).get("Status") != "running"
                 or not _container_belongs_to_workspace(current, spec.workspace_id)):
             raise LaunchRaced("the workspace box ended or changed while this launch was starting")
-        return current
+        return
     previous = None
     if current is None or current.get("State", {}).get("Status") != "running":
         previous = last_box_config(spec.runtime_state, spec.creation_config, require_readable=True)
@@ -4094,26 +4096,17 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
     return True
 
 
-def refresh_workspace_links(workspace_id, name, *, created_box=None, current=None) -> None:
-    """A new box has no old broker. A join must first rule out stale desktop access."""
+def refresh_workspace_links(workspace_id, name, *, box=None, creating=False, current=None) -> None:
+    """Only creation can rule out a previous remote session after context loss."""
     try:
-        if created_box is not None:
-            if created_box.links.enabled:
-                links.ensure(workspace_id, name, created_box.links, host_network=created_box.network.mode == "host")
-            return
-        if not current or not workspace_links_mounted(workspace_id, current):
-            return
-        if links.reattach(workspace_id, name):
-            return
-        # The box can edit its creation record. Only the host can authorize a
-        # new destination, and a lost context cannot rule out a remote session.
-        settings = effective_config(load_config()).box.links
-        if not settings.enabled:
-            raise ValueError("host link policy is missing and links are disabled in the host settings")
-        host_network = current.get("HostConfig", {}).get("NetworkMode") == "host"
-        links.ensure(workspace_id, name, settings, host_network=host_network, allow_desktop=False)
-    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        if created_box is None:
+        if box is None:
+            labels = current.get("Config", {}).get("Labels") or {}
+            policy = verified_workspace_policy(workspace_state_root(workspace_id), labels)
+            box = BoxConfig.from_dict(policy["box"])
+        if box.links.enabled and (creating or not links.reattach(workspace_id, name)):
+            links.ensure(workspace_id, name, box.links, host_network=box.network.mode == "host", allow_desktop=creating)
+    except (AgentBoxError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if not creating:
             try:
                 links.withdraw_stale_desktop(workspace_id)
             except (OSError, ValueError) as failure:
@@ -4176,7 +4169,7 @@ def launch_in_workspace_container(
             if not spec.admitted_id:
                 confirm_k3s(spec)
             with mount_admission_lock():
-                current = ensure_workspace_container(spec)
+                ensure_workspace_container(spec)
             cleanup.push(finish_launch)
             if sync_logins:
                 agy_root = agy_state_root(STATE_ROOT, spec.runtime_state.root.name)
@@ -4213,8 +4206,8 @@ def launch_in_workspace_container(
                     raise LaunchRaced("the k3s sidecar changed during workspace join")
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
-            refresh_workspace_links(spec.workspace_id, spec.name, current=current,
-                                    created_box=None if spec.admitted_id else spec.creation_config.box)
+            refresh_workspace_links(spec.workspace_id, spec.name, box=spec.creation_config.box,
+                                    creating=not spec.admitted_id)
             # Only now does the box match this launch: a launch refused for
             # mounting differently must not rewrite a running box's logins.
             for problem in [*registries.sync(spec.creation_config, spec.runtime_state.root.name),
