@@ -27,6 +27,7 @@ FAKE = r'''
 import json, os, stat, subprocess, sys
 from pathlib import Path
 
+VERSION = "0.2.0"
 home = Path(os.environ["HOME"])
 profile = Path(os.environ["FREEHAND_HOME"])
 base = Path(__file__).parent
@@ -65,7 +66,7 @@ issuer = os.environ.get("FREEHAND_AUTH_BASE")
 variable = "AGENT_BOX_FREEHAND_KEY_TEAM_HA"
 if sys.argv[1:] == ["--version"]:
     assert variable not in os.environ and issuer is None
-    print("freehand 0.1.6")
+    print("freehand", VERSION)
     sys.exit()
 settings = json.loads((profile / "config.json").read_text())
 speed_file = Path(__file__).resolve().with_name("speed")
@@ -144,7 +145,7 @@ session.mkdir(parents=True)
 def emit(kind, **fields):
     print(json.dumps(dict(type=kind, **fields)), flush=True)
 
-emit("session", schema=1, id=session.name, path=str(session), version="0.1.6", resumed=False)
+emit("session", schema=1, id=session.name, path=str(session), version=VERSION, resumed=False)
 emit("model_call", turn=2 if action == "reject-turn" else 1)
 count = 0
 
@@ -168,6 +169,8 @@ def bash(command, *, truncate=False, reported=None):
             output_for_model = "truncated"
         else:
             output_for_model = "" if action == "lost-read" else output
+        if not checked.returncode:
+            output_for_model = (output_for_model.rstrip("\n") + "\n" if output_for_model.strip() else "") + "[exit 0, 0.2s]"
         emit("tool_end", name="bash", result=output_for_model)
     return output
 
@@ -558,7 +561,7 @@ print(pathlib.Path(__file__).parent / "freehand")
         (shim_dir / "freehand").symlink_to(installer)
         with patch.dict(os.environ, PATH=str(shim_dir) + os.pathsep + os.defpath):
             self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
-            self.binary.write_text("#!/bin/sh\necho freehand 0.1.7\n")
+            self.binary.write_text("#!/bin/sh\necho freehand 0.2.1\n")
             with self.assertRaises(provider_runner.ProviderFailure) as caught:
                 provider_runner.preflight(self.route)
             self.assertTrue(caught.exception.before_work)
@@ -793,15 +796,22 @@ print(pathlib.Path(__file__).parent / "freehand")
             self.assertEqual(caught.exception.category, "configuration")
             self.assertEqual(caught.exception.stage, "preflight")
 
+    def test_persistent_effort_cannot_add_the_hosted_clock_to_a_role(self):
+        """The gate only covers Bash, so preflight must exclude Freehand's persistent mode."""
+        for route in (PLAN, ROUTE):
+            with self.subTest(route=route), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                provider_runner.preflight(dict(route, effort="persistent"))
+            self.assertEqual((caught.exception.stage, caught.exception.category), ("preflight", "unsupported"))
+
     def test_a_tool_event_other_than_bash_is_not_a_freehand_stream(self):
-        """Freehand has one tool, so any other tool identity cannot be paired with a bash result."""
+        """An interactive tool cannot be paired with a Bash result in a headless role."""
         cwd = self.base / "work"
         cwd.mkdir()
         path = str(self.base / "profile/sessions/turn")
-        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version=freehand.IMAGE_VERSION)
         usage = dict(input_tokens=1, output_tokens=1, cached_tokens=0, cache_write_tokens=0, tool_calls=1, model_calls=2)
         events = [session, dict(type="model_call", turn=1),
-                  dict(type="tool_start", name="read", args=dict(command="pwd")),
+                  dict(type="tool_start", name="request_user_input", args=dict(command="pwd")),
                   dict(type="tool_end", name="bash", result="bash: blocked by hook: only the scope forms"),
                   dict(type="model_call", turn=2),
                   dict(type="result", session=path, model=ROUTE["model"], status="done", summary="answer", usage=usage)]
@@ -1053,7 +1063,7 @@ for _ in range(500):
         cwd = self.base / "work"
         cwd.mkdir()
         path = str(self.base / "profile/sessions/turn")
-        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version=freehand.IMAGE_VERSION)
         blocked = "bash: blocked by hook: only the scope forms"
         allowed = {"inspect_path", "save_file", "edit_file"}
         not_run = "bash: timeout_s must be between 1 and 86400 seconds, got 120000; the command was not run"
@@ -1117,7 +1127,7 @@ for _ in range(500):
         cwd = self.base / "work"
         cwd.mkdir(exist_ok=True)
         path = str(self.base / "profile/sessions/turn")
-        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version=freehand.IMAGE_VERSION)
         blocked = "bash: blocked by hook: only the scope forms"
         usage = dict(input_tokens=1, output_tokens=1, cached_tokens=0, cache_write_tokens=0, tool_calls=1, model_calls=2)
         for role, gate, output, tolerated in (("reviewer", 1, blocked, True), ("scout", 1, blocked, True),
@@ -1150,35 +1160,47 @@ for _ in range(500):
         """Freehand announces the call it could not make but leaves it out of its usage."""
         cwd = self.base / "work"
         path = str(self.base / "profile/sessions/turn")
-        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version=freehand.IMAGE_VERSION)
         call = dict(type="model_call", turn=1)
 
-        def failure(code, *, calls=1, counted=0, status="error", exit_code=1):
+        def failure(header, *, calls=1, counted=0, status="error", exit_code=1, stderr=""):
             usage = dict(input_tokens=0, output_tokens=0, cached_tokens=0, cache_write_tokens=0, tool_calls=0,
                          model_calls=counted, cost_usd=0.0)
             result = dict(type="result", session=path, model=ROUTE["model"], status=status, usage=usage,
-                          summary=f"api.example answered HTTP {code}: Request refused")
+                          summary=f"api.example {header}: Request refused")
             stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in (
                 session, *(dict(call, turn=turn) for turn in range(1, calls + 1)), result)))
             with self.assertRaises(provider_runner.ProviderFailure) as caught:
-                freehand_result.final_message(stream, exit_code, "", ROUTE["model"], cwd, set(), {})
+                freehand_result.final_message(stream, exit_code, stderr, ROUTE["model"], cwd, set(), {})
             return caught.exception
 
-        refused = failure(400)
+        refused = failure("answered HTTP 400")
         self.assertEqual((refused.category, refused.before_work), ("provider-error", False))
         self.assertIn("HTTP 400", str(refused))
         self.assertIn("HTTP 400", refused.reason)
         self.assertNotIn("Request refused", str(refused))
-        for code, category in ((401, "authentication"), (429, "quota"), (503, "unavailable")):
-            with self.subTest(code=code):
-                self.assertEqual((failure(code).category, failure(code).before_work), (category, True))
-                later = failure(code, calls=2, counted=1)
+        for header, code, category in (
+                ("did not accept the ChatGPT sign-in (HTTP 401)", 401, "authentication"),
+                ("did not accept the API key (HTTP 401)", 401, "authentication"),
+                ("refused the request (HTTP 403)", 403, "authentication"),
+                ("does not know the model org/model:rev or the address (HTTP 404)", 404, "model-unavailable"),
+                ("is limiting requests from this account (HTTP 429)", 429, "quota"),
+                ("is failing (HTTP 503), still after retrying for 30s", 503, "unavailable")):
+            with self.subTest(header=header):
+                initial = failure(header)
+                self.assertEqual((initial.category, initial.before_work), (category, True))
+                later = failure(header, calls=2, counted=1)
                 self.assertFalse(later.before_work)
-                for refused in (failure(code), later):
+                for refused in (initial, later):
                     self.assertIn(f"HTTP {code}", str(refused))
                     self.assertIn(f"HTTP {code}", refused.reason)
+                    self.assertNotIn("Request refused", str(refused))
+        self.assertFalse(failure("reported unexpected text (HTTP 401)").before_work)
+        quoted = failure("answered HTTP 400: api.example is failing (HTTP 503)")
+        self.assertEqual(quoted.reason, "the provider answered HTTP 400")
+        self.assertFalse(failure("is failing (HTTP 503)", stderr="HTTP 401").before_work)
         # Two missing calls, or one missing from an answer Freehand calls done, still contradict the stream.
-        for mismatch in (failure(400, calls=2), failure(400, status="done", exit_code=0)):
+        for mismatch in (failure("answered HTTP 400", calls=2), failure("answered HTTP 400", status="done", exit_code=0)):
             self.assertEqual((mismatch.category, mismatch.stage), ("invalid-report", "stream"))
 
     def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):
@@ -1188,7 +1210,7 @@ for _ in range(500):
         self.assertEqual((caught.exception.category, caught.exception.stage), ("authentication", "initial-rejection"))
         cwd = self.base / "work"
         path = str(self.base / "profile/sessions/turn")
-        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version=freehand.IMAGE_VERSION)
         usage = dict(input_tokens=0, output_tokens=0, cached_tokens=0, cache_write_tokens=0, tool_calls=0, model_calls=0)
         result = dict(type="result", session=path, model=ROUTE["model"], status="error", summary="", usage=usage)
         for status, exit_code in (("error", 2), ("stopped_usage_limit", 1)):
@@ -1207,6 +1229,7 @@ for _ in range(500):
         result["summary"] = "HTTP 401"
         for events in ([result], [session, session, result], [session, result, result],
                        [dict(session, schema=True), result], [dict(session, resumed=True), result],
+                       [dict(session, version="0.2.1"), result],
                        [dict(session, path=str(self.previous)), result], [session, dict(result, session="elsewhere")],
                        [session, dict(result, usage=dict(usage, input_tokens=10))],
                        [session, dict(type="heartbeat"), result],

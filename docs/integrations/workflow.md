@@ -494,11 +494,12 @@ counters do not confirm billing.
 ### Managed Freehand roles
 
 `freehand[@NAME]:MODEL[:EFFORT][:SPEED]` works for any role.
-Needs Freehand 0.1.6 on the host or in the
-[image](../usage.md#freehand); install it outside the checkout, or preflight
+Requires exactly Freehand 0.2.0 on the host or in the
+[image](../usage.md#freehand). Install it outside the checkout, or preflight
 skips it for a worker whose grants cover the executable, symlink target,
 script directory or installation prefix. Efforts as for Antigravity. Omit
-effort or use `default` to leave it unset.
+effort or use `default` to leave it unset. Managed roles exclude `persistent`
+and its hosted clock.
 
 - **ChatGPT plan:** `agent-box --host freehand login` or
   `agent-box freehand login` (in a box start with `freehand` or
@@ -527,12 +528,17 @@ JSON-escape apostrophes, shell operators, dollar signs and backticks. In a
 here-document only JSON escaping applies. The delimiter matches
 `[A-Za-z_][A-Za-z0-9_]*`. Quote it as shown and put it alone, unquoted, on
 the closing line and never earlier. Only one optional newline may follow. Other
-commands are refused (counted as `refused_commands`) without failing the run;
-a refused command naming another MCP server or tool outside the role fails it.
+commands are refused and counted as `refused_commands`. Requesting another
+server or an out-of-scope tool invalidates worker and sync evidence. A scout
+or reviewer can continue after a confirmed refusal. Unconfirmed operations
+invalidate evidence for every role. The private profile leaves compaction off
+by default. If a context overflow triggers a summary call missing from the
+event stream, the usage counts disagree and invalidate the report.
 A worker without `--write-path` uses scoped tools for the whole checkout.
-Invalid evidence or malformed output fails the run and the next candidate
-continues unless edits were left. Cancellation stops Bash, MCP and tracker
-descendants and the broker.
+A worker or plain scout can still return a [completed answer with
+warnings](#text-delivery). Otherwise, invalid evidence or malformed output
+fails the run and the next candidate continues unless edits were left.
+Cancellation stops Bash, MCP and tracker descendants and the broker.
 
 ### Delegation approvals
 

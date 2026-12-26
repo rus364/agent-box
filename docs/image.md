@@ -48,7 +48,7 @@ private tmpfs or the shared cache with persistence on. Restart the box to switch
 ## Versions
 
 The image pins MiniMax Code (`@minimax-ai/code@0.8.9`) and Freehand
-(`freehand-ai==0.1.6`). Workspace launches accept MiniMax Code 0.8.8 or newer
+(`freehand-ai==0.2.0`). Workspace launches accept MiniMax Code 0.8.8 or newer
 and Antigravity CLI 1.5.30 or newer. The build checks hashes for all three.
 The Antigravity wrapper forces file-backed login and disables self-updates.
 agent-box refuses `freehand update` in both modes. `agent-box doctor` reports the

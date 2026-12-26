@@ -13,9 +13,18 @@ from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, 
 
 _HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|status code|\S+ answered HTTP)[: ]+(\d{3})\b",
                    re.I)
-# Freehand 0.1.6 appends one trailing status line to every tool output, including empty replies.
+# Only Freehand's failure header can establish a refusal. The provider's
+# detail after the colon can quote other HTTP statuses.
+_HTTP_SUMMARY = re.compile(
+    r"^(?:\S+ (?:asked for an API key and none was sent|did not accept the (?:API key|ChatGPT sign-in)|"
+    r"says the account has no credit or quota left|refused the request|does not know the model \S+ or the address|"
+    r"is limiting requests from this account|is failing)|The request is too large for \S+)"
+    r" \(HTTP (\d{3})\)(?:, still after retrying for \d+s)?:"
+)
+# Freehand 0.2.0 appends one status line even when a completed Bash command produced no output.
 _EXIT_STATUS_LINE = re.compile(r"(?:\A|\r?\n)\[exit (\d+), [0-9]+(?:\.[0-9]+)?s\]\r?\n?\Z")
-_KNOWN_ACTIVITY = frozenset(("text", "thinking", "reasoning", "context_edit"))
+_KNOWN_ACTIVITY = frozenset(("text", "thinking", "reasoning", "context_edit", "retry", "transport_fallback",
+                             "compaction_start", "compaction", "compaction_failed"))
 _KNOWN_EVENTS = frozenset(("session", "result", "model_call", "tool_start", "tool_end", "error", "fatal",
                            *_KNOWN_ACTIVITY))
 _TOOL_KEYS = frozenset(("tool_name", "tool_call", "toolCall", "tool"))
@@ -29,7 +38,10 @@ def _strip_exit_status(output):
 
 
 def _http_codes(summary, stderr):
-    return {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
+    codes = {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
+    if match := _HTTP_SUMMARY.match(summary):
+        codes.add(int(match[1]))
+    return codes
 
 
 def _rejection(status, exit_code, codes):
@@ -252,14 +264,11 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 elif not diagnostics_only and not _confirmed(receipts, name, args, output):
                     note_tool_issue(metadata, "operation_failed", name)
                 active = None
-            elif kind in ("error", "fatal") or kind.startswith("tool") or (
-                    "delta" in event and not isinstance(event["delta"], str)):
+            elif (kind in ("error", "fatal") or kind.startswith("tool") or event.keys() & _TOOL_KEYS
+                  or "delta" in event and not isinstance(event["delta"], str)):
                 invalid("stream", "unexpected Freehand error, tool or malformed delta", event=event)
             else:
                 if kind not in _KNOWN_ACTIVITY:
-                    if event.keys() & _TOOL_KEYS:
-                        invalid("stream", "unexpected Freehand error, tool or malformed delta",
-                                event=event)
                     note_unknown_event(metadata, kind)
                 # Context edits, deltas and other activity cannot establish
                 # that a subsequent error rejected the initial request.

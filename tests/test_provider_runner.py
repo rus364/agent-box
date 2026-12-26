@@ -3364,7 +3364,7 @@ class TimeoutNoticeTests(unittest.TestCase):
 
     def test_scope_notice_state_is_configured_only_for_non_hook_scoped_workers(self):
         """Only scoped workers without a hook or stream-json notice get timeout_notice in scope.json."""
-        from agent_box import agy_launch, config, freehand_launch, mcode_launch, provider_runner as runner, role_tools
+        from agent_box import agy_launch, config, freehand, freehand_launch, mcode_launch, provider_runner as runner, role_tools
         from test_agy_workflow import ROUTE, USAGE, events as agy_events
         from test_mcode_workflow import events as mcode_events, stream as mcode_stream
 
@@ -3396,7 +3396,7 @@ class TimeoutNoticeTests(unittest.TestCase):
                 private = notice_path.parent
                 session = private / "profile" / "sessions" / "sess1"
                 rows = [
-                    {"type": "session", "schema": 1, "resumed": False, "version": "0.1.6",
+                    {"type": "session", "schema": 1, "resumed": False, "version": freehand.IMAGE_VERSION,
                      "id": "sess1", "path": str(session)},
                     {"type": "model_call", "turn": 1},
                     {"type": "result", "session": str(session), "model": "fixture", "summary": "Done",

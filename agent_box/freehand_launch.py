@@ -112,8 +112,8 @@ def runtime_paths(root, binary, role):
 
 
 def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
-    # Freehand 0.1.6 exposes only bash behind its pre_bash gate and receipt-checked
-    # scope MCP server, so an ungranted worker gets scoped tools for the whole checkout.
+    # Freehand 0.2.0 in print mode exposes only Bash for the supported efforts.
+    # Even a whole-checkout worker must go through the gate and the scope server.
     if role == "worker" and not route.get("assignment", {}).get("writes"):
         route = dict(route, assignment={**route.get("assignment", {}), "writes": ["./"]})
 
