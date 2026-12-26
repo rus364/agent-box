@@ -222,8 +222,9 @@ def check_host() -> None:
     """Refuse before creating anything on a host whose cgroups cannot hold a kubelet."""
     try:
         info = nested_podman.host_info()
-    except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"k3s: {exc}") from exc
+    except (OSError, ValueError):
+        # Ask directly, so a refusal names Podman's own failure.
+        info = json.loads(_checked("info", "--format=json") or "{}").get("host", {})
     if info.get("cgroupVersion") != "v2":
         raise AgentBoxError("k3s needs cgroup v2; this host's Podman reports "
                             f"{info.get('cgroupVersion') or 'an unknown version'}")

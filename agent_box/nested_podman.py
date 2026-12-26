@@ -38,21 +38,20 @@ def host_info() -> dict:
     """Read effective Podman settings, including custom seccomp and ID mappings.
 
     Once per process: the query takes a second or more, and one launch needs it
-    for the image check, the network backend, KVM, k3s and the box arguments.
+    for the image check, the network backend and the box arguments.
     """
     result = subprocess.run(
         ["podman", "info", "--format=json"], text=True, capture_output=True,
     )
     if result.returncode:
-        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
-        raise ValueError(f"podman info --format=json failed: {detail}")
+        raise ValueError(f"Nested Podman: podman info failed: {result.stderr.strip()}")
     try:
         host = json.loads(result.stdout)["host"]
         if host["security"]["rootless"] is not True:
-            raise ValueError("agent-box requires a rootless outer Podman")
+            raise ValueError("Nested Podman requires a rootless outer Podman")
         return host
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("podman info returned invalid host information") from exc
+        raise ValueError("Nested Podman: podman info returned invalid host information") from exc
 
 
 def subid_ranges(mappings: list[dict], user_id: int) -> list[tuple[int, int]]:
