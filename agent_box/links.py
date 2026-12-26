@@ -521,10 +521,12 @@ def stop(workspace_id: str) -> None:
             process.wait(timeout=2)
 
 
-def ensure(workspace_id: str, container: str, config, *, host_network: bool = False) -> None:
+def ensure(workspace_id: str, container: str, config, *, host_network: bool = False, allow_desktop: bool = True) -> None:
     private_directory(LINKS_RUNTIME_DIR)
     path = endpoint(workspace_id)
     current = remote_context(config)
+    if not allow_desktop:
+        current["desktop"] = False
     context_path = context_file(workspace_id)
     try:
         previous = read_json(context_path)
@@ -576,19 +578,18 @@ def ensure(workspace_id: str, container: str, config, *, host_network: bool = Fa
     raise ValueError("host link broker could not start")
 
 
-def reattach(workspace_id: str, container: str) -> None:
-    """An attachment retains box policy while refreshing its host connection."""
+def reattach(workspace_id: str, container: str) -> bool:
+    """Return False when only the box's creation record can restore the broker."""
     try:
         context = read_json(context_file(workspace_id))
     except FileNotFoundError:
-        if endpoint(workspace_id).exists():
-            raise ValueError("host link policy is missing; restart the workspace box") from None
-        return
+        return False
     if "policy" not in context:
         raise ValueError("host link policy is missing; restart the workspace box")
     from .config import LinksConfig
     ensure(workspace_id, container, LinksConfig.from_dict(context["policy"]),
            host_network=context.get("host_network", False))
+    return True
 
 
 def withdraw_stale_desktop(workspace_id: str) -> None:

@@ -18,7 +18,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from .errors import AgentBoxError
+from .errors import AgentBoxError, LaunchRaced
 
 #: Podman 5 is the line agent-box is tested on, and the k3s sidecar's
 #: ``--network=pasta:-T,PORT`` loopback forward needs its pasta networking.
@@ -26,6 +26,14 @@ from .errors import AgentBoxError
 #: without a cluster; distributions that ship 4.x get the upstream guide.
 MIN_VERSION = (5, 0)
 INSTALL_GUIDE = "https://podman.io/docs/installation"
+
+
+def settled_status(container: dict | None, resource: str) -> str | None:
+    """An in-flight container transition can settle before the next launch attempt."""
+    status = (container or {}).get("State", {}).get("Status")
+    if status in {"starting", "restarting", "stopping", "removing"}:
+        raise LaunchRaced(f"{resource} is {status}")
+    return status
 
 
 def mount_inspector() -> str | None:

@@ -504,12 +504,17 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertIn("disk full", str(warn.call_args_list))
             with self.assertRaises(FileNotFoundError):
                 broker.handle({"url": "https://example.invalid/"})
+        links.endpoint(spec.workspace_id).touch()
         with (mock.patch.object(links, "remote_context", return_value=local),
               mock.patch.object(links, "ping", return_value=True),
               mock.patch.object(runtime.subprocess, "Popen") as launch):
             launch.return_value.wait.return_value = 0
             self.assertEqual(runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], []), 0)
-        self.assertFalse(path.exists(), "a local join must not restore host opening for the remote session")
+            with mock.patch.object(links, "Relay") as relay:
+                broker.handle({"url": "http://127.0.0.1:42121/callback"})
+                relay.assert_called_once()
+            self.assertFalse(broker.context["desktop"], "a local join must not restore host opening for the remote session")
+            launch.assert_called_once()
 
     def test_remote_join_can_keep_a_read_only_context_when_the_broker_cannot_open_links(self):
         """A broker started with browser opening disabled needs no desktop revocation."""
@@ -588,6 +593,34 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             for name in ("registries", "kubeconfigs", "cloud-profiles"):
                 with self.subTest(name=name), self.assertRaisesRegex(AgentBoxError, f"{name}.*agent-box stop"):
                     runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: True}))
+
+    def test_join_ignores_credential_order_except_for_yc_profile_precedence(self):
+        """A different first available yc profile may direct commands to another account."""
+        original = runtime.Config()
+        credentials = original.credentials
+        credentials.registries.enabled = credentials.kubernetes.enabled = credentials.cloud.enabled = True
+        credentials.registries.hosts = ["one.example", "docker.io"]
+        credentials.registries.helm_repositories = ["charts", "tools"]
+        credentials.kubernetes.files = ["dev", "test"]
+        credentials.cloud.aws = ["personal", "work"]
+        credentials.cloud.yc = ["a", "b"]
+        container, _ = self._live_box(original)
+        saved = runtime.Config.from_dict(original.to_dict())
+        saved.credentials.registries.hosts = ["index.docker.io", "one.example"]
+        saved.credentials.registries.helm_repositories.reverse()
+        saved.credentials.kubernetes.files.reverse()
+        saved.credentials.cloud.aws.reverse()
+        with (mock.patch.object(runtime, "runtime_config_base", return_value=saved),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+            for key in ("registries", "kubeconfigs", "cloud-profiles"):
+                with self.subTest(key=key):
+                    options = LaunchOptions(overrides={key: True})
+                    joined = runtime.existing_workspace_spec(self.workspace, options)
+                    self.assertEqual(joined.creation_config.credentials, credentials)
+            saved.credentials.cloud.yc.reverse()
+            with self.assertRaisesRegex(AgentBoxError, "cloud-profiles.*agent-box stop"):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={"cloud-profiles": True}))
 
     def test_explicit_mount_and_kvm_requests_are_checked_against_live_capabilities(self):
         """A matching subset of existing mounts can be requested without repeating all of them."""
@@ -931,16 +964,35 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.assertFalse((state.glab / "old-box").exists())
 
     def test_uncopyable_glab_login_is_left_out_of_the_box(self):
-        """A locked keyring must cost the glab login only, and never publish the raw file."""
-        config = runtime.Config()
-        config.credentials.gitlab.config = True
-        state = self.spec.runtime_state
-        with mock.patch.object(runtime.glab_config, "snapshot_config",
-                               side_effect=runtime.AgentBoxError("keyring is locked")), \
-             mock.patch.object(runtime, "warn") as warn:
-            runtime.prepare_container_lifetime_state(config, runtime_state=state)
+        """A join must report failed snapshots even if the host login has since recovered."""
+        config = self.config
+        config.credentials.gitlab.config = config.credentials.github.config = config.credentials.git.full_config = True
+        container, _ = self._live_box(config)
+        spec = runtime.workspace_container_spec(self.workspace, [], self.script_dir, config)
+        container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = spec.policy_id
+        state = spec.runtime_state
+        with (mock.patch.object(runtime, "HOST_HOME", Path(self.tmp.name) / "empty"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              mock.patch.object(runtime.glab_config, "snapshot_config", side_effect=AgentBoxError("keyring is locked")),
+              mock.patch.object(runtime, "warn") as warn):
+            runtime.ensure_workspace_container(spec)
         self.assertEqual(list(state.glab.iterdir()), [])
-        self.assertIn("glab configuration not forwarded", warn.call_args.args[0])
+        self.assertIn("glab configuration not forwarded", str(warn.call_args_list))
+        flags = ("glab-config", "gh-config", "git-config")
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "warn") as warn,
+              mock.patch.object(runtime, "prepare_container_lifetime_state") as seed):
+            options = LaunchOptions(overrides=dict.fromkeys(flags, True))
+            joined = runtime.existing_workspace_spec(self.workspace, options)
+            launched = runtime.launch_config(options, box_policy=joined.creation_config._box_policy)
+            for flag in flags:
+                self.assertTrue(any(f"--{flag}" in line and "agent-box stop" in line
+                                    for (line,), _ in warn.call_args_list), flag)
+            self.assertFalse(launched.credentials.gitlab.config or launched.credentials.github.config
+                             or launched.credentials.git.full_config)
+            runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides=dict.fromkeys(flags, False)))
+            seed.assert_not_called()
 
     def test_running_workspace_is_reused_without_create_or_start(self):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=self._container()), \
@@ -1325,9 +1377,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
 
     def test_missing_link_broker_does_not_stop_the_launch(self):
         """Link forwarding is a convenience; the box and its agent are not."""
+        links = runtime.links
+        self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
+        links.prepare(self.spec.workspace_id)
         self.spec.creation_config.box.links.enabled = True
+        self.spec.creation_config.box.links.ssh_destination = "saved"
+        self.spec.creation_config.box.network.mode = "host"
         process = mock.Mock()
-        process.poll.side_effect = [None, None]
+        process.poll.return_value = None
         process.wait.return_value = 0
         with mock.patch.object(runtime, "workspace_transition_lock", side_effect=lambda _workspace: nullcontext()), \
              mock.patch.object(runtime, "ensure_workspace_container"), \
@@ -1338,9 +1395,24 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"):
             self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["bash"], []), 0)
         self.assertTrue(any("link forwarding is unavailable" in str(call) for call in warn.call_args_list))
+        container, _ = self._live_box(self.spec.creation_config)
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
+            join = runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime.subprocess, "Popen", return_value=process),
+              mock.patch.object(runtime, "container_has_workloads", return_value=True),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+              mock.patch.object(links, "ping", return_value=True)):
+            self.assertEqual(runtime.launch_in_workspace_container(join, self.workspace, ["bash"], []), 0)
+        context = runtime.read_json(links.context_file(join.workspace_id))
+        self.assertEqual(context["ssh"], "saved")
+        self.assertTrue(context["host_network"])
 
     def test_a_lost_launch_race_starts_over_and_reports_a_persistent_one(self):
         """The user would only run the same command again, but a race that never clears must surface."""
+        for state in ("starting", "restarting", "stopping", "removing"):
+            with self.subTest(state=state), self.assertRaisesRegex(runtime.LaunchRaced, state):
+                runtime.require_workspace_launchable(self._container(state))
         lost = runtime.LaunchRaced("a workspace box appeared")
         for outcomes, calls in (([lost, None], 2), ([lost] * 3, 3)):
             with (self.subTest(calls=calls), mock.patch.object(runtime, "warn"), mock.patch("time.sleep"),

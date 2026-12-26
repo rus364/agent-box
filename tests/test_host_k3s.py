@@ -888,6 +888,38 @@ class SharedPolicyTests(K3sRuntimeTest):
         with self.assertRaisesRegex(AgentBoxError, "conflicts"):
             host_k3s.inherit(Config(), LaunchOptions(overrides={"k3s": False}), self.root)
 
+    def test_host_stop_in_progress_can_clear_before_retrying_admission(self):
+        """Both launches can wait for stop while no pane or provider has started."""
+        root, token = self.reserve(Config())
+        data = host_k3s.load(root)
+        host_k3s.save(root, dict(data, stopping=True))
+        reservation = json.dumps([str(root), token])
+        with self.assertRaisesRegex(runtime.LaunchRaced, "stopping"):
+            host_k3s.inherit(Config(), LaunchOptions(), root)
+        with self.assertRaisesRegex(runtime.LaunchRaced, "stopping"):
+            host_k3s.verify(Config(), root)
+        with self.assertRaisesRegex(runtime.LaunchRaced, "stopping"):
+            host_k3s.register_tmux(reservation, "codex-1", root)
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", side_effect=lambda _: Config()),
+              mock.patch.object(runtime, "warn") as warn,
+              mock.patch("time.sleep", side_effect=lambda _: host_k3s.save(root, data)),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as run):
+            self.assertEqual(runtime.host_main("claude", ["-p", "test"]), 0)
+        self.assertIn("trying again", str(warn.call_args_list))
+        run.assert_called_once()
+
+    def test_host_launch_waits_for_a_box_in_transition_before_diagnosing_its_policy(self):
+        """The first launch can be publishing its policy when a host session arrives."""
+        box = {"State": {"Status": "starting"}}
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+              self.assertRaisesRegex(runtime.LaunchRaced, "starting")):
+            self.reserve()
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+              mock.patch.object(k3s, "last_admission", return_value=("generation", self.root)),
+              self.assertRaisesRegex(runtime.LaunchRaced, "starting")):
+            BOX_POLICY(self.root, self.workspace)
+
     def test_host_joins_box_policy_without_enabling_a_disabled_box(self):
         """A live workspace box, rather than new saved defaults, owns its choice."""
         with mock.patch.object(host_k3s, "box_policy", return_value={"k3s": Config().box.k3s.to_dict()}):

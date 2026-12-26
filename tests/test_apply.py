@@ -1782,9 +1782,14 @@ class ApplyConfigTests(unittest.TestCase):
         config = self._fully_enabled()
         config_module.save_config(config)
         exchange = atomicio._exchange_files
-        for path in (self.claude / "settings.json", runtime.CODEX_HOME / "hooks.json"):
+        settings = self.claude / "settings.json"
+        notify = runtime.CODEX_HOME / "config.toml"
+        notify.parent.mkdir(parents=True)
+        notify.write_text('notify = ["custom"]\n')
+        for path in (settings, runtime.CODEX_HOME / "hooks.json"):
             path.parent.mkdir(parents=True, exist_ok=True)
             for persistent in (False, True):
+                settings.write_text("{}")
                 path.write_text("{}")
                 writes = 0
 
@@ -1806,16 +1811,39 @@ class ApplyConfigTests(unittest.TestCase):
                             cli.main()
                         self.assertEqual(result.exception.code, 1)
                         self.assertRegex(log.getvalue(), "changed during apply.*agent-box config apply")
+                        output = log.getvalue()
                         self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
                         self.assertEqual(writes, 3)
                         self.assertEqual(json.loads(path.read_text()), {"editor": 3})
                     else:
-                        runtime.apply_config(config)
+                        output = "\n".join(runtime.apply_config(config))
+                        if path == settings:
+                            self.assertIn(f"skills updated in {self.shared}", output)
                         self.assertEqual(writes, 2)
                         merged = json.loads(path.read_text())
                         self.assertEqual(merged["editor"], 1)
                         self.assertIn("Stop", merged["hooks"])
+                    self.assertEqual(output.count(f"preserved custom Codex notify in {notify}"), 1)
+                    if path != settings:
+                        self.assertEqual(output.count(f"reconciled {settings}"), 1)
                     self.assertEqual(sum("trying again" in str(call) for call in warn.call_args_list), writes - 1)
+
+    def test_desktop_retry_reports_menus_already_updated_before_a_later_save(self):
+        """Retrying the second menu cannot rediscover a change already made in the first."""
+        config = Config()
+        first, second = self.root / "desktop", self.root / "other-desktop"
+        profiles = {}
+        for directory in (first, second):
+            directory.mkdir()
+            paths.herdr_programs(directory).write_text("{}")
+            profiles[directory] = (directory / "marker", {})
+        for enabled in (True, False):
+            config.host.herdr_desktop = enabled
+            with (self.subTest(enabled=enabled), self.editor_save(paths.herdr_programs(second)),
+                  mock.patch.object(runtime.herdr, "remembered_registrations", return_value=profiles)):
+                report = runtime.apply_config(config, desktop_only=True, desktop_app_dir=first)
+                for directory in (first, second):
+                    self.assertEqual(report.count(f"updated Herdr Desktop launch entries in {paths.herdr_programs(directory)}"), 1)
 
     def test_provider_error_reports_do_not_hide_a_single_editor_save(self):
         """An edit during the first read can be merged before reporting an incomplete refresh."""

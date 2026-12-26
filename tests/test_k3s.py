@@ -516,9 +516,22 @@ class EnsureTests(SidecarTestCase):
         """The replacement never passed the original probe and cannot be stopped by its rollback."""
         settings = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
         with (mock.patch.object(k3s, "wait_ready", side_effect=lambda *_: self.podman.container.update(started="new")),
-              self.assertRaisesRegex(AgentBoxError, "changed during readiness")):
+              self.assertRaisesRegex(runtime.LaunchRaced, "changed during readiness")):
             k3s.ensure(WID, settings, self.state, self.root)
         self.assertFalse(self.podman.did("stop") or self.podman.did("volume", "rm"))
+
+    def test_a_transitional_sidecar_cannot_be_reconfigured_or_joined_until_it_settles(self):
+        """Treat transient Podman states as a launch race before touching the cluster."""
+        settings = K3sConfig(enabled=True)
+        for status in ("starting", "restarting", "stopping", "removing"):
+            with self.subTest(status=status), mock.patch.object(k3s, "inspect", return_value={"State": {"Status": status}}):
+                with self.assertRaisesRegex(runtime.LaunchRaced, status):
+                    k3s.ensure(WID, settings, self.state, self.root)
+                with self.assertRaisesRegex(runtime.LaunchRaced, status):
+                    k3s.matches_running(WID, settings, self.state, self.root)
+                with self.assertRaisesRegex(runtime.LaunchRaced, status):
+                    runtime.joined_cluster_endpoint(WID)
+        self.assertEqual(self.podman.calls, [])
 
     def test_a_failed_start_still_marks_the_workspace_as_having_a_sidecar(self):
         """Without the mark, switching the cluster off would never stop what the failed start left."""

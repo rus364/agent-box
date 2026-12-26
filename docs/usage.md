@@ -165,6 +165,8 @@ For `--registries`, `--kubeconfigs` and `--cloud-profiles`, choose what to forwa
 in `agent-box config`. If the selection is empty, agent-box warns and continues
 without those credentials, including when joining a box with nothing forwarded.
 An explicit selection must match the credentials already shared by the box.
+Order matters only for `yc` profiles. The first available profile becomes
+current when the host's current profile isn't shared.
 
 ```bash
 agent-box stop                  # end the box, its sessions and its k3s cluster

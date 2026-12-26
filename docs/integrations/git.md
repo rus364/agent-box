@@ -33,7 +33,9 @@ A new box copies selected settings into `~/.config/git`, `~/.config/gh` and
 `~/.config/glab-cli`, following symlinks. The GitHub copy ignores `GH_CONFIG_DIR`.
 `GIT_CONFIG_GLOBAL` points to the Git copy, which disables automatic worktree
 pruning to protect other checkouts. Run `agent-box stop` and relaunch to
-replace these copies.
+replace these copies. If a requested copy was unavailable at creation,
+repeating its flag on a later launch warns and joins the box without that
+host configuration. Fix the host source before recreating the box.
 
 ## GitLab CLI
 

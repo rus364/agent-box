@@ -86,6 +86,8 @@ FLAGS = {**{f"--{o.name}": (o, True) for o in OPTIONS if o.form != "negated"},
          **{f"--no-{o.name}": (o, False) for o in OPTIONS if o.form != "switch"}}
 WORKFLOW_KEYS = {o.name for o in OPTIONS if o.group == WORKFLOW and o.name != "workflow"}
 CREDENTIAL_SELECTIONS = {"registries": "registries", "kubeconfigs": "kubernetes", "cloud-profiles": "cloud"}
+CREDENTIAL_SNAPSHOTS = {"git-config": ("git", "full_config"), "gh-config": ("github", "config"),
+                        "glab-config": ("gitlab", "config")}
 
 
 @dataclass
@@ -244,12 +246,9 @@ def apply(config, overrides):
             config.tracker.connections.setdefault(config.tracker.provider, TrackerConnection()).url = value
         elif key == "gh-token":
             config.credentials.github.token = value
-        elif key == "gh-config":
-            config.credentials.github.config = value
-        elif key == "glab-config":
-            config.credentials.gitlab.config = value
-        elif key == "git-config":
-            config.credentials.git.full_config = value
+        elif key in CREDENTIAL_SNAPSHOTS:
+            section, setting = CREDENTIAL_SNAPSHOTS[key]
+            setattr(getattr(config.credentials, section), setting, value)
         elif key in CREDENTIAL_SELECTIONS:
             getattr(config.credentials, CREDENTIAL_SELECTIONS[key]).enabled = value
         elif key == "k3s":

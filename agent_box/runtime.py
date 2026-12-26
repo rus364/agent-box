@@ -51,7 +51,7 @@ from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, Freehand
                      HerdrStateUnavailable, LaunchRaced, ProfileRefreshError, SharedFileConflict, retried)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
-from .launch_options import CREDENTIAL_SELECTIONS, LaunchOptions, ineffective
+from .launch_options import CREDENTIAL_SELECTIONS, CREDENTIAL_SNAPSHOTS, LaunchOptions, ineffective
 from .mounts import (
     MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
@@ -821,7 +821,8 @@ def claude_skill_links(config: Config) -> bool:
     return changed
 
 
-def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ()) -> None:
+def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ()) -> bool:
+    """Return whether the new snapshot contains any host files."""
     excluded = set()
     for path in exclude:
         if path.is_file():
@@ -847,6 +848,7 @@ def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ())
     remove_credential_tree(target)
     target.mkdir(parents=True, exist_ok=True)
     os.chmod(target, 0o700)
+    copied = False
     for source in sources:
         if not source.exists():
             continue
@@ -861,8 +863,10 @@ def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ())
         for directory, _, files in os.walk(target):
             os.chmod(directory, 0o700)
             for name in files:
+                copied = True
                 path = Path(directory) / name
                 os.chmod(path, 0o600 | (path.stat().st_mode & 0o100))
+    return copied
 
 
 GIT_IDENTITY_KEYS = ("user.name", "user.email")
@@ -891,8 +895,8 @@ def _set_git_config(config_file: Path, key: str, value: str) -> None:
     )
 
 
-def seed_git_config(target: Path, config: Config) -> None:
-    """Populate the container's git config directory.
+def seed_git_config(target: Path, config: Config) -> bool:
+    """Populate the container's git config directory and report a full host copy.
 
     Three outcomes for the bulk of it, by design:
 
@@ -919,8 +923,9 @@ def seed_git_config(target: Path, config: Config) -> None:
     nothing, because plain git never consults it on its own.
     """
     if config.credentials.git.full_config:
-        seed_state_dir(target, HOST_HOME / ".config/git", HOST_HOME / ".gitconfig")
+        copied = seed_state_dir(target, HOST_HOME / ".config/git", HOST_HOME / ".gitconfig")
     else:
+        copied = False
         seed_state_dir(target)
         if config.credentials.git.identity:
             lines = []
@@ -945,6 +950,7 @@ def seed_git_config(target: Path, config: Config) -> None:
                 ["git", "config", "--file", str(target / "config"), "--add",
                  "url.https://github.com/.insteadOf", prefix], check=True,
             )
+    return copied
 
 
 @dataclass(frozen=True)
@@ -1076,28 +1082,38 @@ def prepare_container_lifetime_state(
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
-    seed_git_config(runtime_state.git, config)
-    seed_state_dir(
+    git = seed_git_config(runtime_state.git, config)
+    gh = seed_state_dir(
         runtime_state.gh,
         *((HOST_HOME / ".config/gh",) if config.credentials.github.config else ()),
     )
     source, rendered = None, None
+    glab_error = None
     if config.credentials.gitlab.config:
         source = glab_config_dir()
         try:
             rendered = glab_config.snapshot_config(source / "config.yml")
         except AgentBoxError as exc:
             # A locked keyring or an unreadable file costs the box its glab login, not its launch.
-            warn(f"{exc}; glab configuration not forwarded to this box")
+            glab_error = str(exc)
             source = None
     if source:
         # The original may contain rotating OAuth refresh tokens. Never publish
         # that file even briefly; only the access-token snapshot reaches the mount.
-        seed_state_dir(runtime_state.glab, source, exclude=(source / "config.yml",))
+        glab = seed_state_dir(runtime_state.glab, source, exclude=(source / "config.yml",))
         if rendered is not None:
             atomic_write_text(runtime_state.glab / "config.yml", rendered, 0o600)
+            glab = True
     else:
-        seed_state_dir(runtime_state.glab)
+        glab = seed_state_dir(runtime_state.glab)
+    # Only creation knows which files came from the host. The box can edit all three copies.
+    config._missing_snapshots = []
+    for key, copied in (("git-config", git), ("gh-config", gh), ("glab-config", glab)):
+        section, setting = CREDENTIAL_SNAPSHOTS[key]
+        if not copied and getattr(getattr(config.credentials, section), setting):
+            config._missing_snapshots.append(key)
+            reason = glab_error if key == "glab-config" and glab_error else "no host files to copy"
+            warn(f"{key.removesuffix('-config')} configuration not forwarded to this box ({reason})")
     tracker_mounts(config, runtime_state)[0][0].mkdir(parents=True, exist_ok=True)
     for source, _, _ in [*registries.mounts(config, runtime_state.root.name),
                          *kubeconfigs.mounts(config, runtime_state.root.name),
@@ -1430,6 +1446,9 @@ def launch_config(options=None, *, box_policy=None):
         for key, section in CREDENTIAL_SELECTIONS.items():
             if overrides.get(key) and not getattr(config.credentials, section).active:
                 del overrides[key]
+        for key in CREDENTIAL_SNAPSHOTS:
+            if key in box_policy.get("missing_snapshots", ()):
+                overrides.pop(key, None)
         config.box.browser.off = not browser_enabled
     launch_options.apply(config, overrides)
     config.box.network = requested_network(config.box.network, options)
@@ -3118,12 +3137,9 @@ def workspace_box_recreatable(box):
 
 def require_workspace_launchable(box):
     if not workspace_box_recreatable(box):
-        state = box.get("State", {}).get("Status")
+        state = host_podman.settled_status(box, "workspace box")
         if state == "running":
             return
-        # A box being torn down is gone a moment later.
-        if state in {"stopping", "removing"}:
-            raise LaunchRaced(f"workspace box is {state}")
         # Pausing is someone's deliberate act: unpausing would resume their sessions.
         if state == "paused":
             raise AgentBoxError(f"workspace box is paused; run 'podman unpause {box.get('Name', 'NAME')}' and retry")
@@ -3139,7 +3155,7 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     }
     tools["podman"] = tools["podman"] and "--device=/dev/net/tun" in spec.create_argv
     source, destination, read_only = tracker_mounts(config, spec.runtime_state)[0]
-    return {
+    policy = {
         "format_version": migrations.BOX_POLICY.version,
         "policy_id": spec.policy_id,
         "box": {"tools": tools, "k3s": config.box.k3s.to_dict(),
@@ -3160,6 +3176,12 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
         "session_mount": [str(source), str(destination), read_only],
         "browser_mounts": [[str(m.path), m.read_only] for m in spec.browser_mounts],
     }
+    if missing := getattr(config, "_missing_snapshots", ()):
+        policy["missing_snapshots"] = missing
+        for key in missing:
+            section, setting = CREDENTIAL_SNAPSHOTS[key]
+            policy["credentials"][section][setting] = False
+    return policy
 
 
 def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
@@ -3168,6 +3190,18 @@ def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
     if not instance:
         raise AgentBoxError("running workspace box's k3s sidecar is unavailable; end it with agent-box stop and rerun")
     return (*instance, int(k3s.api_port(workspace_id)))
+
+
+def _credential_selection(section, selection):
+    """Compare what a refresh forwards without changing the saved or rendered order."""
+    if not selection.active:
+        return None
+    if section == "registries":
+        return set(map(registries.registry_host, selection.hosts)), set(selection.helm_repositories)
+    if section == "kubernetes":
+        return set(selection.files)
+    # yc uses the first available profile when the host's current one isn't forwarded.
+    return selection.yc, set(selection.aws)
 
 
 def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, package: Path = PACKAGE_ROOT, *,
@@ -3250,19 +3284,21 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         problem = networking.inspection_problem(shared.box.network, current, api_port)
         if problem:
             raise AgentBoxError(f"running workspace network: {problem}; end it with agent-box stop and rerun")
-        shared_flags = {"k3s": shared.box.k3s.enabled,
-                        "links": shared.box.links.enabled,
-                        "git-config": shared.credentials.git.full_config,
-                        "gh-config": shared.credentials.github.config,
-                        "glab-config": shared.credentials.gitlab.config}
+        shared_flags = {"k3s": shared.box.k3s.enabled, "links": shared.box.links.enabled}
+        for key, (section, setting) in CREDENTIAL_SNAPSHOTS.items():
+            shared_flags[key] = getattr(getattr(shared.credentials, section), setting)
         for key, value in options.overrides.items():
             if key in CREDENTIAL_SELECTIONS:
                 section = CREDENTIAL_SELECTIONS[key]
                 actual = getattr(shared.credentials, section)
                 requested = replace(getattr(saved.credentials, section), enabled=value)
-                if requested == actual or not (requested.active or actual.active):
+                if _credential_selection(section, requested) == _credential_selection(section, actual):
                     continue
             elif key not in shared_flags or value == shared_flags[key]:
+                continue
+            elif value and key in CREDENTIAL_SNAPSHOTS and key in policy.get("missing_snapshots", ()):
+                warn(f"This box has no forwarded {key.removesuffix('-config')} configuration. "
+                     f"Check the host configuration, run agent-box stop and relaunch with --{key}")
                 continue
             flag = f"--{key}" if value else f"--no-{key}"
             raise AgentBoxError(f"{flag} conflicts with the running workspace box's shared {key} access; "
@@ -3518,7 +3554,6 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             # image. Recreate rather than guessing whether it is safe to resume.
             remove_workspace_container_then_confirm_absent(spec.name)
             current = None
-    policy = workspace_box_policy(spec)
     published = box_policy_path(spec.runtime_state.root)
     if current is None:
         # ``inspect_workspace_container`` returns None only after Podman's
@@ -3543,6 +3578,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         prepare_container_lifetime_state(
             spec.creation_config, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
         )
+        policy = workspace_box_policy(spec)
         spec.runtime_state.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         spec.runtime_state.root.chmod(0o700)
         record_workspace_path(spec.workspace_id, spec.workspace_path)
@@ -4038,15 +4074,22 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
     return True
 
 
-def refresh_workspace_links(workspace_id, name, *, creating=None) -> None:
+def refresh_workspace_links(workspace_id, name, *, box=None, creating=False, policy_id=None) -> None:
     """A new box has no old broker. A join must first rule out stale desktop access."""
     try:
-        if creating is None:
-            links.reattach(workspace_id, name)
-        else:
-            links.ensure(workspace_id, name, creating.links, host_network=creating.network.mode == "host")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        if creating is None:
+        if not creating and links.reattach(workspace_id, name):
+            return
+        if box is None and policy_id:
+            box = Config.from_dict(read_box_policy(workspace_state_root(workspace_id), policy_id)).box
+        if box and box.links.enabled:
+            # A missing context can mean failed setup or deliberate desktop withdrawal.
+            # Only creation can rule out a previous remote session.
+            links.ensure(workspace_id, name, box.links, host_network=box.network.mode == "host",
+                         allow_desktop=creating)
+        elif links.endpoint(workspace_id).exists():
+            raise ValueError("host link policy is missing. Restart the workspace box")
+    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        if not creating:
             try:
                 links.withdraw_stale_desktop(workspace_id)
             except (OSError, ValueError) as failure:
@@ -4147,8 +4190,8 @@ def launch_in_workspace_container(
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.creation_config.box.links.enabled:
-                refresh_workspace_links(spec.runtime_state.root.name, spec.name,
-                                        creating=None if spec.admitted_id else spec.creation_config.box)
+                refresh_workspace_links(spec.workspace_id, spec.name, box=spec.creation_config.box,
+                                        creating=not spec.admitted_id)
             # Only now does the box match this launch: a launch refused for
             # mounting differently must not rewrite a running box's logins.
             for problem in [*registries.sync(spec.creation_config, spec.runtime_state.root.name),
@@ -5345,7 +5388,9 @@ def _attach(args, workspace_root, observe_desktop, container_id, recovery_scope)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
             bridge = not inside_box() and bool(separator) and agent in LAUNCH_AGENTS
-            refresh_workspace_links(workspace_runtime_state(workspace).root.name, workspace_name)
+            labels = current.get("Config", {}).get("Labels") or {}
+            refresh_workspace_links(workspace_runtime_state(workspace).root.name, workspace_name,
+                                    policy_id=labels.get(WORKSPACE_CONTAINER_POLICY_LABEL))
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
             argv = exec_argv(name, workspace, command, [])
@@ -5453,11 +5498,12 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             browser_errors.append(str(exc))
         for error in dict.fromkeys(browser_errors):
             warn(f"workspace browser cleanup failed: {error}. Retry agent-box stop")
+        incomplete = bool(browser_errors)
         try:
             links.stop(runtime_state.root.name)
         except (OSError, ValueError) as exc:
-            # The broker watches its box and ends itself; cluster and data cleanup must still run.
-            warn(str(exc))
+            incomplete = True
+            warn(f"host link cleanup failed ({exc}). Retry agent-box stop")
         if foreign_recovery:
             raise AgentBoxError(f"Stopped the selected profile. {remaining_recovery}. "
                                 "Then retry this stop to finish shared resource cleanup")
@@ -5474,7 +5520,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         disposable = box_config is not None and not box_config.box.podman.persistent_data
         if (podman_data or disposable) and remove_nested_podman_volume(workspace_id):
             print(f"agent-box: deleted the nested Podman data {nested_podman_volume(workspace_id)}", file=sys.stderr)
-    return int(bool(browser_errors))
+    return int(incomplete)
 
 
 def desktop_launch(config, agent, rest) -> int | None:
@@ -5868,7 +5914,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
             raise FreehandRefreshError(home_error)
         errors.append(home_error)
     if cleanup_errors is None and errors:
-        raise AgentBoxError("\n".join(errors + report))
+        raise AgentBoxError("\n".join(errors))
 
 
 def _freehand_integrations(config: Config | None, report, *, cleanup_errors=None, removable=True):
@@ -5914,25 +5960,26 @@ def retry_shared_change(operation, *args, retry=True, **kwargs):
 def apply_config(config: Config, **options) -> list[str]:
     """Make the host match the configuration; see :func:`_apply_config`.
 
-    A retry skips grants already revoked, so it cannot repeat their warnings:
-    any later failure must carry the ones it would otherwise lose.
+    Retries skip changes already made. Keep their messages even if a later step fails.
     """
-    grant_report: list[str] = []
+    report: list[str] = []
     try:
         # A CLI saving its own settings meanwhile is routine, and every step here can be repeated.
         # Native profile errors include edits only the owner can resolve, and are deferred anyway.
         # A MiniMax registration rolls itself back and leaves the next step to its observer.
         delays = () if options.get("mcode_session") is not None else APPLY_RACE_DELAYS
-        return retried(lambda: _apply_config(config, grant_report, **options), SharedFileConflict, warn,
-                       delays=delays, lasting=ProfileRefreshError)
+        lines = retried(lambda: _apply_config(config, report, **options), SharedFileConflict, warn,
+                        delays=delays, lasting=ProfileRefreshError)
+        return list(dict.fromkeys(lines))
     except AgentBoxError as exc:
         message = str(exc)
-        if missing := [line for line in grant_report if line not in message]:
+        reported = set(message.splitlines())
+        if missing := [line for line in dict.fromkeys(report) if line not in reported]:
             exc.args = ("\n".join([message, *missing]),)
         raise
 
 
-def _apply_config(config: Config, grant_report: list[str], *, session=False, saved_host=False,
+def _apply_config(config: Config, report: list[str], *, session=False, saved_host=False,
                   desktop_first_use=False, desktop_only=False, desktop_app_dir=None, mcode_session=None,
                   agy_workspace=None, agy_skills_dir=None, agy_workflow_box=None,
                   agy_workspace_ready=False) -> list[str]:
@@ -5957,14 +6004,14 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     Returns the human-facing lines describing what happened, so every caller
     renders the same report instead of each narrating its own.
     """
-    report: list[str] = []
     agy_errors: list[str] = []
     apply_host = not session and _allow_host_apply(saved_host)
     agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
-        return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
+        return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True,
+                                      report=report)
 
     def reconcile_agy(root, *, container, skills_dir, workflow_box=None, revoke_only=False):
         saved = getattr(config, "_project_base", config)
@@ -6035,11 +6082,9 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
             # the saved settings without inspecting per-workspace mounts.
             include_freehand = saved.box.tools.groups["freehand"] or os.path.lexists(paths.FREEHAND_HOME)
             try:
-                _delegation_grants(saved.workflow.delegation_grant, grant_report, include_freehand=include_freehand)
+                _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
             except FreehandRefreshError as exc:
                 freehand_error = exc
-            # A retried apply collects into the same list; say each grant warning once.
-            report.extend(dict.fromkeys(grant_report))
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         try:
@@ -6073,7 +6118,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
 
         if apply_host:
             profiles = agy_box_apply_targets(agy_errors)
-        report.extend(apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors, agy_profiles=profiles))
+        apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors, agy_profiles=profiles, report=report)
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
         if apply_host:
             reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
@@ -6121,14 +6166,15 @@ class _DesktopFileConflict(SharedFileConflict, HerdrApplyError):
 
 
 def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None,
-                           agy_profiles=None):
+                           agy_profiles=None, report=None):
     from .paths import herdr_programs
 
     enabled = config.host.herdr_desktop
     # The notification and status-line writers share this file with the editor
     # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
-    report = []
+    if report is None:
+        report = []
     errors = []
     try:
         profiles = {}
@@ -6188,11 +6234,11 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
             report.extend(hooks)
         if manage:
             if enabled:
-                report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
-                                                         blocked_hooks, errors=errors))
+                herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
+                                            blocked_hooks, report=report, errors=errors)
             else:
                 app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
-                report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=errors))
+                herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, report=report, cleanup_errors=errors)
             errors.extend(agy_mount_errors)
         if errors:
             raise AgentBoxError("; ".join(errors))
@@ -6455,7 +6501,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     done.extend(hooks)
     profile_errors.extend(agy_settings.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
     profile_errors.extend(agy_settings.cleanup_workspace_states(STATE_ROOT, report=done))
-    done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
+    herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, report=done, cleanup_errors=profile_errors)
     profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done))
     profile_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
     profile_errors.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=done))

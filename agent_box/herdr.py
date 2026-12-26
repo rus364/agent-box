@@ -1019,9 +1019,8 @@ def remembered_registrations(codex_home, claude_home, *, errors=None, require_pr
     return known
 
 
-def refresh_registrations(profiles, package, blocked_hooks, *, errors):
+def refresh_registrations(profiles, package, blocked_hooks, *, report, errors):
     """Advance each registration only after its own menu refresh succeeds."""
-    report = []
     for directory, (marker, previous) in profiles.items():
         try:
             report.extend(reconcile(True, app_dir=directory))
@@ -1032,20 +1031,18 @@ def refresh_registrations(profiles, package, blocked_hooks, *, errors):
             raise
         except (AgentBoxError, OSError, ValueError) as exc:
             errors.append(str(exc))
-    return report
 
 
-def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
+def remove_registrations(codex_home, claude_home, app_dir, *, report, cleanup_errors):
     """Forget menu locations only after the menus and shared provider hooks are clean."""
     try:
         paths.herdr_programs(app_dir)
     except AgentBoxError as exc:
         cleanup_errors.append(str(exc))
-        return []
+        return
     shared_hooks_clean = not cleanup_errors
     profiles = remembered_registrations(codex_home, claude_home, errors=cleanup_errors, require_provider_homes=True)
     profiles.setdefault(app_dir, (None, None))
-    report = []
     for directory, (marker, _) in profiles.items():
         menu_errors = []
         report.extend(reconcile(False, app_dir=directory, removing=True, cleanup_errors=menu_errors))
@@ -1055,7 +1052,6 @@ def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
                 marker.unlink(missing_ok=True)
             except OSError as exc:
                 cleanup_errors.append(f"could not remove {marker} ({exc})")
-    return report
 
 
 def registration_problem(marker, detail):

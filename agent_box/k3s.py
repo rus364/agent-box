@@ -27,8 +27,8 @@ from pathlib import Path
 
 from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_writes
 from .config import K3sConfig
-from .errors import AgentBoxError
-from .host_podman import WORKSPACE_PATH_LABEL, volume_state_label
+from .errors import AgentBoxError, LaunchRaced
+from .host_podman import WORKSPACE_PATH_LABEL, settled_status, volume_state_label
 from . import migrations, networking, paths
 from .paths import cluster_admission_path
 
@@ -297,6 +297,7 @@ def _log_tail(workspace_id: str) -> str:
 
 
 def _checked_volume(workspace_id: str, settings: K3sConfig, container: dict | None) -> bool:
+    settled_status(container, "k3s cluster")
     exists = has_volume(workspace_id)
     if container is not None and not exists:
         raise AgentBoxError("k3s: the sidecar's data volume is missing")
@@ -324,7 +325,9 @@ def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_p
 def running_instance(workspace_id: str, *, include_stopped=False) -> tuple[str, str] | None:
     """A container ID alone cannot distinguish restarts between lock acquisitions."""
     container = inspect(workspace_id)
-    status = (container or {}).get("State", {}).get("Status")
+    # Rollback only compares identities. It must never repeat a launch.
+    status = ((container or {}).get("State", {}).get("Status") if include_stopped else
+              settled_status(container, "k3s cluster"))
     if status != "running" and not (include_stopped and status in {"stopped", "exited"}):
         return None
     if not container.get("Id") or not container["State"].get("StartedAt"):
@@ -424,7 +427,7 @@ def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, pro
                     start: PreparedCluster | None = None) -> bool:
     """Host networking and reused ports can hide sidecar replacement between locks."""
     sidecar = inspect(workspace_id)
-    if not _running(sidecar):
+    if settled_status(sidecar, "k3s cluster") != "running":
         return False
     if start and (sidecar.get("Id"), sidecar["State"].get("StartedAt")) != start.instance:
         return False
@@ -493,7 +496,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         port = api_port(workspace_id)
         render_kubeconfig(workspace_id, port, state_dir)
         if running_instance(workspace_id) != instance:
-            raise AgentBoxError("k3s: cluster changed during readiness checks")
+            raise LaunchRaced("k3s: cluster changed during readiness checks")
         return PreparedCluster(instance, created_disposable, started and k3s.lifetime == "box",
                                last_admission(workspace_id)[0])
     except BaseException:
@@ -526,7 +529,7 @@ def wait_ready(workspace_id: str, timeout: float) -> None:
     while True:
         if _podman(*probe, timeout=left()).stdout.strip() == "True":
             return
-        if not _running(inspect(workspace_id, left())):
+        if settled_status(inspect(workspace_id, left()), "k3s cluster") != "running":
             raise AgentBoxError(f"k3s: the cluster {resource} stopped while starting; its log ends with:\n"
                                 + _log_tail(workspace_id))
         time.sleep(min(1.0, left()))
@@ -570,7 +573,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
             _checked("stop", "--time=10", name(workspace_id))
             current = inspect(workspace_id)
         if current is not None:
-            status = current.get("State", {}).get("Status")
+            status = settled_status(current, "k3s cluster")
             if status not in {"exited", "stopped", "created", "configured", "initialized"}:
                 raise AgentBoxError(f"k3s: cannot confirm stop of {name(workspace_id)} "
                                     f"({status or 'unknown state'}). Check local Podman and retry")

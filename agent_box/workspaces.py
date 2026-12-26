@@ -100,6 +100,9 @@ def collect(podman: bool = True) -> list[Entry]:
         for child in parent.glob("*") if parent.is_dir() else ():
             if child.is_dir() and WORKSPACE_ID.fullmatch(child.name) and _has_state(child):
                 entry(child.name).state = True
+            elif WORKSPACE_ID.fullmatch(child.stem) and child == links.context_file(child.stem):
+                # The host policy lives outside the socket directory and outlasts the broker.
+                entry(child.stem).state = True
     for item in found.values():
         record = runtime.workspace_state_root(item.id) / runtime.WORKSPACE_PATH_FILE
         if not item.path and record.is_file():
@@ -162,7 +165,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     root = runtime.workspace_state_root(item.id)
     sessions = runtime.HOST_SESSIONS_ROOT / item.id
     private = runtime.private_host_launch_root(item.id)
-    host_paths = {sessions, private, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
+    keep = set()
     left = []
     boxes = []
     def lock():
@@ -199,11 +202,13 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
             runtime.stop_host_sessions(sessions, previously_stopped=stopped)
             if not shutil.which("tmux"):
                 left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
+                keep.update((sessions, private, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)))
         try:
             links.stop(item.id)
         except (OSError, ValueError) as exc:
-            runtime.warn(str(exc))  # The broker ends itself once its box is gone.
-        keep_host = bool(left)
+            # Do not detach a busy broker from its socket before it can exit.
+            keep.add(links.directory(item.id))
+            left.append(f"host link broker ({exc})")
         try:
             if podman:
                 volume = f"nested Podman volume {runtime.nested_podman_volume(item.id)}"
@@ -221,13 +226,13 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
                             shutil.rmtree(child, ignore_errors=True)
                         elif child.name != runtime.WORKSPACE_LOCK_FILE:
                             child.unlink(missing_ok=True)
-                elif not keep_host or directory not in host_paths:
+                elif directory not in keep:
                     shutil.rmtree(directory, ignore_errors=True)
         except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
             # The box is already gone. Keep state for a retry if a resource still needs it.
             left.append(f"{pending} ({exc})")
         return left + [str(directory) for directory in runtime.workspace_state_dirs(item.id)
-                       if directory.exists() and _has_state(directory) and not (keep_host and directory in host_paths)]
+                       if directory.exists() and _has_state(directory) and directory not in keep]
 
 
 def _resolve(targets: list[str], items: list[Entry]) -> list[Entry]:

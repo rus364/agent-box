@@ -138,20 +138,28 @@ def refuse_owners(root):
         local_podman()
 
 
+def _live_box(workspace, *, local_policy):
+    from . import runtime
+    box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
+    if runtime.workspace_box_recreatable(box):
+        return None
+    if box.get("State", {}).get("Status") != "paused":
+        runtime.require_workspace_launchable(box)
+    if not local_policy:
+        raise AgentBoxError("running box has no creation policy in this state profile. "
+                            "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
+    return box
+
+
 def box_policy(root, workspace):
     """Avoid requiring Podman for a host project that never created a box."""
     from . import runtime
     local_policy = any(root.glob("box-*.json"))
     if not local_policy and not k3s.last_admission(root.name)[1]:
         return None
-    box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
-    if runtime.workspace_box_recreatable(box):
+    box = _live_box(workspace, local_policy=local_policy)
+    if box is None:
         return None
-    if not local_policy:
-        raise AgentBoxError("running box has no creation policy in this state profile. "
-                            "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
-    if box.get("State", {}).get("Status") != "paused":
-        runtime.require_workspace_launchable(box)
     labels = box.get("Config", {}).get("Labels") or {}
     incompatible = "running workspace uses an incompatible runtime; stop and relaunch before joining from --host"
     if (labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != root.name
@@ -198,12 +206,17 @@ def _runtime_mismatch(root, data):
     return data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT) and _shares_cluster(root, data["box"])
 
 
+def _launch_state(root):
+    data = load(root)
+    if data and data.get("stopping"):
+        raise LaunchRaced("host sessions are stopping (agent-box --host stop)")
+    return data
+
+
 def inherit(config, options, root):
     """Called under the workspace lock before a container's creation."""
     require_cluster_profile(root)
-    data = load(root)
-    if data and data.get("stopping"):
-        raise AgentBoxError("host sessions are stopping; retry after agent-box --host stop finishes")
+    data = _launch_state(root)
     if data and data["owners"]:
         if _runtime_mismatch(root, data):
             raise AgentBoxError("host sessions use an incompatible runtime; end them and relaunch")
@@ -213,7 +226,7 @@ def inherit(config, options, root):
 
 def verify(config, root):
     require_cluster_profile(root)
-    data = load(root)
+    data = _launch_state(root)
     if not data or not data["owners"]:
         return
     expected = Config.from_dict({"box": data["box"]})
@@ -270,10 +283,8 @@ def _admit(config, options, workspace, root):
         raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
     if policy is not None:
         verify(config, root)
-    elif config.box.k3s.enabled and not runtime.workspace_box_recreatable(
-            runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))):
-        raise AgentBoxError("running box has no creation policy in this state profile. "
-                            "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
+    elif config.box.k3s.enabled:
+        _live_box(workspace, local_policy=False)
     if (config.box.k3s.enabled and not needs_cleanup
             and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", workspace.host_root)):
         raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
@@ -383,9 +394,9 @@ def register_tmux(reservation, session, host_root):
     root_text, token = json.loads(reservation)
     root = Path(root_text)
     with runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE):
-        data = load(root)
-        if not data or token not in data["owners"] or data.get("stopping"):
-            raise AgentBoxError("host session reservation expired; relaunch")
+        data = _launch_state(root)
+        if not data or token not in data["owners"]:
+            raise LaunchRaced("host session reservation expired before pane startup")
         data["owners"][token].update(session=session, host_root=str(host_root))
         save(root, data)
 

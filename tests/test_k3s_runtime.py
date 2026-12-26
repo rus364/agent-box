@@ -453,6 +453,17 @@ class StopCommandTests(K3sRuntimeTest):
                 self.assertIn("browser", err.getvalue())
                 self.assertTrue(browser_dir.exists(), "a retry must rediscover the browser")
 
+    def test_broker_timeout_reports_incomplete_stop_after_cluster_cleanup(self):
+        """A broker that outlives its box leaves host policy behind until another stop."""
+        self.state.mkdir(parents=True)
+        with (mock.patch.object(runtime.links, "stop", side_effect=ValueError("broker did not stop")),
+              mock.patch.object(runtime, "effective_config", return_value=k3s_config()),
+              redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(runtime.stop_main([]), 1)
+        runtime.k3s.stop.assert_called_once()
+        self.assertIn("broker did not stop", err.getvalue())
+        self.assertIn("agent-box stop", err.getvalue())
+
     def test_unconfirmed_box_removal_still_protects_the_cluster(self):
         """A browser error does not authorize dismantling a box that might be live."""
         self.state.mkdir(parents=True)

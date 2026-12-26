@@ -230,6 +230,28 @@ class RemovalTests(WorkspacesTestCase):
         self.assertIn("disk error", err.getvalue())
         self.assertIn(f"agent-box workspaces rm {PODMAN}", err.getvalue())
 
+    def test_broker_timeout_keeps_its_socket_and_context_discoverable_for_retry(self):
+        """The socket may disappear on its own, leaving only the host policy to remove."""
+        context = links.context_file(STATE_ONLY)
+        socket = links.endpoint(STATE_ONLY)
+        socket.parent.mkdir(parents=True)
+        socket.touch()
+        context.write_text("{}")
+        self.removed.links.side_effect = ValueError("broker did not stop")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 1)
+        self.assertIn("broker did not stop", err.getvalue())
+        self.assertIn(f"agent-box workspaces rm {STATE_ONLY}", err.getvalue())
+        self.assertTrue(socket.exists())
+        self.removed.cluster.assert_called_once()
+        self.removed.podman.assert_called_once()
+        socket.unlink()
+        socket.parent.rmdir()
+        self.assertTrue(self.entry(STATE_ONLY).state)
+        self.removed.links.side_effect = lambda _: context.unlink()
+        self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 0)
+        self.assertNotIn(STATE_ONLY, {item.id for item in workspaces.collect()})
+
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):
             workspaces.main(["rm", str(self.tmp / "elsewhere"), "--yes"])
