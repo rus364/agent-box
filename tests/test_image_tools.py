@@ -9,7 +9,7 @@ so rather than either ignoring it or rebuilding behind the user's back.
 import unittest
 from unittest import mock
 
-from agent_box import runtime
+from agent_box import nested_podman, runtime
 from agent_box.config import TOOL_GROUPS, Config, ToolsConfig
 
 
@@ -129,6 +129,24 @@ class KvmPassthroughTests(unittest.TestCase):
         config = _config(virtualization=True)
         with mock.patch.object(runtime.Path, "exists", return_value=False):
             self.assertEqual(runtime.kvm_args(config), [])
+
+    def test_the_runtime_name_comes_from_the_one_host_query(self):
+        """`podman info` takes over a second, and a launch composes these arguments twice."""
+        config = _config(virtualization=True)
+        self.enterContext(mock.patch.object(runtime.Path, "exists", return_value=True))
+        self.enterContext(mock.patch.object(runtime.os, "access", return_value=True))
+        reply = mock.Mock(returncode=0, stdout='{"host": {"security": {"rootless": true}, "ociRuntime": {"name": "crun"}}}')
+        nested_podman.host_info.cache_clear()
+        self.addCleanup(nested_podman.host_info.cache_clear)
+        with mock.patch.object(runtime.subprocess, "run", return_value=reply) as run:
+            for _ in range(2):
+                self.assertEqual(runtime.kvm_args(config), ["--device=/dev/kvm", "--group-add=keep-groups"])
+        run.assert_called_once()
+        nested_podman.host_info.cache_clear()
+        with (mock.patch.object(runtime.subprocess, "run", side_effect=OSError("no Podman")),
+              mock.patch.object(runtime, "warn") as warn):
+            self.assertEqual(runtime.kvm_args(config), ["--device=/dev/kvm"])
+        self.assertIn("unknown", str(warn.call_args))
 
     def test_no_kvm_withholds_a_present_device(self):
         config = _config(virtualization=True)

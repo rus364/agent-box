@@ -14,7 +14,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, paths, runtime
+from agent_box import nested_podman, cli, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -30,6 +30,13 @@ def k3s_config(**settings) -> Config:
     for key, value in settings.items():
         setattr(config.box.k3s, key, value)
     return config
+
+
+def setUpModule():
+    """The fake Podman of these tests answers only the k3s module, while the host query is shared."""
+    host = {"cgroupVersion": "v2", "cgroupControllers": ["cpuset", "cpu", "io", "memory", "pids"],
+            "rootlessNetworkCmd": "pasta"}
+    unittest.enterModuleContext(mock.patch.object(nested_podman, "host_info", return_value=host))
 
 
 class K3sRuntimeTest(IsolatedRuntimeTest):

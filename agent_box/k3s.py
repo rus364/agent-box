@@ -29,7 +29,7 @@ from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_wri
 from .config import K3sConfig
 from .errors import AgentBoxError, LaunchRaced, retried
 from .host_podman import WORKSPACE_PATH_LABEL, settled_status, volume_state_label
-from . import migrations, networking, paths
+from . import migrations, nested_podman, networking, paths
 from .paths import cluster_admission_path
 
 IMAGE = "docker.io/rancher/k3s"
@@ -220,7 +220,10 @@ def _running(container: dict | None) -> bool:
 
 def check_host() -> None:
     """Refuse before creating anything on a host whose cgroups cannot hold a kubelet."""
-    info = json.loads(_checked("info", "--format=json") or "{}").get("host", {})
+    try:
+        info = nested_podman.host_info()
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"k3s: {str(exc).removeprefix('Nested Podman: ')}") from exc
     if info.get("cgroupVersion") != "v2":
         raise AgentBoxError("k3s needs cgroup v2; this host's Podman reports "
                             f"{info.get('cgroupVersion') or 'an unknown version'}")

@@ -2147,8 +2147,8 @@ def kvm_args(config: Config, enabled: bool = True) -> list[str]:
         return []
     args = ["--device=/dev/kvm"]
     try:
-        runtime = subprocess.check_output(["podman", "info", "--format", "{{.Host.OCIRuntime.Name}}"], text=True, stderr=subprocess.DEVNULL).strip()
-    except Exception:
+        runtime = nested_podman.host_info()["ociRuntime"]["name"]
+    except (OSError, ValueError, KeyError, TypeError):
         runtime = ""
     if runtime == "crun":
         args.append("--group-add=keep-groups")

@@ -16,7 +16,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
-from agent_box import k3s, paths, runtime
+from agent_box import k3s, nested_podman, paths, runtime
 from agent_box.config import BoxConfig, Config, K3sConfig, load_config, save_config
 from agent_box.errors import AgentBoxError
 
@@ -83,7 +83,7 @@ class FakePodman:
             case [("network" | "volume"), "inspect", _, _]:
                 return ok(self.owner + "\n")
             case ["info", _]:
-                return ok(json.dumps({"host": {"cgroupVersion": "v2", "cgroupControllers": self.controllers}}))
+                return ok(json.dumps({"host": {"security": {"rootless": True}, "cgroupVersion": "v2", "cgroupControllers": self.controllers}}))
             case ["image", "exists", _]:
                 return ok()
             case [("network" | "volume") as kind, "exists", resource]:
@@ -147,6 +147,8 @@ class SidecarTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", self.root.parent / "locks"))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root.parent / "private"))
         self.podman = FakePodman()
+        nested_podman.host_info.cache_clear()
+        self.addCleanup(nested_podman.host_info.cache_clear)
         patcher = mock.patch.object(k3s.subprocess, "run", side_effect=lambda *a, **k: self.podman(*a, **k))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -457,6 +459,12 @@ class EnsureTests(SidecarTestCase):
         with self.assertRaisesRegex(AgentBoxError, "missing: cpu, cpuset, io"):
             k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
         self.assertEqual((self.podman.container, self.podman.networks, self.podman.volumes), (None, set(), set()))
+
+    def test_host_checks_of_one_launch_share_a_single_query(self):
+        """Every step of a cluster start checks the host, and each `podman info` takes over a second."""
+        for _ in range(3):
+            k3s.check_host()
+        self.assertEqual(sum(call[0] == "info" for call in self.podman.calls), 1)
 
     def test_waiting_is_bounded_and_the_failure_shows_the_sidecar_log(self):
         self.podman.ready = False

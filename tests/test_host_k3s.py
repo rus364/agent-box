@@ -8,9 +8,10 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 from unittest import mock
 
-from agent_box import host_k3s, k3s, paths, personal_config, pidfd, runtime
+from agent_box import host_k3s, k3s, nested_podman, paths, personal_config, pidfd, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -19,6 +20,13 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 # SharedPolicyTests replace box_policy; the running-box admission tests need the real one.
 BOX_POLICY = host_k3s.box_policy
+
+
+def setUpModule():
+    """The fake Podman of these tests answers only the k3s module, while the host query is shared."""
+    host = {"cgroupVersion": "v2", "cgroupControllers": ["cpuset", "cpu", "io", "memory", "pids"],
+            "rootlessNetworkCmd": "pasta"}
+    unittest.enterModuleContext(mock.patch.object(nested_podman, "host_info", return_value=host))
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
