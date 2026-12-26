@@ -29,6 +29,10 @@ Read `execution.reviewer` for every round. For configured routes with `authors-r
 
 `workflow review ID [--brief FILE]` applies off/auto/always and incremental review policy. SKIPPED is not PASS.
 
+For long managed reviews where the shell or waiting agent may disappear, append `--keep-running`. The command still waits. Ctrl-C cancels. After loss or SIGTERM, a started request can finish and save its answer. No new repair or fallback starts without the waiter.
+
+If the command disappears, run `workflow inspect ID` before retrying. For a managed `review.pending_round` marked `running`, wait. Apply a saved verdict with `review.result_command` (`workflow review-result ID --round=ROUND --reconcile`) without another review attempt. An abandoned round or `ended_without_response` has no verdict. Never infer one from raw captures.
+
 Codex project profile: before an empty-list round, confirm the spawn tool offers `ab-reviewer-project` with fresh context. For a configured project pick add `--project-native MODEL EFFORT` on either launch form for each supported `project_spawn_options` pair. If inspect names that profile and the opening pair is unsupported, run without `--native`.
 
 ## Native

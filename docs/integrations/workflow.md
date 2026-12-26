@@ -593,6 +593,30 @@ hide changes from clean checks, review or plan sync. The patch shows commit IDs
 only. SKIPPED, INCONCLUSIVE and provider errors are not PASS. Review launches
 follow [delegation approvals](#delegation-approvals).
 
+### Keeping a managed review running
+
+For a long review in a shell or agent that might time out, use
+`agent-box workflow review TASK --keep-running`. The command still waits and
+returns its usual JSON. The flag leaves routing unchanged. It takes effect only
+for a local managed reviewer. Ctrl-C still cancels the review.
+
+If the waiting command exits or its process group receives SIGTERM, an active
+reviewer can finish under its existing time limit and save a validated answer.
+Once the waiter is gone, no new reviewer, repair or fallback starts. Keep the
+workspace running. Stopping the box or killing the supervisor can still lose
+an unfinished review.
+
+1. Run `agent-box workflow inspect TASK` before launching another review.
+   Check `review.pending_round` and `review.last_result`. Wait while the round
+   is `running`.
+2. For a saved answer, run the matching `review.result_command` or
+   `agent-box workflow review-result TASK --round=ROUND --reconcile`. Repeating
+   this command costs no extra review attempt. A changed revision cannot
+   inherit the verdict. A large report may need a summary scout.
+3. An abandoned round or `ended_without_response` has no saved verdict.
+   Inspect the failure and budget before requesting a new round. Raw streams
+   and provider output files are diagnostics only.
+
 ### Base moves and fixes
 
 For diverged branches follow [validation](#begin-inspect-and-validate) and route
@@ -1127,8 +1151,10 @@ only the coordinator decides which edits to keep.
   its changes and delegate again with the current state in the brief.
 - **A task or branch is held:** wait for the named operation and any managed child
   that outlived its launcher; leave the lock file. Then check Git and the tracker.
-- **A command stopped halfway:** run it again; `finish`, `pr`, `land merge` and
-  `land cleanup` continue from what already happened.
+- **A review command disappeared.** [Check the round](#keeping-a-managed-review-running)
+  before starting another review.
+- **A landing command stopped halfway.** Rerun `finish`, `pr`, `land merge` or
+  `land cleanup` to continue from what already happened.
 - **Review stopped** (two failed rounds with invalid answers since the last
   verdict, or verdict budget used): decide, then
   `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.

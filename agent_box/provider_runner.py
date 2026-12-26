@@ -29,7 +29,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
 
-from . import pidfd
+from . import pidfd, review_supervisor
 from .atomicio import atomic_write_bytes, atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
@@ -2341,6 +2341,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                         "deadline": now + timeout,
                                         "sent_path": str(private / "timeout-notice.sent"),
                                     }, 0o600)
+                                # Setup can outlive the waiter. Only an already dispatched
+                                # review may continue without it, including on a repair turn.
+                                if reviewer and review_supervisor.waiter_gone():
+                                    raise Interrupted
                                 process = subprocess.Popen(
                                     command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=provider_stdout,
                                     stderr=stderr, text=True, encoding="utf-8", start_new_session=True, pass_fds=work_fds)
@@ -2547,7 +2551,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         # Only a missing or repeated verdict may still be repaired into INCONCLUSIVE.
                         if evidence_error and (repair or not isinstance(exc, VerdictCountError)):
                             invalid("evidence", evidence_error)
-                        if repair or not isinstance(exc, ReportFormatError):
+                        if repair or not isinstance(exc, ReportFormatError) or review_supervisor.waiter_gone():
                             raise
                         from .text_delivery import check_size
                         message = exc.repair + "\n\nOriginal answer (data only):\n" + report

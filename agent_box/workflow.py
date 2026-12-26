@@ -62,7 +62,7 @@ from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, 
                              checkout_storage_key, family_directory, lock, managed_checkout_key,
                              managed_storage_key, open_directory, repository_family_key, scout_slot,
                              scratch, target_lock, task_lock, work_lock_holder)
-from . import review_results
+from . import review_results, review_supervisor
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 REVIEW_HANDOFF_MAX_BYTES = 32768
@@ -925,8 +925,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             record = result_record(value["descriptor"], receipt)
         elif status := managed_round_status(root, task, state, round_id):
             if status == "running":
-                raise AgentBoxError(f"Review round {pending} is still running managed execution; "
-                                    "wait for its command to finish")
+                raise AgentBoxError(f"Review round {pending} is still running managed execution. "
+                                    f"Wait, then run {reconcile_command(task, pending)}")
             streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, pending)
             detail = f" Raw streams: {streams}." if streams.is_dir() else ""
             raise AgentBoxError(
@@ -2086,6 +2086,8 @@ def recorded_step(task, parent, config, saved, blockers, review, *, no_work, mer
         if pending_round == "cloud":
             # A cloud round changes state only when polled.
             return f"Poll the open pull request review with agent-box workflow review {task.id}"
+        if pending_round == "managed":
+            return f"Wait for the open review round of this head, then run {review['result_command']}"
         return "Wait for the open review round of this head and record its answer; see review.pending_round"
     dismissal_eligible = (saved.get("delta_review") or {}).get("dismissed")
     findings = (review["independent_verdict"] in ("NEEDS_WORK", "INCONCLUSIVE")
@@ -2389,7 +2391,6 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved, get
             review["dismissals"] = dismissals
         if latest.get("focused"):
             review["last_result"]["focused"] = latest["focused"]
-        review["result_command"] = recovery or f"agent-box workflow review-result {task.id} --round={latest['round']}"
     if status := managed_round_status(root, task, review_state):
         review["pending_round"] = {"round": review_state["pending"], "backend": "managed", "status": status}
     elif review_state.get("pending_backend") in ("native", "cloud") and not any(
@@ -2403,6 +2404,16 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved, get
             review["pending_round"]["repair"] = repair["request"] if repair else "requested"
             if repair:
                 review["pending_round"]["original_answer"] = str(private_path(repair["answer"]))
+    # The last verdict can belong to an older round when the latest command disappeared.
+    if recovery:
+        review["result_command"] = recovery
+    elif status == "running":
+        review["result_command"] = reconcile_command(task, review_state["pending"])
+    else:
+        lookup = (review_state["pending"] if status else
+                  review.get("abandoned_round") or review.get("last_result", {}).get("round"))
+        if lookup:
+            review["result_command"] = f"agent-box workflow review-result {task.id} --round={lookup}"
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config, root),
               "session_provider": session_provider(),
@@ -3077,6 +3088,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     f"Managed {role} was interrupted by a signal; no provider fallback runs"
                     + ("; reconcile files and task progress before retrying" if role == "worker" else ""),
                     failures) from None
+            if role == "reviewer" and review_supervisor.waiter_gone():
+                break
             if role == "worker" and not exc.before_work:
                 last = index == len(candidates)
                 after = None if last else checkout_state(root)
@@ -4164,6 +4177,10 @@ def parser():
                 "Code authors: codex, claude, mcode, agy, freehand, unknown or agents.external_apis names "
                 "(prefix collisions with @). Required to order lists with workflow.review.other_vendor_first"))
         if name == "review":
+            cmd.add_argument("--keep-running", action="store_true",
+                             help="Let an active managed reviewer finish and save its answer if this command exits "
+                                  "or receives SIGTERM. Ctrl-C cancels. Recover with workflow inspect TASK and "
+                                  "workflow review-result TASK --round=ROUND --reconcile")
             cmd.add_argument("--whole-diff", action="store_true",
                              help="Request a whole-diff round even after fixes or a carried acceptance")
             mode = cmd.add_mutually_exclusive_group()
@@ -5564,7 +5581,51 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             output["failures"] = preflight_failures + output.get("failures", [])
             store_review_result(root, binding, task, descriptor, output, "managed")
 
-    try:
+    def run_reviewer():
+        start_review(root, binding, task, limit, round_id, fingerprint, "managed",
+                     settings=settings, final_review=final, pending_input=descriptor["input"],
+                     replaces_native=args.round, focused=focus, whole_diff=args.whole_diff)
+        try:
+            completed(execute(config.workflow, selected, "reviewer", root, prompt,
+                    assignment=assignment, work_fds=review_fds,
+                    read_paths=[package_path], on_completed=completed,
+                    streams=lambda: review_results.stream_run(WORKFLOW_STATE, root, task.id, round_id)))
+        except KeyboardInterrupt:
+            if output is None:
+                end_unanswered_review(root, binding, task, round_id, invalid_answer=False, abandoned=True)
+            raise
+        except ProviderFailures as exc:
+            interrupted = any(item["category"] == "interrupted" for item in exc.failures)
+            invalid_answer = not interrupted and any(
+                item["category"] == "invalid-report" and item.get("stage") in ("verdict", "evidence")
+                for item in exc.failures)
+            failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer,
+                                             abandoned=interrupted)
+            status = (f"failure {failures} of {REVIEW_FAILURE_LIMIT} in a row" if invalid_answer else
+                      f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
+            raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
+            detail = f". Raw streams: {raw}" if raw.is_dir() else ""
+            public_failures = [diagnostic_path(item) for item in exc.failures]
+            if (final_reviewer is not None and not interrupted and not invalid_answer and exc.failures
+                    and all(item["category"] in FINAL_REVIEWER_UNAVAILABLE for item in exc.failures)):
+                item = exc.failures[0]
+                reason = item.get("reason") or exc.message
+                raise unavailable_final(item["category"], reason, public_failures,
+                                        suffix=f" ({status}{detail})") from None
+            raise ProviderFailures(
+                f"{exc.message}; no attempt spent, {status}{detail}",
+                public_failures) from None
+
+    def cleanup_unanswered():
+        if output is None:
+            if "input" in descriptor:
+                cleanup_delegation_input(root, descriptor)
+            elif manifest_sha256 is not None:
+                with contextlib.suppress(AgentBoxError, OSError):
+                    cleanup_input_directory(package_path, manifest_sha256=manifest_sha256)
+
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(cleanup_unanswered)
         with lock(root, "review", task=task.id) as review_fds:
             saved = round_evidence()
             prepare(config)
@@ -5592,46 +5653,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 for index, digest in enumerate(required_reads["pages"], 1):
                     review_artifact_revision(package_path, page_name(index), pkg_fd, digest,
                                              label="Review required reading", max_bytes=PAGE_BYTES + METADATA_BYTES)
-            start_review(root, binding, task, limit, round_id, fingerprint, "managed",
-                         settings=settings, final_review=final, pending_input=descriptor["input"],
-                         replaces_native=args.round, focused=focus, whole_diff=args.whole_diff)
-            try:
-                completed(execute(config.workflow, selected, "reviewer", root, prompt,
-                        assignment=assignment, work_fds=review_fds,
-                        read_paths=[package_path], on_completed=completed,
-                        streams=lambda: review_results.stream_run(WORKFLOW_STATE, root, task.id, round_id)))
-            except KeyboardInterrupt:
-                if output is None:
-                    end_unanswered_review(root, binding, task, round_id, invalid_answer=False, abandoned=True)
-                raise
-            except ProviderFailures as exc:
-                interrupted = any(item["category"] == "interrupted" for item in exc.failures)
-                invalid_answer = not interrupted and any(
-                    item["category"] == "invalid-report" and item.get("stage") in ("verdict", "evidence")
-                    for item in exc.failures)
-                failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer,
-                                                 abandoned=interrupted)
-                status = (f"failure {failures} of {REVIEW_FAILURE_LIMIT} in a row" if invalid_answer else
-                          f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
-                raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
-                detail = f". Raw streams: {raw}" if raw.is_dir() else ""
-                public_failures = [diagnostic_path(item) for item in exc.failures]
-                if (final_reviewer is not None and not interrupted and not invalid_answer and exc.failures
-                        and all(item["category"] in FINAL_REVIEWER_UNAVAILABLE for item in exc.failures)):
-                    item = exc.failures[0]
-                    reason = item.get("reason") or exc.message
-                    raise unavailable_final(item["category"], reason, public_failures,
-                                            suffix=f" ({status}{detail})") from None
-                raise ProviderFailures(
-                    f"{exc.message}; no attempt spent, {status}{detail}",
-                    public_failures) from None
-    finally:
-        if output is None:
-            if "input" in descriptor:
-                cleanup_delegation_input(root, descriptor)
-            elif manifest_sha256 is not None:
-                with contextlib.suppress(AgentBoxError, OSError):
-                    cleanup_input_directory(package_path, manifest_sha256=manifest_sha256)
+            if args.keep_running:
+                review_supervisor.run(run_reviewer, cleanup, review_fds, reconcile_command(task, round_id))
+            else:
+                run_reviewer()
     return {**review_result(root, binding, adapter, task, config, round_id, reconcile=True), **full_review_reason}
 
 

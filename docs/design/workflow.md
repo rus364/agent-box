@@ -358,6 +358,15 @@ These are local fixtures; token savings need matched reviewer runs.
 
 ## Saved results and failure artifacts
 
+- With `workflow review --keep-running`, the single-threaded CLI forks only
+  after managed selection and input checks. Its child starts a separate
+  session with disconnected stdio and retains the review lock through
+  execution, evidence checks and receipt storage. The waiter forwards Ctrl-C
+  and reconciles on success. Only errors travel through an anonymous file.
+  After waiter loss the supervisor can complete the active request and
+  account for a failure, but checks for its parent before each new dispatch.
+  The coordinator can then reconcile the saved round without a service or
+  stream replay.
 - A completed review is saved as a private receipt before cleanup or
   applicability checks, so `review-result --reconcile` can apply it later.
   Applied rounds never apply twice, and changed code or a newer round keep the
