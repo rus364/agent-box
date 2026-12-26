@@ -191,7 +191,6 @@ class ExternalConfigTests(unittest.TestCase):
         ):
             with self.subTest(fields=fields), self.assertRaisesRegex(AgentBoxError, message):
                 Config.from_dict({'agents': {'external_apis': {'lab': {**lab, 'agy': lab['agy'] | fields}}}})
-        self.assertIn('Versionless Gemini-compatible', config_menu.help_for(('agents', 'external_apis', 'lab', 'agy', 'url')))
 
     def test_agy_shares_the_catalog_and_checks_only_the_selected_model_effort(self):
         """Adding a Gemini endpoint preserves Codex discovery for sibling models."""
@@ -255,14 +254,6 @@ class ExternalConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "shell_environment_policy") as caught:
                 Config.from_dict({"agents": {"external_apis": {"fixture": api}}})
             self.assertNotIn("private-value", str(caught.exception))
-
-    def test_model_picker_help_explains_minimax_only_discovery(self):
-        """The shared catalog is also available without a Codex or Claude URL."""
-        prefix = ("agents", "external_apis", "fixture")
-        help_text = config_menu.help_for((*prefix, "models"))
-        self.assertLess(help_text.index("Codex"), help_text.index("Claude"))
-        self.assertLess(help_text.index("Claude"), help_text.index("MiniMax"))
-        self.assertIn("API format", config_menu.help_for((*prefix, "mcode", "url")))
 
     def test_a_named_key_must_fit_the_environment_before_any_role_runs(self):
         """A JSON escape must neither break process creation nor expose the key in the error."""

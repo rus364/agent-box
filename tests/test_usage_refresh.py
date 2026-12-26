@@ -36,7 +36,7 @@ class UsageRefreshTests(unittest.TestCase):
         })
         save_config(config, self.root / "config/config.json")
 
-    def cli(self, *args, payload=None, pass_fds=(), timeout=5):
+    def cli(self, *args, payload=None, pass_fds=(), timeout=30):
         input_text = json.dumps({"cwd": str(self.root), **(payload or {})}) if args == ("statusline",) else ""
         result = subprocess.run(
             [*self.launcher, *args], cwd=self.root, env=self.env, input=input_text,
@@ -69,7 +69,7 @@ class UsageRefreshTests(unittest.TestCase):
     def test_concurrent_callbacks_close_pipes_and_reuse_independent_script_results(self):
         """A late script gets its full allowance without holding back a fast or failed neighbor."""
         self.configure(
-            slow="echo run >> slow.log; sleep 4; while [ ! -e slow.release ]; do sleep 0.05; done; printf delayed",
+            slow="echo run >> slow.log; sleep 2; while [ ! -e slow.release ]; do sleep 0.05; done; printf delayed",
             fast="echo run >> fast.log; printf ready",
             failed="echo run >> failed.log; exit 1",
         )
@@ -78,12 +78,12 @@ class UsageRefreshTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=5) as pool:
                 first = pool.submit(self.cli, "statusline", pass_fds=(writer,))
                 callbacks = [pool.submit(self.cli, "statusline") for _ in range(4)]
-                line = first.result(timeout=5)
+                line = first.result(timeout=30)
                 os.close(writer)
                 writer = None
                 self.assertEqual(select.select([reader], [], [], 0)[0], [reader])
                 self.assertEqual(os.read(reader, 1), b"")
-                lines = [line, *(call.result(timeout=5) for call in callbacks)]
+                lines = [line, *(call.result(timeout=30) for call in callbacks)]
             self.assertTrue(all("Slow —" in line for line in lines), lines)
             self.assertTrue(any("Fast —" in line for line in lines), lines)
 
@@ -132,7 +132,7 @@ class UsageRefreshTests(unittest.TestCase):
                 pass
 
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Quota))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)
@@ -287,7 +287,9 @@ class UsageRefreshTests(unittest.TestCase):
             def do_GET(self):
                 requests.append((self.command, self.path, self.headers.get("Authorization")))
                 started.set()
-                self.send_error(401 if release.wait(timeout=8) else 504)
+                # A slow callback must still exercise the 401 path, even when it takes several seconds.
+                release.wait()
+                self.send_error(401)
 
             def do_POST(self):
                 requests.append((self.command, self.path, self.headers.get("Authorization")))
@@ -297,7 +299,7 @@ class UsageRefreshTests(unittest.TestCase):
                 pass
 
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Quota))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)

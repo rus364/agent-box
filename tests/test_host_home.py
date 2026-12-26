@@ -78,6 +78,9 @@ class PasswdHomeTests(unittest.TestCase):
                 runtime.build_image(runtime.PACKAGE_ROOT, False, False,
                                     identity=identity.detect_host_identity())
         self.assertIn(f"USER_HOME={real_home()}", calls[0])
+        # The Containerfile refuses to build without any one of the identity arguments.
+        for name in ("USER_NAME", "USER_UID", "USER_GID"):
+            self.assertTrue(any(value.startswith(f"{name}=") for value in calls[0]), name)
         self.assertNotIn(POISON, " ".join(calls[0]))
 
     def test_tilde_in_a_setting_expands_to_the_passwd_home(self):
