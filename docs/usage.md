@@ -312,11 +312,12 @@ and `CLAUDE_CODE_USE_VERTEX`, plus `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN
 with `agents.host_env.api_keys` (`--api-keys`, off by default).
 
 For MiniMax, Antigravity and Freehand in a box, grant keys explicitly. Nested
-`--host agy` and `--host freehand` filter inherited provider keys. Use
-`--env NAME` or save names in `box.env.forward`. Assignments in `box.env.set`
-apply after filtering when you launch the agent from the host. A nested launch
-keeps only forwarded names and an assigned `GEMINI_API_KEY`. Either saved choice
-can select metered billing without a launch flag. All processes in a box share
+`--host agy` drops ungranted Anthropic and Gemini API keys, and nested
+`--host freehand` drops every provider key it knows. Use `--env NAME` or save
+names in `box.env.forward`. Assignments in `box.env.set` apply after filtering
+when you launch the agent from the host. For nested Freehand also forward the
+name of an assigned key, except `GEMINI_API_KEY`. Either saved choice can select
+metered billing without a launch flag. All processes in a box share
 one trust boundary.
 
 ## Host mode
