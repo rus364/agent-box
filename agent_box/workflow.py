@@ -47,7 +47,7 @@ from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
                               format_limit, preflight, require_sync_coordinator, review_report, run, save_last_answer, save_private)
-from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
+from .repo_binding import Binding, command_root, common_git_dir, one_command, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
@@ -305,7 +305,7 @@ def reading_refusal(size, *, lower_bound=False):
     return AgentBoxError(
         f"TEXT_LIMIT_EXCEEDED: required review reading is {observed} UTF-8 bytes, over the fixed bound "
         f"{REVIEW_READING_MAX_BYTES} (workflow.text_max_bytes does not apply). Do not truncate or split it; "
-        "the user decides how to shrink the review scope (related task descriptions or repository instructions).")
+        "stop and ask the user to reduce the review scope (related task descriptions or repository instructions).")
 
 
 def tree(adapter, task):
@@ -2035,16 +2035,12 @@ def landing_step(config, task, cloud):
 
 
 def completed_step(task, parent):
-    """Where a closed task points: never at its own branch, which finish has released.
-
-    A Done subtask's work is in the parent, and the branch it used is gone, so the
-    honest next step is the parent's, not a switch to a ref that no longer exists.
-    """
+    """Done may mean integrated or closed with a reason. Its branch may already be gone."""
     if task.state != "Done":
         return (f"Parent {parent.id} is Done; read agent-box tracker get {task.id} and Git history "
                 f"for the completed work instead of reopening it")
     if task.id != parent.id:
-        return (f"Task {task.id} is Done and its work is in parent {parent.id}; do not restart it — "
+        return (f"Task {task.id} is Done; do not restart it — "
                 f"run agent-box workflow inspect {parent.id} for the parent's next step")
     return (f"Task {task.id} is Done; do not restart it — select the next task with agent-box tracker ready")
 
@@ -2197,7 +2193,7 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
         if location_id is None and not gw.is_managed_worktree(main, path, branch):
             continue
         if common is None:
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
         # Titles are mutable and some tracker IDs are lossy in a Git ref.
         match = re.match(r"ab/(\d+)-", branch or "")
         if provider == "jira":
@@ -3721,10 +3717,10 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         f"{question}Read all supplied text and required_reading (related tasks, instructions with imports, recorded "
         "validation), starting at required_reading.path: one page per call, in order through END OF TEXT, with only "
         "entry for inspect_path, sibling names resolved in the same directory. Never combine pages, infer "
-        "completeness from line counts or substitute other evidence; a missing, altered or truncated page means "
-        "INCONCLUSIVE. task.md and related descriptions keep their language and have no comments or checkmarks. "
+        "completeness from line counts or substitute other evidence. Name any missing, altered or truncated page "
+        "and return INCONCLUSIVE. task.md and related descriptions keep their language and have no comments or checkmarks. "
         "Verify author-report.md, the coordinator's optional untrusted English brief, against code. Quote sources "
-        "as written.\n"
+        "as written. Use English throughout.\n"
         "Start at navigation.entry (nav/index-000001.txt), one page per call with inspect_path(entry=...) or the "
         f"native reader (Read on Claude). A page has at most {limits['max_page_bytes']:,} bytes, "
         f"{limits['max_page_lines']:,} lines and {limits['max_line_bytes']:,} bytes per line: check for gaps and "
@@ -3869,7 +3865,7 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                 del paths[branch]
             # _start holds the family task and budget locks. Reserve each
             # destination before Git creates or changes its checkout.
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
             for path in sorted(set(paths.values())):
                 key = managed_checkout_key(path, common)
                 operation = "resume" if resume else "begin"
@@ -4072,19 +4068,22 @@ def parser():
         description = {
             "pause": "Preserve committed task work in its managed checkout or return a regular checkout to the base",
             "resume": "Resume verified branches and recreate a missing registered managed checkout on the host",
-            "sync": "Update stale tracker tasks with a separate agent that only reads the repository; after "
-                    "checkout cleanup a scheduled run reads the recorded commit. "
+            "sync": "A separate agent reads the repository and updates open tracker descriptions and journals. "
+                    "After checkout cleanup the source commit must still be available locally. "
                     "A managed run may use a scout for an oversized report.",
             "inspect": "Read branch, managed worktrees, acceptance, review budget and next step",
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
-                        "records nothing. A worker needs the task branch",
+                        "does not record acceptance. A worker needs the task branch",
             "review": "Run a required review of the clean task branch on the first available candidate; follow "
                       "ab-review first. Cloud requests post task descriptions, any brief and dismissal reasons "
                       "to the GitHub PR, and polling may post one format repair to Claude. --native prepares a native "
                       "reviewer, --result records its answer, --model SPEC runs one round with a user-named model.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
-            "review-dismiss": "Record the coordinator's reason for dismissing one finding of the latest applied round",
-            "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
+            "review-dismiss": "Record a reason for dismissing one finding of the latest applied NEEDS_WORK round",
+            "review-budget": "Record the user's decision to clear invalid-answer failures or raise the verdict limit",
+            "begin": "Start a Backlog or Ready task, or continue your own In progress branch after checking ownership",
+            "validate": f"Run {VALIDATE_FORM} in the clean task checkout. A managed checkout first merges a "
+                        "diverged parent or local landing base if the preview is clean. The merge stays if tests fail.",
             "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
                       "For a parent, move it to In review. Landing records Done after merge.",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",
@@ -4113,16 +4112,17 @@ def parser():
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
             cmd.add_argument("--model", metavar=SPEC,
                              help="Run one sync with only this model: overrides pins and tiers; no fallback, "
-                                  "balancing, reserve or config change; native only if an installed profile runs it")
+                                  "balancing, reserve or config change. Native needs a matching session CLI profile")
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
-                              "record evidence with one line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED. "
+                              "record evidence with one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED. "
                               "A managed recovery may use a scout only for an oversized FILE; the earlier report is kept")
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
-                             help="Manual always runs; other events follow plan sync settings")
+                             help="Manual bypasses event policy. Other events follow plan sync settings")
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",
                              help="Report output: inline (default), or generated pages above the reader page size")
         if name == "begin":
-            cmd.add_argument("--resume", action="store_true")
+            cmd.add_argument("--resume", action="store_true",
+                             help="After checking existing work, recover your task or reopen it or its parent from In review")
         if name in ("begin", "resume"):
             cmd.add_argument("--worktree", action="store_true",
                              help="Reuse or create a managed task checkout, including recovery from a missing directory. "
@@ -4138,9 +4138,9 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Restrict workers to these project files or directories (end new directories "
+                             help="Restrict workers to checkout-relative files or directories (end new directories "
                                   "with /; repeat; . for the project). Forces managed file tools without commands. "
-                                  "Omit for ordinary tools (Freehand keeps scoped tools for the checkout)")
+                                  "Omit for ordinary file and command tools (Freehand keeps scoped file tools)")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when an installed profile of this session's CLI can run it; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -4157,8 +4157,8 @@ def parser():
                 "Optional UTF-8 English note covering risks, validation limits and answers to prior findings. Keep it outside the working tree"))
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
-                "Vendors that wrote the reviewed code: CLI names, agents.external_apis names or unknown (prefix an "
-                "external name that matches a CLI or unknown with @). Required with workflow.review.other_vendor_first"))
+                "Code authors: codex, claude, mcode, agy, freehand, unknown or agents.external_apis names "
+                "(prefix collisions with @). Required to order lists with workflow.review.other_vendor_first"))
         if name == "review":
             cmd.add_argument("--whole-diff", action="store_true",
                              help="Request a whole-diff round even after fixes or a carried acceptance")
@@ -4171,16 +4171,16 @@ def parser():
             cmd.add_argument("--model", metavar=SPEC,
                              help="Run one local round with only this model, at any stage: overrides pins and tiers; "
                                   "no fallback, balancing, reserve or config change; native only if an installed "
-                                  "profile runs it. With --result, the model that ran the native reviewer")
+                                  "profile of this session runs it. With --result, the model that ran the native reviewer")
             cmd.add_argument("--final", action="store_true",
-                             help="With --model SPEC, make this round the final one: its PASS completes the review")
+                             help="With final review enabled and --model SPEC, let its PASS complete the final stage")
             cmd.add_argument("--round", help="With --result, default to the pending native round. With --managed, "
                              "skip that round's unavailable native reviewer and run its fallbacks")
             cmd.add_argument("--project-native", action="append", nargs=2, metavar=("MODEL", "EFFORT"), default=[],
                              help="Allow a model and effort pair verified for the project Codex spawn tool; repeatable")
             cmd.add_argument("--provider", choices=("codex", "claude"),
                              help=SESSION_PROVIDER_HELP + ". With --result, name the provider that ran")
-            cmd.add_argument("--effort", help="Effort of the native reviewer, when known")
+            cmd.add_argument("--effort", help="Actual effort with --result, required for a pinned choice on ab-reviewer-project")
         if name == "pr":
             cmd.add_argument("--title", required=True)
             cmd.add_argument("--body-file", required=True)
@@ -4975,9 +4975,8 @@ def reviewer_execution(config, task, candidate, provider=None, *, named=()):
 def scout_diagnostics(config):
     return {"scout_limit": config.workflow.scout.limit,
             "scout_slots": "Count native and managed scouts together until completion; managed ones hold checkout "
-                           "slots, native handoffs check capacity only when issued. Interactive agent-box Codex launches "
-                           "set native subagent capacity to this limit (V2 adds one for the coordinator)."}
-
+                           "slots, native handoffs check only at issue. With workflow enabled, new interactive "
+                           "agent-box Codex launches set this capacity (V2 adds one for the coordinator)."}
 
 
 def archive_delegate_reply(root, data):
@@ -5930,7 +5929,8 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "review-dismiss", "sync", "review", "
 
 def dispatch(args):
     # From the first provider probe on, a stop must prevent the paid launch, a summary scout included.
-    with cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext():
+    stoppable = cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext()
+    with stoppable, one_command():
         try:
             result = _dispatch(args)
         except _TaskAlias as alias:
@@ -5969,8 +5969,11 @@ def _dispatch(args, *, resolved_binding=None):
                          or args.command == "land" and args.action in ("merge", "cleanup"))
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
-    routed = root != invocation
-    config = effective_config(project_root=root if root is not None else command_root())
+    if root is None:
+        # Outside a checkout the switches below answer first; the lookup after them names the reason.
+        with contextlib.suppress(AgentBoxError):
+            root = repository_root()
+    config = effective_config(project_root=root)
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()
@@ -5997,7 +6000,7 @@ def _dispatch(args, *, resolved_binding=None):
         if not reply.strip():
             raise AgentBoxError("Pass the native worker or scout reply on stdin")
         return report_checkout({"response_path": archive_delegate_reply(root, reply)}, root, invocation)
-    adapter = make_adapter(binding, config=config) if routed else make_adapter(binding)
+    adapter = make_adapter(binding, config=config)
     if args.command in ("review-result", "review-dismiss", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
@@ -6106,7 +6109,7 @@ def _task_command(args, root, binding, config, adapter, task):
     else:
         fingerprint = scope(root, base)
     # Refuse an unsupported evidence record before running validation or opening a round.
-    evidence(root, task, fingerprint, base)
+    read_evidence(root, task)
     if args.command == "validate":
         command = args.arguments
         if not command:
@@ -6184,6 +6187,7 @@ def _task_command(args, root, binding, config, adapter, task):
     raise AgentBoxError("Unknown workflow command")
 
 
+@one_command()
 def main(argv):
     try:
         args = parser().parse_args(argv)

@@ -10,20 +10,20 @@ Checked 2026-09-05.
 
 - [pyvikunja 0.24.0](https://pypi.org/project/pyvikunja/) and
   [vikunja-python 0.1.2](https://pypi.org/project/vikunja-python/) target the
-  older API v1 and add dependencies, so the native v2 transport stays.
+  older API v1. The existing v2 transport avoids another HTTP client.
 - [curses](https://docs.python.org/3/library/curses.html) provides the
   configuration menu without dependencies; without it, edit the JSON file and
   run `config apply`.
 - The [Vikunja API](https://vikunja.io/docs/api-documentation/) and the
-  instance's `/api/v2/openapi.json` define the endpoints. The live server
-  ignores `If-Match` on task PATCH, so updates are optimistic.
+  instance's `/api/v2/openapi.json` define the endpoints. The tested server
+  ignored `If-Match` on task PATCH, so updates are optimistic.
 - [Codex](https://developers.openai.com/codex/subagents) and
   [Claude](https://code.claude.com/docs/en/sub-agents) subagent docs inform the
   native profiles; installed `codex exec`, `claude` and `gh pr` help define CLI
-  arguments. Unsupported selections fail rather than switch models.
+  arguments. A user-named model cannot be silently replaced.
 - The [Claude GitHub Action](https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md)
-  takes model and effort through `claude_args`; cloud mentions cannot select
-  them.
+  takes model and effort through `claude_args`. A PR mention alone cannot
+  guarantee the model that answers.
 
 ## Workflow sources
 
@@ -55,18 +55,20 @@ hidden context.
 | Codex native `spawn_agent` | `fork_turns` defaults to `all`; pass `none` for a fresh agent | A negative incident (task 328) came from the inherited default |
 | Claude native | Not exposed in that session | Freshness and routing unconfirmed |
 | Codex managed | `codex exec`, never resume or fork | `--ephemeral` alone does not prove an empty context |
-| Claude managed | `-p --no-session-persistence --safe-mode`, no continue or resume | Context behaviour unverified (quota) |
+| Claude managed | `-p --no-session-persistence`, no continue or resume | Scoped tools need explicit MCP access, so only ordinary runs use `--safe-mode`. Context behavior unverified (quota) |
 
-Both backends get the same English assignment and repository evidence: tracker
-requirements as labeled source evidence, no parent transcript, comments or
-previous-agent history, complete instructions with imports, and explicit read
-failures.
+Both backends use English assignments and complete repository instructions
+with imports. Disclose read failures. Task descriptions can retain their
+language. Exclude transcripts and private journals from briefs. Sync reads
+relevant tracker history itself. A fresh launch requests separate context but
+cannot attest hidden input.
 
 ## Workflow input audit (2026-09-09)
 
-Task 348 measured delivered input bytes and words for matched paths: compact
-skills and derived task identity shrank managed and direct worker paths
-(9,612 to 7,373 bytes); native worker and two-round review paths grew (47,492 to
-53,718 bytes) because complete handoffs, requirements and instructions replaced
-silent truncation, which must not be restored. These are input counts, not
-tokens. An exact-ID task takes `get`, `inspect`, `begin`.
+Task 348 compared matched synthetic inputs with mocked execution. Removing
+duplication shrank direct worker input from 9,612 to 7,373 bytes and managed
+worker input from 8,960 to 7,408. Complete handoffs replacing silent truncation
+increased native worker input from 10,826 to 14,160 bytes and two native reviews
+from 47,492 to 53,718. Count bytes and words separately from provider tokens.
+An exact ID needs `get`, `inspect`, `begin`. Reserve `ready` for selection and
+`config show` for diagnosis.

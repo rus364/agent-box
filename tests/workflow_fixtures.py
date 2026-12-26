@@ -3,9 +3,11 @@
 Test modules import these from here rather than from each other, so deleting
 one module's tests never breaks another's setup.
 """
+import atexit
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -46,21 +48,44 @@ def install_profiles(config):
     return agent_profiles.sync(getattr(config, "_project_base", config), runtime.CODEX_HOME, runtime.CLAUDE_HOME)
 
 
-def repository(directory, *, remote=True):
-    gw._DEFAULT_BASE.clear()
-    root = Path(directory) / "repo"
-    root.mkdir()
-    commands = [["init", "-b", "main"], ["config", "user.name", "Test"],
-                ["config", "user.email", "test@example.invalid"],
-                ["commit", "--allow-empty", "-m", "initial"]]
+def _git(root, *commands):
     for args in commands:
         subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+_TEMPLATES = {}
+
+
+def _template(remote):
+    """The starting repository, built once per process because every Git call costs a process."""
+    if remote not in _TEMPLATES:
+        directory = Path(tempfile.mkdtemp(prefix="agent-box-template-"))
+        atexit.register(shutil.rmtree, directory, ignore_errors=True)
+        root = directory / "repo"
+        root.mkdir()
+        _git(root, ["init", "-b", "main"], ["config", "user.name", "Test"],
+             ["config", "user.email", "test@example.invalid"], ["commit", "--allow-empty", "-m", "initial"])
+        if remote:
+            origin = origin_path(directory)
+            _git(directory, ["init", "--bare", "-b", "main", str(origin)])
+            _git(root, ["remote", "add", "origin", str(origin)], ["push", "-u", "origin", "main"],
+                 ["remote", "set-head", "origin", "main"])
+        for sample in directory.rglob("*.sample"):
+            sample.unlink()
+        _TEMPLATES[remote] = directory
+    return _TEMPLATES[remote]
+
+
+def repository(directory, *, remote=True):
+    """A repository of this test's own, copied from the template."""
+    gw._DEFAULT_BASE.clear()
+    template, root = _template(remote), Path(directory) / "repo"
+    shutil.copytree(template / "repo", root)
     if remote:
-        origin = origin_path(directory)
-        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
-        for args in (["remote", "add", "origin", str(origin)], ["push", "-u", "origin", "main"],
-                     ["remote", "set-head", "origin", "main"]):
-            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        shutil.copytree(origin_path(template), origin_path(directory))
+        # The remote's URL is the one absolute path the copy would still share.
+        config = root / ".git/config"
+        config.write_text(config.read_text().replace(str(origin_path(template)), str(origin_path(directory))))
     return root
 
 

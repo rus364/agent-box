@@ -17,8 +17,9 @@ and privileged workloads are not supported.
 
 ## Network and storage boundaries
 
-A nested `-p` publishes into the **box's** network, not the host's. To reach the
-host, publish at both layers: inner `-p 0.0.0.0:18080:8080` and outer
+A nested `-p` publishes into the **box's** network. Inner `--network=host` shares
+that network. To reach the host, publish at both layers with inner
+`-p 0.0.0.0:18080:8080` and outer
 `agent-box --publish 8080:18080`. With `--network=host` on the box, an inner
 publication lands on the host. See [workspace networking](networking.md).
 
@@ -39,10 +40,11 @@ that agent-box did not create is refused.
 
 With the default, each box starts with empty storage and repeats pulls and builds;
 turn it on for a project whose cache is worth keeping. A box keeps the setting it
-was created with, and data carries into the next box only if both keep it. Purge also covers volumes made by other state directories and
-lists them separately.
+was created with, and data carries into the next box only if both keep it. Purge
+also lists and deletes volumes from other or unknown state directories.
 
-Running inner containers keep the box alive; stop them or `agent-box stop`.
+Running inner containers keep the box alive. Stop them or run `agent-box stop`
+from the parent environment to end them all.
 
 ## Outer permissions
 
@@ -66,7 +68,7 @@ nested Podman may need to run outside the sandbox under your approval policy.
 ## Doctor
 
 `agent-box doctor` reports the nested Podman version, rootless mode, storage,
-runtime, cgroups and network, and tests a user namespace. With a local
-`agent-box`, `alpine:3.23` or `busybox` image it also starts a throwaway
-container, otherwise that check is `SKIPPED`. It does not test builds, networking
-or volumes.
+runtime, cgroups and network, and tests a user namespace. Each Podman command
+has 20 seconds. With a local agent-box, `alpine:3.23` or `busybox:latest` image
+it tests writable storage offline, otherwise that check is `SKIPPED`. It does
+not test builds, networking or volumes.

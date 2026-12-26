@@ -9,15 +9,16 @@
 - Local rootless Podman 5.0 or newer, with a subordinate UID/GID range for your
   user in `/etc/subuid` and `/etc/subgid` (most distributions add one with the user).
 - Git, which decides what to mount and feeds the status line and push checks.
-- `gh` only if you pass a GitHub token into the box.
+- Optional `gh` for `gh auth token`. You can also
+  [forward a shell token](integrations/git.md#github-token).
 
 Docker is not supported: rootless Docker has no `--userns=keep-id`, which keeps
 files an agent writes owned by you. Podman installs beside Docker; install the
 `podman` package, not `podman-docker`, which replaces the `docker` command.
 
-Every command that starts a box checks these requirements and prints the command
-that fixes what is missing. Distributions that ship Podman 4.x (Ubuntu 24.04,
-Debian 12) need a newer build, see the
+Run as your own user. The launcher checks Podman, `newuidmap`, `newgidmap` and
+both ID ranges. After changing ranges, run `podman system migrate`.
+For a newer Podman build see the
 [Podman installation guide](https://podman.io/docs/installation).
 
 ## Install
@@ -95,6 +96,8 @@ hash -r
 command -v agent-box              # should print /usr/bin/agent-box
 ```
 
+If another command wins, remove the alias or fix PATH.
+
 Update with your AUR helper (`yay -Syu`) or rebuild with `makepkg -si`. When Arch
 changes Python's minor version,
 [rebuild the package](https://wiki.archlinux.org/title/Python#Module_not_found_after_Python_version_update).
@@ -128,13 +131,15 @@ After an update:
 - The next host agent launch refreshes configured integrations when the saved
   format is supported. `agent-box config apply` does it by hand or retries.
 - Running boxes keep their launcher version. If a launch reports a different
-  runtime, run `agent-box stop` and launch again.
+  runtime, run `agent-box stop` and launch again. Unreferenced launcher copies
+  can be retired after seven days. The latest two marked copies of each kind
+  and all unmarked copies are kept.
 - The next new box rebuilds the image automatically if its inputs changed. See
   [building and refreshing](image.md#building-and-refreshing).
 
 ## Uninstalling
 
-Remove the integrations before the package:
+In a host terminal outside any agent session, remove integrations first.
 
 ```bash
 agent-box uninstall       # --purge also deletes configuration and state

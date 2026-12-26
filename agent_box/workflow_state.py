@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+from . import repo_binding
 from .atomicio import atomic_write_json, read_json
 from .config import ScoutConfig
 from .errors import AgentBoxError
@@ -34,9 +35,7 @@ def repository_key(root):
 
 
 def repository_family_key(root, *, common_dir=None, environ=None):
-    from .repo_binding import git_dir
-
-    return repository_key(common_dir if common_dir is not None else git_dir(root, common=True, environ=environ))
+    return repository_key(common_dir if common_dir is not None else repo_binding.common_git_dir(root, environ=environ))
 
 
 def family_directory(root, *, common_dir=None, environ=None):
@@ -45,8 +44,7 @@ def family_directory(root, *, common_dir=None, environ=None):
 
 @lru_cache(maxsize=8)
 def _cwd_key(cwd):
-    from .repo_binding import repository_root
-    return repository_key(repository_root(cwd, fallback=True, require_inside=True))
+    return repository_key(repo_binding.repository_root(cwd, fallback=True, require_inside=True))
 
 
 def _in_worktree_directory(path):
@@ -84,10 +82,9 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
     """Put only registered task worktrees inside the family grant."""
     if managed_main_checkout(root, environ=environ) is None:
         return None
-    from .repo_binding import git_dir
-
-    return managed_checkout_key(root, common_dir if common_dir is not None
-                                else git_dir(root, common=True, environ=environ))
+    if common_dir is None:
+        common_dir = repo_binding.common_git_dir(root, environ=environ)
+    return managed_checkout_key(root, common_dir)
 
 
 def checkout_storage_key(root, *, common_dir=None, environ=None):
@@ -110,8 +107,7 @@ def checkout_key():
     # Resolve the current checkout because a coordinator can change directories after launch.
     cwd = Path.cwd()
     if _in_worktree_directory(cwd):
-        from .repo_binding import repository_root
-        if key := managed_storage_key(repository_root(cwd, fallback=True, require_inside=True)):
+        if key := managed_storage_key(repo_binding.repository_root(cwd, fallback=True, require_inside=True)):
             return key
     return _cwd_key(cwd) if os.environ.get(HANDOFF_DIR_ENV) else ""
 

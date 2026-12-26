@@ -31,30 +31,37 @@ The binding stores the provider, project, `recursive` flag and connection URL in
 your other overrides. Commit it: a clone elsewhere needs only a global
 connection with the same URL. With Workflow on, setup also maintains a block at
 the start of `AGENTS.md` and an import in an existing `CLAUDE.md`, keeping your
-text and refusing to replace an edited block.
+text and refusing to replace an edited block. With Workflow off it leaves
+instructions alone. Local mode tries to commit setup files without pushing.
+If setup lists `commit_on_branch`, resolve any `commit_deferred` reason and
+commit the changes yourself (in GitHub mode, on a branch for a PR).
 
 ## Lifecycle
 
-Every bound board needs exactly these states, matched by name ignoring case and
-read live:
+Every bound project needs these five states, read live. Names ignore case.
+In Vikunja a set done flag means Done. Otherwise the card's column decides,
+with the designated done bucket taking precedence over names. Extra columns may stay.
 
 | State | Meaning |
 | --- | --- |
 | Backlog | Requirements or scheduling are not ready. Starting moves it to In progress |
 | Ready | Specified; dependencies and ownership are checked before starting |
-| In progress | Claimed by the token's user |
+| In progress | Work has started |
 | In review | The parent is finished; landing is pending |
 | Done | Integrated, or closed with a reason |
 
-A renamed or deleted column is an error. A task whose state cannot be read reads
-as `Unknown`, with `state_reason`. Stopping work changes nothing by itself: the
+Missing or ambiguous states need repair. An unreadable state appears as
+`Unknown` with `state_reason`. Stopping work changes nothing by itself: the
 coordinator asks before changing state, ownership, priority or blockers, and
 [workflow pause](workflow.md#stopping-and-resuming-work) keeps all of them.
 
 ## Everyday commands
 
 Output is JSON. `get` accepts a visible number (`"#21"`), an exact title or a
-task URL; other commands take the canonical `id` it returns. Plan sync writes
+task URL or canonical ID. Use `resolve REF --title` for a numeric title,
+`resolve REF --project P` to narrow the search. For a number matching another
+task's ID use `"#N"` or a URL. Use `get ID --canonical-id` for an exact ID.
+Other task commands take the returned `id`. Plan sync writes
 also accept provider ID aliases and report `resolved_from` and `canonical_id`.
 
 ```bash
@@ -73,32 +80,43 @@ agent-box tracker state 123 Done --reason "Superseded by #130"
 ```
 
 - **Checklists:** one requirement per line as `- [ ]` or `- [x]`, nested items
-  indented. The checklist revision covers wrapped and nested lines of an item.
-  Code and raw HTML blocks are skipped.
+  indented under the parent's content. Ordered and stacked list markers also
+  count. Fence examples. Code and raw HTML blocks are skipped. The checklist
+  revision covers wrapped and nested lines. Use `check ... --undo` to untick.
 - **`--context`** adds tasks linked one hop away with relation, state and full
-  description, three per page (`--context-page N`). Unread sources appear in
-  `discovery_errors` (retry from page 1), `comments_error` or the entry. For
-  unlinked decisions search with `--include-done`.
-- **Claiming** checks state, blockers and assignees, then assigns you and moves
-  the task to In progress (`state 123 "In progress"` does the same). Assignment
-  is a cooperative lock: coordinate when machines share an account.
-- **Updates** that change nothing return `unchanged: true`. Stale revisions and
-  empty descriptions fail.
+  description, three distinct neighbors per page. Follow `context.next_page`
+  with `--context-page N`. Links are live. With `discovery_errors`, `total` is
+  unknown and pages cover `known_total` only. Retry from page 1. Check each
+  entry for errors and the root for `comments_error`. Use `comments ID` for a
+  neighbor's journal, ordinary `get` for write revisions and `search QUERY
+  --include-done` for unlinked decisions.
+- **Claiming** starts a named Backlog or Ready task after checking blockers and
+  ownership. It assigns you and enters In progress via Ready if necessary.
+  Outside staging `state ID "In progress"` also claims. For your own In progress
+  or In review task, check existing work before `claim ID --resume`. Coordinate
+  across machines sharing an account. `ready` and `next` select only Ready tasks.
+  A transport failure during checks stops the command.
+- **Updates** with only matching titles or descriptions preserve the revision
+  and return `unchanged: true`. Explicit priorities always go to the provider.
+  Use `update ID --revision REV --description-file FILE` to reject stale edits.
+  Empty replacement descriptions fail.
 - **Done** follows verified integration: `workflow finish CHILD` marks a subtask
   Done, `finish PARENT` moves the parent to In review, `land PARENT merge` marks
   it Done. `state ... Done --reason` closes tasks never implemented and refuses
   while the `ab/<id>-` branch holds unintegrated commits.
 - **Priority:** `--priority N` on `create` or `update` (0 unset, 1 low to
-  5 immediate). **Tiers:** `tier ID N`, which also repairs a `tier_error`.
+  5 immediate). Use `tier ID N` (1–3) to repair a `tier_error`, which leaves
+  the tier null and blocks routing and a clean audit.
 - **Relations:** `parent`, `child`, `blocks`, `blocked-by`, `related`,
-  `duplicate`. Only blockers gate work.
-- **Search** matches one substring of title or description, ignoring case, not
-  comments.
+  `duplicate`. A task and its ancestors need all direct and indirect blockers
+  Done. A blocker in another tree also needs its root Done.
+- **Search** includes Unknown and matches one case-insensitive substring of
+  title or description. Search distinct terms separately. Comments are excluded.
 
 ## Failures and retries
 
 A read is repeated up to twice on a connection error or HTTP 502, 503 or 504. A
-write is sent once, because a lost reply does not show whether it applied.
+lost write reply is never retried automatically because the write may have applied.
 Errors carry `category` and `retryable`.
 
 - `transport`: the repeats failed too. Check the connection.
@@ -138,32 +156,40 @@ agent-box tracker provider vikunja board init 12 --plan plan.json --apply  # onc
 ```
 
 A plan reuses, renames, creates and orders columns and sets default and done; no
-column is deleted or merged and no card moves. Apply refuses if the board
-changed: make a new plan, also after a partial failure or unknown outcome, and
-edit in a quiet window. Keep plans outside the repository. To investigate
+column is deleted or merged and no card moves. Renames keep IDs and limits.
+Lifecycle columns come first, other columns keep relative order. A changed
+done bucket doesn't reconcile old done flags. Resolve filters or ambiguous
+views first. A completed plan is a no-op. In a quiet window, inspect changes
+(including counts) and make a fresh plan after drift, partial failure or
+unknown outcome. Keep plans outside the repository. To investigate
 disputed column meanings, ask explicitly: a scout reads a small sample
-(`board sample 12 --bucket 101 --limit 3`).
+(`board sample 12 --bucket 101 --limit 3`, one page, maximum ten tasks,
+no comments). Without a scout route, clarify the mapping yourself.
 
 **Moving and cleanup.** `tracker move TASK... --project P` moves tasks with
 their subtrees to another project of the binding (IDs stay, visible numbers
-change). `tracker delete-project P` deletes an emptied subproject, never the
-root.
+change). Include the parent. If interrupted, repeat the same command to
+restore the remaining states before another move. `tracker delete-project P`
+deletes only a subproject with no tasks or children.
 
 **Product extensions** (`tracker provider vikunja --help`): projects, labels,
 views, buckets, raw fields, bulk updates and CSV or JSON plan imports. Imports,
 bulk updates and board init preview until `--apply`; other commands act at once.
 Writes need a binding, except creating projects, preparing boards and
-`import plan --create-root` before setup. The bound root is never deleted, and
-labels are shared, so detach with `labels remove LABEL --task ID`. Prepare
+`import plan --create-root` before setup. With a binding, create subprojects
+only under a recursively bound parent. `projects delete --force` can delete a
+subproject **with its tasks and children**, never the bound root. Shared
+labels can only be detached with `labels remove LABEL --task ID`.
+Imports create tasks. Check projects, referenced IDs, assignees and manual
 boards before importing rows that name a bucket. Before resuming an interrupted
 import inspect existing tasks: checkpoints are per server, plan and `--project`,
 and older ones without a server are ignored.
 
 **Adopting an existing project.** `ab-adopt` normalizes a copy of the tree,
 then at cutover renames the original to `TITLE — backup ID` and binds the
-repository to the copy. Each step previews before `--apply` and resumes on
-rerun. Pause other edits meanwhile; the report names outside relations needing
-your decision.
+repository to the copy. Preview each step before `--apply`. Pause other edits
+throughout. There is no incremental sync. Review outside relations and new
+share URLs. Old links and integrations still point to the backup.
 
 ```bash
 agent-box tracker provider vikunja board init 12 --recursive   # metadata first
@@ -178,17 +204,22 @@ agent-box tracker adopt cutover --apply
 
 The receipt stays in workflow state (keep that default in a box). Ordinary
 commands work on the copy with `--adoption RECEIPT`. Plan staging boards with
-staging IDs, never source IDs.
+staging IDs, never source IDs. For an explicitly requested scout sample, add
+`--project STAGING_ID --sample BUCKET_ID --limit 3` to `adopt boards`.
+Resume with the same receipt. For an uncertain clone, verify the new project
+before [repairing the receipt](../design/tracker.md#vikunja-adoption). After
+normalization begins, audit staging or repeat cutover, never clone again.
 
 ## Jira
 
 **Connection:** the site base URL with any context path, without
 `/rest/api/2`, and:
 
-- **Server/Data Center:** a personal access token in `token`, `username` empty.
+- **Server/Data Center:** a personal access token in `token`, `username` empty
+  (Bearer authentication).
 - **Cloud:** the account email in `username` and an unscoped (classic) API token
-  in `token`. Scoped tokens and OAuth are unsupported. Cloud is tested only
-  offline, not against a live account.
+  in `token` (Basic authentication). Scoped tokens and OAuth are unsupported.
+  Cloud is tested only offline, not against a live account.
 
 ```bash
 agent-box tracker --provider jira projects
@@ -197,20 +228,28 @@ agent-box tracker get PROJ-123
 ```
 
 - **IDs** are issue keys (`PROJ-123`); `#123` resolves in the bound project.
-  Other projects are readable by key only. No recursion.
+  URLs must match the site and project. Other projects are readable by key only.
+  No recursion.
 - **Lifecycle uses workflow statuses:** every issue type needs the five names,
   one status ID each; `ready` and `next` refuse until Jira administration fixes
   missing or ambiguous ones. Other statuses read as `Unknown`. A state change
-  needs exactly one available transition.
-- **Creation** uses `Task`, or `Sub-task` with `--parent`. No reparenting; extra
-  required fields need defaults. One assignee.
-- **Text** is plain REST v2; structured descriptions are refused.
+  needs exactly one available transition. Jira permissions, screens and
+  validators apply. Configure missing statuses or transitions in Jira.
+- **Creation** uses `Task`, or `Sub-task` with a top-level `--parent` in the
+  same project. A sole type of the right kind also works. No reparenting.
+  Extra required fields need defaults. One assignee (Cloud account ID or
+  Server/DC username).
+- **Text** is plain REST v2. Structured descriptions are refused. Ordinary
+  `get --no-comments` still reads comments for the task revision.
 - **Links:** `blocks` (incoming ones gate readiness), `relates to`,
-  `duplicates`; each link type must be unique.
-- **Priority:** Lowest/Low 1, Medium 2, High 3, Highest/Urgent 4, Immediate 5.
+  `duplicates`. Each outward description must be unique. Duplicates stay open.
+  Tiers and normalization use labels.
+- **Priority:** Lowest/Low 1, Medium 2, High 3, Highest/Urgent 4, Immediate 5,
+  unknown 0. Writes use Low and prefer Urgent over Highest. Zero keeps the
+  default on create and requests clearing on update, which Jira can refuse.
 - **Cloud search is
   [eventually consistent](https://developer.atlassian.com/cloud/jira/platform/search-and-reconcile/)**,
-  so an empty search does not prove an uncertain create failed.
+  so use keys for new or moved issues. An empty search cannot rule out creation.
 - Move, delete, adoption, imports, attachments and bulk commands are
   unsupported. Stale writes are detected by rereading, not atomically.
 
@@ -225,20 +264,23 @@ enabling the tracker gives the box that access.
 **Binding:** a user or organization project (`owner/number` or URL) plus this
 repository, read from origin. Never recursive.
 
-- **Tasks** are this repository's issues on the board; other repositories'
-  issues are read-only (`owner/repo#N`). Pull requests are never tasks, nor are
-  drafts until converted (`tracker provider github drafts list`,
-  `drafts convert ITEM`).
+- **Tasks** are this repository’s issues on the board, by issue number. Other
+  repositories’ issues are read-only (`owner/repo#N`). Pull requests are never
+  tasks, nor are drafts until converted (`tracker provider github drafts list`,
+  `drafts convert ITEM` keeps the column).
 - **Done is a closed issue;** agent-box closes and reopens it. An open issue in
   Done reads as `Unknown`. `state ... Done --reason` closes as not planned.
 - **Relations** are GitHub sub-issues, dependencies, *relates to* and *duplicate
-  of* (which closes the issue). `relation` accepts `owner/repo#N`.
+  of* (which checks for unintegrated commits and closes the issue). Removing a
+  duplicate link leaves the issue closed. `relation` accepts `owner/repo#N`
+  at either end, including for `--remove`.
 - **Priority** is the board field Immediate to Low; tiers and normalization are
   labels (`ab:tier:N`, `ab:normalized`).
 - `move`, `delete-project` and staging adoption do not apply.
 
 **Preparing the board.** Board init plans the Status and Priority options,
-renaming the template's `Todo` and `P0`-`P2` without losing card values:
+renaming `Todo` to Backlog and `P0`–`P2` to Urgent, High and Medium without
+losing card values:
 
 ```bash
 agent-box tracker provider github board show octo-org/5

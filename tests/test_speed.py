@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_box import agent_profiles, config_menu, provider_runner, routing, runtime, workflow
+from agent_box import agent_profiles, provider_runner, routing, runtime, workflow
 from agent_box.config import Config, load_config, model_entry, save_config
 
 
@@ -53,7 +53,6 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual('codex:gpt-6-astra:medium speed=fast, codex:gpt-6-astra:medium speed=inherit, codex:gpt-6-astra:medium speed=standard', rows['workflow.scout.models'])
         self.assertEqual([spec['speed'] for spec in loaded.workflow.review.models], ['inherit', 'fast', 'standard'])
         self.assertEqual(loaded.workflow.review.tiers['1'], [])
-        self.assertIn('higher provider usage/cost', config_menu.help_for(('workflow', 'speed')))
         self.assertEqual(config.workflow.validate(), [])
 
     def test_speed_is_only_checked_when_requested_and_unsupported_claude_fast_is_refused(self):

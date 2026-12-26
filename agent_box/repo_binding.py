@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -15,6 +17,7 @@ from .errors import AgentBoxError
 from .workflow_behavior import COORDINATOR_LANGUAGE
 
 BINDING_FILE = ".agent-box.json"
+_GIT_PATHS = ContextVar("command_git_paths", default=None)
 
 
 def server_identity(url):
@@ -121,8 +124,29 @@ class NoWorktree(AgentBoxError):
     """Git found no checkout for a worktree-only operation."""
 
 
+@contextmanager
+def one_command():
+    """Share stable Git paths through dispatch and output, including nested calls.
+
+    A later command may find a different repository at the same path.
+    """
+    if _GIT_PATHS.get() is not None:
+        yield
+        return
+    token = _GIT_PATHS.set({})
+    try:
+        yield
+    finally:
+        _GIT_PATHS.reset(token)
+
+
 def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, require_inside=False):
     directory = Path.cwd() if cwd is None else Path(cwd)
+    # Explicit paths verify worktrees live. Fallback affects only failures, which we never remember.
+    known = _GIT_PATHS.get() if cwd is None and environ is None else None
+    key = ("root", directory, require_inside)
+    if known is not None and key in known:
+        return known[key]
     env = dict(os.environ if environ is None else environ, LC_ALL="C")
     try:
         result = subprocess.run(["git", "rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd=cwd,
@@ -156,6 +180,8 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, re
     if top:
         root = Path(top).resolve()
         if not require_inside or (inside == "true" and directory.resolve().is_relative_to(root)):
+            if known is not None:
+                known[key] = root
             return root
     if fallback:
         return directory
@@ -219,6 +245,17 @@ def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:
             raise NoWorktree("Run this command inside a Git repository")
         raise AgentBoxError("Run this command inside a Git repository")
     return Path(os.fsdecode(result.stdout).removesuffix("\n"))
+
+
+def common_git_dir(root, *, environ=None):
+    """Locks and records share a Git directory even as branches and heads move."""
+    known = _GIT_PATHS.get() if environ is None else None
+    if known is None:
+        return git_dir(root, common=True, environ=environ)
+    key = ("common", os.path.abspath(root))
+    if key not in known:
+        known[key] = git_dir(root, common=True)
+    return known[key]
 
 
 def alternate_object_dirs(root, environ):

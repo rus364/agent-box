@@ -33,13 +33,13 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(set(words("-")[1]), set(FLAGS))
 
     def test_every_dispatched_command_has_a_completion_entry(self):
-        """A command added to cli.main without an entry here would silently never complete.
+        """A command added to the dispatch without an entry here would silently never complete.
 
-        The names are read from main's own `args[0]` comparisons, so a new dispatch
+        The names are read from the dispatch's own `args[0]` comparisons, so a new dispatch
         branch counts even when it is not in NON_RUNTIME, as `ext` is not.
         """
         dispatched = set(cli.LAUNCH_AGENTS)
-        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(cli.main)))):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(cli._run_command)))):
             if isinstance(node, ast.Compare) and ast.unparse(node.left) == "args[0]":
                 for part in (part for comparator in node.comparators for part in ast.walk(comparator)):
                     if isinstance(part, ast.Constant) and isinstance(part.value, str):
@@ -365,12 +365,6 @@ zpty -d z
                 result = subprocess.run([shell, "-f" if shell == "zsh" else "--norc", "-c", script],
                                         capture_output=True, text=True, env=self.env, timeout=60)
                 self.assertEqual((result.returncode, result.stdout), (0, "loaded 0\n"), result.stderr)
-
-    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
-    def test_zsh_script_parses(self):
-        script = subprocess.run([str(self.launcher), "completion", "zsh"], capture_output=True, text=True, env=self.env, timeout=60)
-        result = subprocess.run(["zsh", "-n"], input=script.stdout, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

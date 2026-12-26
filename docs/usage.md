@@ -18,11 +18,12 @@ A bare `agent-box` starts `agents.default` (**Agents → Default agent**, Claude
 Code unless changed). The default agent receives only options: to pass a prompt,
 name the agent. An unknown word is refused rather than sent as a prompt.
 
-Everything after the agent name reaches the agent unchanged, so
-`agent-box codex --version` asks Codex. `--` ends agent-box options early.
+Options after the agent name are CLI options, so `agent-box codex --version`
+asks Codex. `--` ends agent-box options early.
+`agent-box version` prints `unknown` if the bundle lacks package metadata.
 
-Boxes keep each CLI's own permission settings unless you enable
-[bypass](configuration.md#defaults). `--host` launches always keep them.
+[Container bypass](configuration.md#defaults) is off by default and never
+applies to `--host`. Workflows can grant [additional access](configuration.md#antigravity-cli).
 
 ### MiniMax Code
 
@@ -36,13 +37,12 @@ Follow the device verification instructions and keep the link and code private.
 Use the same `--profile NAME` for login, prompts and resume. Integrations and
 limits are in the [MiniMax Code page](integrations/minimax.md).
 
-Every new box mounts private state for the default profile (`~/.minimax`) and each
-named one (`~/.minimax-NAME`) at their host paths. Only the host's `auth/`
-directory is shared, read-write, so a token refresh does not sign either side out.
-Databases, sessions and settings stay separate per workspace. A missing host
-`auth/` is created, so a login made in the box is shared too. An `auth/` symlink
-whose target is not mountable is skipped with a warning. Every process in the box
-can read the forwarded logins.
+New boxes mount private state at `~/.minimax` and `~/.minimax-NAME` for each
+existing profile and any requested at creation. Only the host's `auth/` is
+shared read-write (created with mode 0700). Every process can read the logins,
+including ones made in the box. Unsafe `auth/` symlinks are skipped with a
+warning. Launches copy valid host `preferences/mcode-region.json` only when
+absent or unchanged since the previous copy.
 
 On the host, `agent-box --host mcode` uses your installed CLI and account. Inside
 `agent-box shell` it uses the box's CLI and profiles; a nested launch keeps the
@@ -68,16 +68,19 @@ agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
 agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode --continue
 ```
 
-An explicit `MINIMAX_DATA_DIR` (or its alias `MAVIS_DATA_DIR`) overrides the
-profile. For SSH, use `agent-box mcode app-server --foreground --stdio` or pass
-`--listen`. agent-box refuses to start a background daemon because it would
-outlive the lock; status, stop and version still work.
+Explicit `MINIMAX_DATA_DIR` or `MAVIS_DATA_DIR` overrides the profile. Priority
+is `--env`, `AGENT_BOX_ENV_*`, saved assignments, then inheritance. The first
+name wins ties. Relative paths start at the launch directory.
+
+For SSH use `agent-box mcode app-server --foreground --stdio` or replace
+`--stdio` with `--listen ADDRESS`. The lock follows `--data-dir` too. Background
+start and restart would outlive it and are refused. Status, stop and version work.
 
 ### Antigravity CLI
 
 ```bash
 agent-box agy login --no-browser           # or: agent-box --links agy login
-agent-box agy login --status
+agent-box agy login --status              # sign out with agent-box agy logout
 agent-box agy conversations list
 agent-box agy --conversation ID
 agent-box agy --output-format json --print "inspect this repository"
@@ -88,13 +91,15 @@ needs [web links](integrations/links.md#local-workstation) (`--links`). To resum
 run `conversations list` and `--conversation` from the original worktree and
 account, with `--host` before `agy` for a host conversation.
 
-Every new box mounts this workspace's private state at `~/.gemini`, which holds
-settings, conversations and the file-backed token. It survives `agent-box stop`
-and belongs to the workspace and state directory. At each host launch agent-box
-copies the host token from `~/.gemini/antigravity-cli/antigravity-oauth-token` or
-the Secret Service keyring into that state. It never unlocks a locked keyring, and it never replaces a login made in
-the box or a different account chosen there. Every process in the box can read
-the token.
+Every new box mounts private settings, conversations and login at `~/.gemini`.
+They survive `agent-box stop` per workspace and state directory. Box launches
+from the host (except informational requests) check
+`~/.gemini/antigravity-cli/antigravity-oauth-token`, then Secret Service
+(two seconds, no unlock). Every box process can read the copy.
+
+An unchanged copy follows the host, including account switches and removal on
+confirmed sign-out. A refresh of the forwarded account still follows host
+switches but keeps a newer token for that account. Independent box logins stay.
 
 On a bare host, `agent-box --host agy` uses the installed CLI and its account;
 from a box it uses the box's CLI and account.
@@ -113,7 +118,7 @@ Enable **Workspace box → Image tools → Freehand CLI** (`box.tools.freehand`,
 off by default). A running box without it must be stopped first.
 
 ```bash
-agent-box freehand login                   # ChatGPT sign-in
+agent-box freehand login                   # sign out with agent-box freehand logout
 agent-box freehand
 agent-box freehand -p "summarize the tests" --json
 agent-box freehand sessions                # also: skills, status, stats
@@ -138,11 +143,13 @@ choices. Trust the repository in Freehand to load its `AGENTS.md`. The
 and [image paste](integrations/clipboard.md) work with it.
 
 Interactive sessions can detach. Print, JSON, ACP and management commands run
-directly; `-p -` reads the task from stdin. Freehand has no sandbox.
+directly. `-p -` reads the task from stdin. Freehand has no sandbox. Agent-box
+forces `FREEHAND_HOME` to the account's `~/.freehand` even with `--env`.
+Workspace cleanup and uninstall preserve that account and its conversations.
 
 ## The workspace box
 
-The first command in a project creates its box from the current settings and
+The first box launch in a project creates its box from the current settings and
 flags. Later `claude`, `codex`, `mcode`, `agy`, `freehand`, `shell` and `doctor`
 commands for the workspace join it. The box keeps its image, mounts, devices,
 k3s cluster and shared access choices; each process has its own workflow and
@@ -151,7 +158,9 @@ in it (no session, daemon or nested container), the box exits and is removed.
 
 A join with matching options works. A launch asking for different access or ports
 is refused and names the conflict: use matching options, or stop the box and
-relaunch. Changes to saved settings apply to the next box.
+relaunch. Changes to shared settings apply to the next box. `--registries`,
+`--kubeconfigs` and `--cloud-profiles` each require a nonempty selection in
+`agent-box config`.
 
 ```bash
 agent-box stop                  # end the box, its sessions and its k3s cluster
@@ -159,20 +168,20 @@ agent-box stop --cluster-data   # also delete the k3s cluster's data
 agent-box stop --podman-data    # also delete nested Podman data kept by box.podman.persistent_data
 ```
 
-A project keeps a k3s cluster, nested Podman data and agent-box state on the host,
-under a workspace ID derived from its directory. Moving or deleting the directory
-does not remove them.
+Host state, including any k3s cluster and nested Podman data, uses a workspace
+ID derived from the directory. Moving or deleting the directory leaves it behind.
 
 ```bash
 agent-box workspaces                  # ID, box, nested Podman data, k3s cluster, directory
-agent-box workspaces rm PATH|ID...    # delete everything kept for these workspaces
+agent-box workspaces rm ID            # delete workspace data by ID or path (repeatable)
 agent-box workspaces prune            # the same for every workspace whose directory is gone
 ```
 
 Both deletions list what they remove and ask first; `--yes` skips the question and
 is required without a terminal. `prune` leaves `(unknown)` directories alone,
 which `rm ID` removes. Workspaces with a box or cluster need Podman so shutdown
-can be verified.
+can be verified. Save any needed workspace conversations and files first. If
+removal leaves data behind, inspect the reported paths before cleaning up.
 
 ## Networking
 
@@ -197,9 +206,10 @@ configuration, travel with the session to nested launches, and appear in
 `SPEC` is `PROVIDER[@API]:MODEL[:EFFORT]`, for example `codex:gpt-5.5:high` or
 `agy@lab:gemini-test:low`. `--worker`, `--reviewer`, `--scout` and `--sync` pin
 that model outright: candidate lists and tiers choose no other. `--[no-]tiers`
-decides whether a task's tier picks the worker, sync and reviewer lists. Workflow
-options need the workflow enabled. Options only a box can honor are refused with
-`--host`.
+decides whether a task's tier picks the worker, sync and reviewer lists.
+Append `:default` if a model ID ends with an effort suffix. `--rounds` takes a
+positive integer. `--no-workflow` disables both workflow and tracker. Other
+workflow options need workflow enabled. Box-only options are refused with `--host`.
 
 For an `agy` pin, use the model ID and one effort that `agy models` lists for it
 (an ID that already names a level also works with `default`). For local review, an
@@ -235,19 +245,21 @@ agent-box attach mcode-a1b2c3d4e5f6   # a named session
 A detached session keeps its box alive and can still send
 [Telegram notices](integrations/telegram.md#notifications) and, if opted in, take
 [Telegram control](integrations/telegram.md#session-control). Only real terminals
-are wrapped: pipes, redirects and CI write to stdout. In a box, a batch command
-such as `claude -p` started from a terminal is wrapped too. A wrapped command that fails
-reports only its exit status, so rerun with `--no-tmux` to read the output.
+with both stdin and stdout attached are wrapped. Boxed Claude and Codex batch
+commands started in a terminal are wrapped too. MiniMax, Antigravity and
+Freehand batch commands run directly. If a pane closes with only an exit status,
+rerun with `--no-tmux` to see the output.
 
 The mouse wheel scrolls history when tmux handles the mouse (`q` leaves copy
 mode). Full-screen programs such as Codex may handle it themselves. agent-box's
 tmux ignores your tmux configuration, keeps up to 1,000,000 lines per pane (which
 uses memory), and passes keys such as Ctrl+Enter through; an outer tmux without
-extended keys can still turn Ctrl+Enter into Enter.
+extended keys can still turn Ctrl+Enter into Enter. Restart the box or end the
+project's host sessions with `agent-box --host stop` to load new tmux settings.
 
 ## Extra mounts
 
-Only the workspace root is mounted automatically. A linked worktree also gets the
+The box mounts the workspace root. A linked worktree also gets the
 repository's common Git directory, and a task worktree without its own
 `.agent-box.json` gets the main checkout's file read-only. Add paths with
 `--mount`:
@@ -258,8 +270,8 @@ agent-box --mount /mnt/data/specs:ro --mount /srv/generated codex
 ```
 
 Mounts keep their host paths and are read-write unless you append `:ro`. Boxes
-have their own `/tmp`. Mounts also reach the session's browser with the same
-access, but not the k3s sidecar or its pods.
+have a private `/tmp` by default. Mounts reach the session's browser with the
+same access. The k3s sidecar and pods do not inherit them.
 
 ## HTTP proxy for agent CLIs
 
@@ -285,20 +297,28 @@ agent-box --env MY_TOKEN claude
 AGENT_BOX_ENV_DATABASE_URL=postgres://localhost/dev agent-box codex
 ```
 
-Use `--env NAME` for secrets: it forwards your shell's value without putting it on
-the command line. `--env` is repeatable and wins over the lists saved in
-`agent-box config`. A plain `DATABASE_URL=... agent-box codex` does not reach the
-box, which would otherwise receive your whole host environment.
+Use `--env NAME` for secrets. It forwards your shell's value by name. Literal
+assignments, even in `box.env.set`, can appear in process arguments. Repeat
+`--env` for each variable. It overrides the lists saved in `agent-box config`.
+With `DATABASE_URL=... agent-box codex`, the box gets the variable only if you
+selected it. Empty inherited values are normally skipped. Use `--env NAME=`
+to set one explicitly.
 
 **Provider environment** under **Agents** forwards variables from your shell.
-`agents.host_env.transport` (on) passes proxy and CA settings (`HTTP_PROXY`,
-`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in both cases, `SSL_CERT_FILE`,
-`NODE_EXTRA_CA_CERTS`), and Claude, Codex, `shell` and `doctor` also get the
-Anthropic endpoint, Bedrock and Vertex settings. `agents.host_env.api_keys` (off)
-forwards `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` to Claude, Codex, `shell`
-and `doctor`, not to MiniMax or Antigravity: use `--env NAME` to share one with them. Antigravity
-launched from inside a box needs `--env GEMINI_API_KEY` again. All processes in a
-box share one trust boundary.
+`agents.host_env.transport` (on) passes `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+`NO_PROXY` in both cases, `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Only Claude,
+Codex, `shell` and `doctor` also get `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`
+and `CLAUDE_CODE_USE_VERTEX`, plus `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
+with `agents.host_env.api_keys` (`--api-keys`, off by default).
+
+For MiniMax, Antigravity and Freehand in a box, grant keys explicitly. Nested
+`--host agy` drops ungranted Anthropic and Gemini API keys, and nested
+`--host freehand` drops every provider key it knows. Use `--env NAME` or save
+names in `box.env.forward`. Assignments in `box.env.set` apply after filtering
+when you launch the agent from the host. If a nested launch misses an assigned
+key, forward its name too. Either saved choice can select metered billing without
+a launch flag, nested launches included. All processes in a box share one trust
+boundary.
 
 ## Host mode
 
@@ -314,8 +334,8 @@ network access.
 
 | Area | In host mode |
 | --- | --- |
-| CLI, tools, sign-in | Yours. For Freehand, `uv tool install freehand-ai`; its commands run with your permissions and always use `~/.freehand` |
-| Permissions | The CLI's own settings and your arguments. Fresh Codex sessions in a bound checkout also get two writable [workflow handoff directories](integrations/workflow.md#delegation-approvals) |
+| CLI, tools, sign-in | Yours. Install Freehand with `uv tool install freehand-ai` and update with `uv tool upgrade freehand-ai`. Its commands run with your permissions |
+| Permissions | The CLI's settings and your arguments. Fresh local Codex sessions in a bound checkout can get two writable [workflow handoff directories](integrations/workflow.md#delegation-approvals) |
 | Tracker, workflow, project settings | The same as in a box |
 | Environment, Git, `gh` | Inherited plus `--env`; box credential switches do not restrict you |
 | Skills and integrations | Installed by `config apply` and after package updates |
@@ -347,22 +367,30 @@ MINIMAX_PROFILE=work agent-box usage mcode --json --no-cache
 All collection is off until you enable indicators under **Usage** in
 `agent-box config`. A named provider command queries it regardless. Failures go to
 stderr and usable limits stay on stdout; with `--json` check `fresh` and `error`.
-Claude tokens are renewed on demand only.
+With `all`, `--json` and `--no-cache` include only enabled built-in providers.
+`--no-cache` exits 1 if any result is stale. On demand, Claude can renew its
+token once after expiry or HTTP 401.
 
 Colors default to orange for Claude, green for Codex, pink for MiniMax, violet
 for Antigravity Gemini and Anthropic orange for its Claude/GPT pool. Pick another
-under **Usage**. `NO_COLOR=1` turns color off and adds labels.
+under **Usage** (palette or `#RRGGBB`). `NO_COLOR=1` turns color off and adds
+labels. Individual provider output is plain. JSON identifies pools in `models`.
 
 **MiniMax** usage needs a file login and reads the selected profile. For a box
-account, run it inside `agent-box shell`. An unlimited window shows ∞. If a valid
-login has expired, `usage mcode`, `usage all` and `--panel` ask MiniMax Code to
-renew it once. Status lines and workflow checks never start MiniMax Code. If it is
-missing or revoked, run `mcode login`.
+account, run it inside `agent-box shell`. Set `MINIMAX_PROFILE` or
+`MINIMAX_DATA_DIR` to choose. ∞ means unlimited. Each login has its own cache.
+Either reset triggers a new lookup. Unexpired windows still count toward the
+reserve. Explicit usage and panel commands can renew an expired login once.
+Status lines and workflow checks never start MiniMax Code. For a missing or
+revoked login run `mcode login` in that profile.
 
 **Antigravity** usage reads the Google OAuth subscription through `agy usage
---json`; run it in a box for that workspace's account. API-key billing has no
-quota, and in a box counts only with `--env GEMINI_API_KEY`. After switching
-accounts, a status line can show the old limits until the next lookup.
+--json`. Run it in a box for that workspace's account. API-key billing has no
+subscription quota. In a box, detection requires an
+[explicit grant](#extra-environment-variables) for `GEMINI_API_KEY`. Both pools
+share a lookup. After switching accounts a status line can show old limits
+until the next lookup. Quota supplied by an Antigravity pane stays out of
+the shared cache.
 
 ### Panel widgets and rotation
 
@@ -389,16 +417,17 @@ least 15 seconds for a MiniMax renewal.
 Under **Usage → Add indicator**, name a command such as
 `printf '%s\n' '12 builds'`, choose **One line** and enable it. **Add rotation
 group** puts indicators in turn (Space marks members, Enter creates); Left and
-Right reorder; **Standalone** or **Dissolve group** take members out. Save from the
-main menu. The global setting is `usage` in `config.json`.
+Right reorder enabled items. **Standalone** removes one member. **Dissolve group**
+keeps all members in order. Script commands are visible in the editor and start
+disabled. Save `usage` from the main menu. **One line** takes the first nonempty line.
 
 You can have up to nine scripts. They run with the permissions and environment of
 the process drawing the display, so use trusted commands, pass secrets by
 environment variable and keep them out of stdout. A script has 5 seconds and 8 KiB
-of output; the text is stripped of control characters and cut to 40 characters.
-Results, including failures, are cached for 60 seconds and refreshed in the
-background. A failed refresh keeps the last value, marked `~` after 10 minutes and
-removed an hour after the last success.
+of output. Text loses control characters and is cut to 40 characters. Results,
+including failures, are cached for 60 seconds. A failed refresh keeps the last
+value, marked `~` after 10 minutes and removed an hour after the last success.
+Changing the command or mode clears the display until the first success.
 
 #### Multiple values from one script
 
@@ -414,7 +443,8 @@ agent-box-usage-v1
 or digit; `minimax` is skipped while the built-in MiniMax indicator is on. The
 first nine usable entries count, first per ID. Colors: `magenta`, `green`, `red`,
 `indigo`, `orange`, `cyan`, `olive`, `slate`, `amber`; a taken or missing color is
-assigned for you. A script in a group must be **Standalone** to change output mode.
+reused by ID where possible. Waiting IDs keep their turns. New ones join in
+output order. A grouped script must be **Standalone** to change output mode.
 
 ### Status line
 
@@ -427,5 +457,8 @@ toggles it there.
 
 A redraw never waits for a provider or script and never renews credentials: it
 shows cached limits and refreshes them in the background. `~` marks a value at
-least 10 minutes old, a dash means it reset or is unknown.
+least 10 minutes old, a dash means it reset or is unknown. Usage commands wait
+and normally reuse results for 60 seconds. Redraws refresh after 60 seconds
+(five minutes for Antigravity) or on reset. After failure they retry built-ins
+after 15 seconds (60 for Antigravity).
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.

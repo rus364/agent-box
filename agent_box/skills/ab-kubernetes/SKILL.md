@@ -9,14 +9,14 @@ description: Work with Kubernetes and Helm from agent-box, including the project
 
 Before the first change and after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info` with the same `--kubeconfig` and `--context` as the change, else you check the default cluster.
 
-- Context `agent-box` (in `KUBECONFIG`) is the project's own k3s: you are admin, experiment freely, but its data persists, so ask before deleting namespaces or volumes you did not create.
-- Any other context is a real cluster from the owner's `~/.kube`: read freely, change only what the user asked for on that cluster and name it in your report.
-- Files are not merged: pass `--kubeconfig ~/.kube/NAME` and `--context`. Box kubeconfigs are read-only, so `use-context` fails; pass `--context` and `-n`.
-- No `kubectl` or `helm`: ask the user to enable `box.tools.kubernetes` and rebuild (k3s does not). No cluster: ask for `box.k3s.enabled` or `--k3s`; do not start k3s, kind or minikube.
+- Confirm that `KUBECONFIG` selects the project k3s file (`~/.kube/k3s.yaml` in a box) and context `agent-box`. A context name alone proves nothing. You are admin there. Data persists by default. Ask before deleting namespaces or volumes you did not create.
+- Treat every other target as external. Change only what the user requested for that cluster and name it in your report.
+- Forwarded files stay separate. Use `--kubeconfig ~/.kube/NAME --context NAME -n NS`. Managed box files are read-only, so `use-context` and `set-context` fail.
+- No `kubectl` or `helm`: ask the user to enable `box.tools.kubernetes` and rebuild (enabling k3s alone does not install them). No cluster: ask for `box.k3s.enabled` or `--k3s`; do not start k3s, kind or minikube.
 
 ## Local images in the project cluster
 
-The cluster does not see Podman's images. Do not push to a public registry; load through a privileged pod, only in the project cluster (node `agent-box-k3s-ID`; the script stops elsewhere, then ask). Needs Podman:
+The cluster does not see Podman's images. Do not push to a public registry; load through a privileged pod, only in the project cluster (node `agent-box-k3s-ID`; the script stops elsewhere, then ask). Requires `box.tools.podman`.
 
 ```bash
 (
@@ -42,12 +42,12 @@ podman save localhost/app:dev | k -n kube-system exec -i image-loader -- chroot 
 )
 ```
 
-- Use `localhost/app:dev` in manifests with a tag other than `latest` (else it pulls and fails), or `imagePullPolicy: IfNotPresent`.
-- After a rebuild, load again and `kubectl rollout restart`. Delete the loader pod when done.
+- Use `localhost/app:dev` in manifests with a non-`latest` tag and `imagePullPolicy: IfNotPresent`. With `latest` or no tag the default can force a pull.
+- After a rebuild, load again and `kubectl --context agent-box rollout restart deploy/NAME`. Finish with `kubectl --context agent-box -n kube-system delete pod image-loader`.
 
 ## Reach a service
 
-Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background, then stop it. Pods cannot reach box ports, and the box cannot reach pod or service addresses. Ingress needs `box.k3s.traefik`; `kubectl top` needs `box.k3s.metrics_server`.
+Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background, then stop it. The API gives no direct route to pods or services. For host access publish the box port with a matching bind address. Built-in `box.k3s.traefik` (Ingress) and `box.k3s.metrics_server` (`kubectl top`) default off.
 
 ## Change and check
 
@@ -60,7 +60,7 @@ Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background, then stop it. 
 
 1. `kubectl get pods -o wide`, then `kubectl describe pod NAME`: read the events at the end first.
 2. `Pending`: resources, node selectors, taints or an unbound PVC. `ImagePull`: name, tag, pull secret. `CrashLoopBackOff`: `kubectl logs NAME --previous`, then exit code; 137 with `OOMKilled` is the memory limit.
-3. Running but unreachable: `kubectl get endpointslices -l kubernetes.io/service-name=SVC`. Empty means the selector or readiness probe, not the network.
+3. Running but unreachable: `kubectl get endpointslices -l kubernetes.io/service-name=SVC`. If empty, check selectors and readiness first.
 4. No shell in the image: `kubectl debug -it POD --image=busybox:1.37 --target=CONTAINER`.
 
 ## Helm
@@ -70,7 +70,7 @@ Check `helm version --short`: version 4 changed flags.
 - Render before installing: `helm lint CHART` and `helm template NAME CHART -f values.yaml`.
 - Use `helm upgrade --install NAME CHART -n NS --create-namespace --rollback-on-failure --timeout 5m`. Helm 3 calls that flag `--atomic`.
 - `--reuse-values` ignores new chart defaults: pass full values or `--reset-then-reuse-values`.
-- Helm never upgrades or deletes `crds/`.
+- Helm leaves CRDs from the chart’s `crds/` directory alone on upgrade and uninstall.
 - Stuck `pending-upgrade`: `helm history NAME`, `helm rollback NAME REVISION`.
 - Dry runs print Secrets. Add `--hide-secret` before showing the output.
 

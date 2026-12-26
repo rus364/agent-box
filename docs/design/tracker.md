@@ -6,17 +6,19 @@ is kept, and why.
 ## Principles
 
 - **Derived, not stored.** Views, columns, Status options and IDs are read live,
-  so a renamed column is an error instead of a silently moved card. There is no
+  so missing or ambiguous states can stop writes before a card is misplaced. There is no
   per-repository column override and no runtime synonym (`To-Do`, `Doing`,
   `Todo`): a board that does not say what its columns mean is fixed in the
-  tracker. Preparation proposes meanings, the user confirms, and a
-  snapshot-bound plan applies them.
+  tracker. Vikunja applies confirmed, snapshot-bound mappings. GitHub keeps
+  template option IDs so cards retain their values.
 - **Comments are a human journal** with nothing machine-readable. Coordinator
   text follows the tracker language (`workflow.tracker_language`,
   `workflow.language`, then the task's own); new tasks without one use the
   user's language, and fixed diagnostics may be English.
-- **Roles** are a contract, not credential isolation, the same for native and
-  managed runs. Checkboxes record evidenced progress, never review acceptance.
+- **Roles** govern native and managed runs even when credentials are shared.
+  The coordinator owns tracker writes. Only sync may also correct in-scope
+  descriptions and journal changes. Checkboxes record evidenced progress,
+  never review acceptance.
 - **Scope.** A recursive binding makes every project under the root mutable;
   readable tasks outside it keep their own board's state.
 
@@ -46,11 +48,13 @@ is kept, and why.
 - **Checklist revisions** digest the item texts in order, with their wrapped and
   nested lines, so a comment, a title change or a ticked box does not stop
   `check`. The task revision is accepted too.
-- **Claims** check state, blockers and assignees, assign, move, reread, under a
+- **Claims** reread state, blockers and assignees independently of the readiness
+  search because that snapshot can already be stale. Assign, move and verify under a
   local lock. Assignment plus column is not a distributed lock. `tracker claim`
-  needs `--resume` for the caller's own In progress task because it cannot see
-  the checkout; `workflow begin` checks locks and checkout itself and continues
-  with a warning unless work there is uncommitted or the task's branch is gone.
+  needs `--resume` for the caller's own In progress or In review task because it
+  cannot see the checkout. `workflow begin` can check locks and continue an
+  existing In progress branch with a warning. No branch and no evidence can
+  mean a fresh tracker claim.
 - **Closing unimplemented work** judges every named task before moving any, and
   asks origin itself for `ab/<id>-` branches because `refs/remotes/*` is only as
   fresh as the last fetch. An unfetched commit asks for a fetch.
@@ -79,23 +83,28 @@ is kept, and why.
 - The receipt records repository, server, source and new project IDs, names, the
   previous binding and intentionally removed relations, never tracker state. A
   staging `relation --remove` records the intent before the API call, so only
-  that edge is excluded from preservation checks.
+  that edge is excluded from preservation checks. Adding it back clears the
+  exception. Other missing internal edges block cutover.
 - Clone uses native project duplication once per project (checked on v2.5.0),
   matching tasks by per-project index; there is no custom deep copy. A
   `clone.pending` entry marks an uncertain duplicate: verify it in the provider,
-  record it under `clone.projects` and never retry automatically. After the first
+  record the verified ID under `clone.projects`, then clear `clone.pending`.
+  Never infer a copy from its title or retry an uncertain duplication. After the first
   staging move (recorded in `clone.tasks`) clone cannot be rerun, because visible
-  numbers change. Deleted staging subprojects are recorded in `clone.removed`.
+  numbers change. Deleting a staging subproject records `clone.removed` before the
+  write. If it still exists, repeat deletion before cutover.
 - Attachment and comment counts, assignments and internal relations are checked
   before normalization and before cutover. Labels are global, so adoption never
   renames or deletes them. History, webhooks, reactions and subscriptions are not
   migrated.
 - External relations are best effort; outgoing `blocking`, external
   parent/subtask, `copiedfrom`/`copiedto` and unknown kinds are reported as
-  `manual` with a short staging comment.
-- Cutover renames the original to `TITLE — backup ID`, then writes the new
-  binding atomically; a rerun continues from actual names and binding. Nothing is
-  deleted. Plan sync runs only afterwards, since it reads the current binding.
+  `manual` with a short staging comment. Eligible links can add an inverse on
+  the external task. A `comment_warning` covers only that attempt.
+- Cutover renames the original to `TITLE — backup ID`, renames staging to
+  `TITLE`, then writes the recursive binding atomically; a rerun continues from
+  actual names and binding. Nothing is deleted. Plan sync runs only afterwards,
+  since it reads the current binding.
 
 ## GitHub Projects
 
@@ -106,7 +115,7 @@ is kept, and why.
 - Writing Done moves the card, then closes the issue: a failure between leaves a
   visible `Unknown` that a rerun finishes, while the other order would leave a
   closed issue reading as Done in an old column. Board workflows can overwrite a
-  write seconds later, so transitions are reread and written once more.
+  transition seconds later. Retry once on a failed confirmation.
 - A duplicate is a closing reason, so marking one runs the unintegrated-work
   check. Option IDs are read per process and never persisted.
 
@@ -116,8 +125,9 @@ REST v2 text fields on both deployments: Cloud uses cursor `/search/jql`,
 Server/DC offsets. Cloud search only returns keys and issues are read through
 v2, because enhanced search can return ADF that must not be flattened into
 checklists. Lifecycle comes from project statuses checked for every issue type;
-a status ID is never assumed to be a transition ID. Comments contribute to
-checklist revisions even when the issue timestamp does not change.
+a status ID is never assumed to be a transition ID. Comments contribute to the task
+revision even when the issue timestamp does not change. The separate checklist
+revision depends only on item text.
 
 Atlassian's MCP server targets Cloud only, and neither it nor
 `sooperset/mcp-atlassian` provides the lifecycle, scope, revision and
@@ -126,8 +136,11 @@ dependencies.
 
 ## Live checks
 
-The suite never touches a real tracker. Two opt-in scripts create and remove
-their own data:
+The offline suite never touches a tracker. The opt-in Vikunja script creates
+and removes its own fixtures. Use a dedicated sandbox for GitHub. The script
+creates and closes issues and lands commits on the supplied repository's
+default branch. Add `--merge-mode github` to open and merge a PR, or
+`--gh-token` to use the authenticated CLI account.
 
 ```bash
 PYTHONPATH=. python3 tests/live_vikunja_adoption.py --run
@@ -138,6 +151,6 @@ PYTHONPATH=. python3 tests/live_github_tracker.py --run --project OWNER/N --repo
 
 Connections and policy are rendered into an immutable snapshot under
 `runtime/tracker/workspaces/<id>/sessions/<session>/config.json` (0700/0600). A
-box gets only its workspace's directory, read-only. Workflow evidence, locks,
-counters and import checkpoints use their own writable state mount. Secrets
-never enter Podman argv.
+box gets only its workspace’s directory, read-only and shared by sessions there.
+Workflow evidence, locks, counters and import checkpoints use their own writable
+state mount. Secrets never enter Podman argv.

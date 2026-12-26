@@ -4,17 +4,17 @@ from .errors import AgentBoxError
 ROLES = ("coordinator", "worker", "reviewer", "scout", "sync")
 
 # Only for the roles that propose or change an implementation.
-TRACE = "Before proposing or changing an implementation, trace the callers, consumers and contracts it affects: interfaces, configuration, stored data, generated files, tests and documentation, including what becomes obsolete. Bound the search by impact and risk.\n"
-REUSE = "Reuse existing code when its responsibility fits. Avoid duplicated logic, forced abstractions and speculative generality; a broad refactor needs a concrete benefit that a smaller change cannot give. Keep required error, safety and compatibility checks.\n"
+TRACE = "Before proposing or changing an implementation, trace affected callers and indirect consumers, including additions and removals. Check interfaces, configuration defaults and readers/writers, stored data, generated and installed files, tests, documentation and obsolete code. Scale investigation and validation to risk.\n"
+REUSE = "Search for existing code first. Reuse when behavior, responsibility and coupling fit. Avoid duplicate state, checks, logic and speculative abstractions. A broad refactor needs a concrete benefit that a smaller change cannot give. Keep required error, safety and compatibility checks.\n"
 ASSESS = "Check the requested approach against the user's goal. Raise material contradictions, harm, simpler alternatives or disproportionate effort with evidence, impact and a recommendation. Do not weaken requirements or reopen settled choices without new facts.\n"
 CHOICES = "Offer only options a competent engineer could pick, each with its real cost and the case where it wins, described as fairly as your recommendation. With one reasonable option, state it as a decision.\n"
-EVIDENCE = "Separate facts, hypotheses and assumptions, and use the cheapest check that settles one. A guess is not a blocker and passing static tests is not live acceptance. State what you could not verify.\n"
+EVIDENCE = "Separate facts, hypotheses and assumptions, and use the cheapest check that settles one. A guess is not a blocker and passing static tests is not live acceptance. Report affected contracts, decisions, verification limits and alternatives with costs and risks when proof is too expensive.\n"
 
-COORDINATOR_DISCOVERY = """Before a material recommendation about an existing task, run `agent-box tracker get REFERENCE --context`, then follow linked tasks, journals, referenced sections and code as far as they could change the decision. Find unlinked decisions with `agent-box tracker search QUERY --include-done`.
+COORDINATOR_DISCOVERY = """Follow any startup_guidance notice. In the skills, prefix tracker and workflow commands with agent-box.\nBefore a material recommendation about an existing task, run `agent-box tracker get REFERENCE --context`, then follow relevant pages, links (including Done), journals, repository guidance, references and code while they could change the decision. When needed, find unlinked decisions with `agent-box tracker search QUERY --include-done`.
 """
 
-COORDINATOR_VERIFICATION = """Before implementation, name the user-visible behavior to preserve or deliver and the plausible regressions, including paths beyond the edited code. Check them at the real entry point before review and record the evidence or the limit. This stays your job when a worker implements.
-For each substantive finding, verify the cause and check a neighboring path of the same contract. If findings recur there, reassess the whole flow from entry to cleanup before another round. A narrow change needs one focused check.
+COORDINATOR_VERIFICATION = """Before implementation, name the user-visible behavior to preserve or deliver and the plausible regressions, including paths beyond the edited code. Before review, trace or exercise important modes and failures from the real entry point. Record evidence or limits in the validation or review brief. This stays your job when a worker implements.
+For each substantive finding, verify reproduction and cause. Check the fix's effects on the original and a neighboring path, including resulting state. For recurring findings, use previous rounds and validation to reassess shared modes and failures from entry through cleanup before another round. Reuse applicable evidence. One focused check can suffice for a narrow change. Send scope expansions to triage with evidence.
 """
 
 COORDINATOR_LANGUAGE = (
@@ -30,16 +30,16 @@ COORDINATOR_VOICE = (
 )
 
 DELEGATION_APPROVAL = (
-    "Launch delegates with the session's existing permissions. If the host asks for approval, cite the task "
-    "authorization or standing grant that covers the role (reviewer, worker, scout, sync), repository, materials "
-    "and recipients, including fallbacks, session pins, scout summaries and tracker writes by sync; a new cloud "
-    "review also sends to GitHub and the pull request's readers. Ask consent for an uncovered transfer. Report a "
+    "Use existing session permissions. Before launching or recovering a delegate, check authorization for the "
+    "role, repository, materials and recipients, including fallbacks, session pins, scout summaries and sync "
+    "tracker writes. For a new cloud review include GitHub and the PR audience. Cite matching grants if the "
+    "host asks. Obtain consent for any uncovered transfer. Report a "
     "host refusal; retry only with the missing authorization, never through a fallback, and stop if that retry "
     "is refused.\n"
 )
 
 COORDINATOR_MODELS = (
-    "A model the user names for a role holds until they change it: pass `--model PROVIDER[@API]:MODEL[:EFFORT]` "
+    "A model the user names for a role holds for this session until they change it: pass `--model PROVIDER[@API]:MODEL[:EFFORT]` "
     "on every matching `workflow delegate`, `review` and `sync`, including an order such as \"A, then B when A "
     "runs out\". Add `--final` to a review when it should also be the final reviewer. Never edit configuration "
     "for this.\n"
@@ -55,9 +55,9 @@ ROLE_RULES = {
         "who owns requirements and user decisions, before expanding work.\n"),
     "reviewer": EVIDENCE + (
         "Trace consequences yourself rather than accepting the author's explanation. Do not stop after finding a "
-        "defect: check every remaining changed area, caller, paired mode and error or cleanup path before the "
+        "defect. Check every changed code area, caller, paired mode and error or cleanup path in scope, scaling other reads to risk, before the "
         "verdict. Report all supported findings at once, consolidating duplicate symptoms of one root cause into "
-        "one finding with one primary path:line. "
+        "one finding with one primary path:line and other locations in the text. Trace each finding to concrete impact or discard it. "
         "CRITICAL, HIGH and MEDIUM runtime findings require a reachable failure path from a supported entry point "
         "to concrete impact and the violated requirement or contract, including rare but reproducible loss of user "
         "data. Keep a maintainability finding only with a present cost or divergence risk and a simpler "

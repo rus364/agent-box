@@ -6,9 +6,9 @@ what reaches a session under **Credentials → Git**, **GitHub** and **GitLab**.
 | Setting | Default | What it exposes |
 | --- | --- | --- |
 | `credentials.git.identity` | on | `user.name` and `user.email` only |
-| `credentials.git.full_config` | off | Your whole `~/.gitconfig`, which often holds credential helpers, header tokens and URL rewrites |
-| `credentials.github.token` | off | A live token for everything your account can reach |
-| `credentials.github.config` | off | A copy of `~/.config/gh`, which stores that token on disk |
+| `credentials.git.full_config` | off | All of `~/.config/git`, overridden by `~/.gitconfig`, including helpers, header tokens and URL rewrites |
+| `credentials.github.token` | off | All permissions of the forwarded token |
+| `credentials.github.config` | off | A copy of `~/.config/gh`, which may contain tokens |
 | `credentials.gitlab.config` | off | A copy of the glab configuration with access tokens |
 
 ```bash
@@ -20,21 +20,20 @@ agent-box --git-config codex
 
 ## GitHub token
 
-agent-box forwards `GH_TOKEN` or `GITHUB_TOKEN` if your shell sets one, otherwise
-the token from `gh auth token`, by name, so it never appears in a process list.
-In the box Git asks `gh` for credentials for `github.com` only, and SSH remotes on
-`github.com` are rewritten to HTTPS in the box's own Git configuration. Your
-repository and host configuration are unchanged. The token is read at every
-launch, so a renewed `gh` login reaches the next pane; existing sessions keep
-their environment.
+Each launch with forwarding passes whichever of `GH_TOKEN` and `GITHUB_TOKEN`
+are set, including both. With neither, it uses `gh auth token`. Podman gets
+variable names only. Existing sessions keep their environment.
 
-Only HTTPS authentication is forwarded. SSH keys and agent are never mounted, so
-`Host key verification failed` means a remote still uses SSH: use HTTPS instead of
-mounting keys or disabling host key checks.
+Enable forwarding **when creating the box** to make Git ask `gh` for credentials
+and rewrite standard SSH remotes to HTTPS on `github.com` only. Changing token
+forwarding later leaves the Git rules unchanged. SSH keys and the agent
+socket stay on the host by default. For `Host key verification failed`, use HTTPS.
 
-Git, `gh` and `glab` configuration is copied when the box is created, under
-`~/.config/git/config`, `~/.config/gh` and `~/.config/glab-cli`. Changes in the box
-are lost, and new settings need `agent-box stop` and a relaunch.
+A new box copies selected settings into `~/.config/git`, `~/.config/gh` and
+`~/.config/glab-cli`, following symlinks. The GitHub copy ignores `GH_CONFIG_DIR`.
+`GIT_CONFIG_GLOBAL` points to the Git copy, which disables automatic worktree
+pruning to protect other checkouts. Run `agent-box stop` and relaunch to
+replace these copies.
 
 ## GitLab CLI
 
@@ -44,12 +43,12 @@ using the account home. System-wide configuration is not copied. The host files
 are unchanged and the box never gets the keyring.
 
 For hosts with `use_keyring: true`, agent-box reads their tokens with the host
-`glab`: install it and unlock the keyring before creating the box, or creation
-stops with a message. Shell token variables are not forwarded. OAuth tokens are
+`glab`. Install it and unlock the keyring first. A failed lookup or a 15-second
+timeout stops creation. Shell tokens are ignored during lookup. OAuth tokens are
 copied without refresh tokens, so they work only until they expire: run
 `glab auth login` in the box, or renew on the host and recreate the box.
-Ambiguous YAML (merges, aliases, unusual authentication syntax) is refused rather
-than guessed. Git credential helpers and SSH rewrites for GitLab are not set up.
+Use YAML block mappings and single-line authentication values. Ambiguous keys,
+merges and aliases are refused. Set up GitLab Git authentication separately.
 
 To skip certificate validation for an untrusted GitLab, which disables it for all
 glab requests in the session, use `--env GLAB_SKIP_TLS_VERIFY=true` or

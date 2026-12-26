@@ -22,9 +22,8 @@ def rules_text(*, tool: bool = False) -> str:
     if tool:
         tracker = "tool"
         read = "tracker get with task=REF and comments=false"
-        search = "with a path/anchor/term substring as task"
+        search = "tracker search with task=QUERY"
         history = "include_done=true"
-        candidate_read = "get (comments=false)"
         comments = "tracker comments with task=ID"
         update = TOOL_DELIVERY
         verify = "tracker get with task=ID and canonical_id=true"
@@ -33,20 +32,20 @@ def rules_text(*, tool: bool = False) -> str:
     else:
         tracker = "CLI"
         read = "agent-box tracker get REF --no-comments"
-        search = "by path/anchor/term substring"
+        search = "agent-box tracker search QUERY"
         history = "--include-done"
-        candidate_read = "get --no-comments"
-        comments = "tracker comments ID"
+        comments = "agent-box tracker comments ID"
         update = f"to agent-box tracker update ID --revision REV --description-file - {CLI_DELIVERY}"
-        verify = "tracker get ID --canonical-id"
+        verify = "agent-box tracker get ID --canonical-id"
         journal = "agent-box tracker comment ID --file -"
-        reread = "tracker get REF --comments"
-    return f"""Use the tracker {tracker}; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports, then the source: {read}. Check its decisions, commits and references. Search {search} ({history} for history); follow relations, unreferenced tasks too. Read candidates with {candidate_read}; missing evidence: {comments}. Never fetch task URLs.
-Edit only in-scope open task descriptions and comments. For Unknown, verify open status from tracker evidence beyond search membership. Done is read-only; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
-Correct concrete stale assertions and apply decisions that affect a task's scope or acceptance; no recaps, bookkeeping or restated instructions. Keep requirements and unrelated text; a contradiction needs a decision, never weaker acceptance. No correction means no write.
-When references are enabled, repair missing or stale references in affected tasks only: keep heading and location (add a missing section under Context), verify path#heading and purpose; no line numbers or invented decisions.
-Reread before editing. Send the full description {update} (unchanged: no journal). Verify via {verify}. Journal via {journal}. Write in the task's language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
-Report in English: IDs, corrections, evidence, unresolved issues and exactly one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading, writing or verification failed.
+        reread = "agent-box tracker get REF --comments"
+    return f"""Use the tracker {tracker} only. No workflow, delegation or direct URLs. Read AGENTS.md/CLAUDE.md and imports (snapshots count). Read source and candidates via {read}. Check decisions/commits/references. Follow relations. Find unlinked tasks via {search} by path/anchor/term ({history} for history). Missing evidence? Use {comments}.
+Edit only in-scope open descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership or report uncertainty without editing. Done stays read-only. Ignore superseded text. Never change files, Git, lifecycle, assignees, priorities or relations. Preserve checklist length, ordered states and completed wording, headings, labels and link definitions.
+Correct stale assertions and apply scope/acceptance decisions. Preserve requirements and unrelated text. Flag unresolved contradictions for decision without weakening acceptance. No recaps, bookkeeping or restatements. No correction, no write.
+If enabled, repair affected references in place. Add missing References under Context. Verify path#heading and purpose. No line numbers or invented decisions.
+Reread before editing and after stale revisions. Use canonical IDs. Send full description {update}. Verify via {verify}. Journal changes via {journal} (unchanged: no journal). Write in task language or wholly in an assignment's Working language. Preserve user instructions. Report conflicting repository language requirements before editing.
+If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed. Retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
+Report IDs, saved/partial corrections, evidence and uncertainties in English. Include exactly one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision. ERROR means reading/writing/verification failed.
 """
 
 
@@ -708,8 +707,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     _require_request_head(root, head, event, request)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
-    prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
-               "the working tree may change during the run.\n")
+    prompt += (f"Recorded commit: {head}. Use scoped tools for this commit when supplied, otherwise `git show {head}:PATH`. "
+               "The working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
     if saved.get("base_head") and saved.get("head"):
         prompt += f"Source commits: {saved['base_head']}..{saved['head']}\n"

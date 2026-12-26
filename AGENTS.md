@@ -63,8 +63,9 @@ reach starts disabled. The dataclass that defines an exception documents why.
 writer. Configuration commands apply explicit changes; the first host launch after an
 update validates the saved format, refreshes configured integrations under a lock and
 records the package identity only on success. Unchanged launches and read-only commands
-do not reapply, and rendered sessions never infer unavailable host settings. Preserve
-user content and opt-ins; `config apply` retries, `uninstall` removes owned integrations.
+do not reapply. Rendered sessions never infer or rewrite unavailable host settings.
+Preserve user content and opt-ins. Use `config apply` after manual edits or to retry,
+`uninstall` to remove owned integrations.
 
 On-demand Claude usage may renew and atomically save its OAuth credentials (authentication
 maintenance, under Claude's locks). Status-line reads never renew tokens.
@@ -123,9 +124,11 @@ uvx ruff check --select E4,E9,F agent_box/ tests/   # what CI lints
 python3 -m agent_box config show                  # inspect the live config, tokens redacted
 ```
 
-The runner starts the largest modules first, one worker per CPU (`AGENT_BOX_TEST_JOBS`
-overrides; `1` runs serially), each in its own process with temporary state and piped
-stdio. Explicit arguments run in one child, for example
+The runner starts the largest modules first in parts of about 25 tests, one
+worker per CPU (`AGENT_BOX_TEST_JOBS` overrides, `1` runs serially). Each part
+gets a child process, temporary state and integration paths, and piped stdio.
+Class and module fixtures run once per part. No test may depend on another.
+Explicit arguments run in one child, for example
 `python3 tests/run_suite.py discover -s tests -p test_browser.py`. Keep unittest
 discovery so test modules can import each other by bare name.
 

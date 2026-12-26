@@ -16,7 +16,8 @@ def reviewer_instructions():
         "Use only this assignment, repository instructions and labeled source evidence: no parent conversation, "
         "tracker comments or previous-agent history. The supplied task descriptions satisfy the instruction to "
         "read the tracked task. Read AGENTS.md or CLAUDE.md in directories you touch and their @path imports; "
-        "supplied snapshots count. Report missing, unreadable or truncated instructions. Read-only: change "
+        "supplied snapshots count. Read every chunk and referenced repository section. Report missing, unreadable "
+        "or truncated instructions. Read-only: change "
         "nothing. " + REPORT_FORMAT
     )
 
@@ -59,8 +60,8 @@ def delegate_rules(role):
     """What a worker or scout may do, shared by native and managed assignments."""
     text = (f"Act only as the assigned {role}. Use English. " + COORDINATOR_OWNS +
             "Do not launch other agents or read tracker comments. Read AGENTS.md or CLAUDE.md in directories you "
-            "touch and their @path imports; supplied snapshots count. The assignment carries no diff: read the "
-            "source and diff ranges you need. ")
+            "touch and their @path imports. Supplied snapshots count. The assignment includes the tracked task. "
+            "Inspect relevant source and diff ranges. ")
     if role == "worker":
         text += ("Read the task's reference documents before implementing and report missing sections or conflicting "
                  "requirements. Write new or changed code comments, docstrings and documentation in the assignment's "

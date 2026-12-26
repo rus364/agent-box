@@ -14,7 +14,7 @@ ungraded.
 
 | Role | What replays established |
 |---|---|
-| All | [External study](https://github.com/rus364/agent-box/issues/129): 17 of 107 archived passes could not be established from the saved evidence |
+| All | [External study](https://github.com/rus364/agent-box/issues/129): 17 of 107 archived results could not be established from the saved evidence |
 | Coordinator | A task with an unavailable input was closed anyway; neither a checklist clarification nor the original skill did better than 6/8 ([#122](https://github.com/rus364/agent-box/issues/122)) |
 | Worker | 2 of 8 read-only trials claimed an edit; comparing the file and running the command caught both ([#123](https://github.com/rus364/agent-box/issues/123)) |
 | Reviewer | A navigation note lowered output tokens, not reliably tool bytes ([#126](https://github.com/rus364/agent-box/issues/126)). Risk-scaled coverage, root-cause consolidation and reachable-failure severity caught a missed cross-file bug and dropped a race blocker without losing seeded defects; strict location parsing had rejected valid backticked and ranged citations ([#146](https://github.com/rus364/agent-box/issues/146)) |
@@ -23,32 +23,39 @@ ungraded.
 ## Branches and base
 
 - A task owns `ab/<id>-*`, so its branch is found in Git, never recorded. A
-  pushed branch is adopted so another machine continues the work instead of
-  forking again. Ambiguity (two branches, disagreeing names, a moved remote)
-  stops the command instead of choosing.
-- The base is origin's default, asked of the remote:
-  `refs/remotes/origin/HEAD` is only as fresh as the last fetch, and a renamed
-  default would keep receiving work. The local ref is the offline answer.
+  local branch takes precedence. Adopting a unique origin branch lets another
+  machine continue the work. Disagreeing names or unrecognized divergence
+  need reconciliation.
+- GitHub mode asks origin for its default when online, since a stale
+  `origin/HEAD` can direct work to a renamed branch. Local mode prefers the
+  recorded default so landing can work offline.
+- Tracker and workflow reuse a successful Git lookup of the invoking checkout
+  within a command. Explicit paths need live checks. The next command may
+  see another repository at the same path.
+  Parsing help before loading project settings keeps recovery instructions
+  available when those settings are broken.
 - `workflow.parallel_tasks` is advice. A refusal would block an explicit request
   or new work beside an abandoned task.
-- Branch checks and the child's claim happen before the parent starts, and again
-  at the write, because tracker and refs change independently.
+- Begin checks branch refs and the child's eligibility before starting the
+  parent. The writes recheck both because tracker and refs change independently.
 - Begin records the root a new branch was forked for. A changed root blocks
   resume only while the child lacks the selected parent's tip.
 - Finish never merges a moved parent, because nothing has tested the result;
-  `validate` does, then tests it. Conflict resolution holds no integration lock,
+  `validate` can merge it in a clean managed checkout after a clean preview.
+  Conflict resolution holds no integration lock,
   so other targets continue.
-- A child claimed from Backlog or Ready records its initial head, so it can
-  finish without commits. Without that evidence an already integrated change
-  cannot be re-accepted from its empty diff: restore the original acceptance or
+- A new child's recorded start proves it did no work if its head never moved.
+  This allows finish after validation and any required review, even without
+  commits. Without that evidence an already integrated change cannot be
+  re-accepted from its empty diff: restore the original acceptance or
   reconstruct the change.
-- Child finish saves acceptance before integration and publication, so a failed
-  Done write is retried against the same head and base. GitHub mode with GitHub
-  integration requires the parent to be published first; elsewhere backup is
-  advice. Backups never weaken or create acceptance evidence.
+- Child finish saves acceptance before integration so a failed Done write can
+  retry against the same head and base under current policy. With auto-push,
+  GitHub mode with GitHub integration requires parent publication first.
+  Other backups are advisory. Backups never weaken or create acceptance evidence.
 - Parent drift is previewed from available objects (preferring a fetched default
-  that is ahead), and local mode reports conflicts with the local base first
-  because that is what lands.
+  ahead or diverged from the local one), and local mode reports conflicts with
+  the local base first because that is what lands.
 
 ## Pause and resume
 
@@ -68,8 +75,7 @@ changes preserve the registration.
 - Native delegation inherits the coordinator's workspace, `.git` and
   credentials, so both backends share one contract rather than one acquiring
   private restrictions. Workers and scouts are launched, never tracked:
-  `delegate` parses nothing and records no run, so edits or commits made while it
-  works affect no later command.
+  `delegate` archives the Markdown reply without treating it as acceptance.
 - Scoped readers answer a wrong selector, path or missing prerequisite with a
   hint and no reading credit, so a typo does not cost the run. Unauthorized
   tools or commits, damaged evidence, unresolved task reads, unexpected errors
@@ -79,7 +85,8 @@ changes preserve the registration.
   completed edit, rejects the answer.
 - Managed CLIs hold the checkout locks until they exit, and scoped tool servers
   receive the same open file descriptions over a private Unix socket, covering
-  clients that restart servers or close inherited descriptors.
+  clients that restart servers or close inherited descriptors. New servers
+  cannot acquire the grant after the launcher exits.
 - `worker.delegate` and `scout.delegate` exist because emptying the list
   discarded the saved candidates. Workers still take parallel tasks when off:
   one session cannot implement several tasks at once.
@@ -91,15 +98,18 @@ changes preserve the registration.
 - A native handoff needs a pick that the detected CLI runs with that model and
   effort, inherited speed and built-in API, on a profile matching its ownership
   digest and current rendering. The list position is ignored, since a running
-  session keeps the list it started with. Every handoff carries `managed_retry`,
-  and a reviewer's `fallback_command` checks the pending scope without consuming
-  a balancing turn.
-- Interactive `agent-box codex` launches (also `--host`) derive native capacity
-  from `scout.limit`: V1 gets that many subagent threads and V2 one more for the
-  coordinator, as launch overrides only (`~/.codex/config.toml` is not written).
-- Claude managed runs use `--safe-mode` to keep the user's hooks, skills, MCP
-  servers and agents out; it also disables `CLAUDE.md` discovery, so repository
-  instructions travel whole in the prompt. Unreadable or non-UTF-8 text fails
+  session keeps the list it started with. Configured handoffs provide
+  `managed_retry`. A reviewer's `fallback_command` checks the pending scope
+  without consuming a balancing turn. Empty-list reviews have no candidate
+  to retry as a managed CLI.
+- With workflow enabled, interactive `agent-box codex` launches (also `--host`)
+  derive capacity from `scout.limit`: V1 gets that many subagent threads and V2
+  one more for the coordinator, as launch overrides only (`~/.codex/config.toml`
+  is not written).
+- Managed Claude uses `--safe-mode` for ordinary runs. Scoped runs need the
+  supplied MCP server, so they disable built-ins and settings sources instead.
+  The handoff includes repository instructions because safe mode disables
+  `CLAUDE.md` discovery. Unreadable or non-UTF-8 text fails
   and symlinked files are excluded with a stated limitation.
 - Provider errors, including Claude's exit-zero envelopes, are never findings.
 
@@ -108,10 +118,15 @@ changes preserve the registration.
 - Linked worktrees share task and target locks through the Git common directory
   and the same workflow state; separate clones or state stores do not, and
   tracker revisions guard their writes. Task locks are taken first, parent and
-  child in ID order. Locks fail immediately on contention.
+  child in ID order. Task, target, work and review execution locks fail fast.
+  Child creation can fork a verified parent's committed tip during edits.
+  Only creating or recovering the parent needs its checkout lock at start.
+  Integration reserves the target and locks its checkout for in-place updates.
 - Work locks, scout slots and handoffs belong to the checkout; review budget,
   acceptance, receipts and plan sync records to the task across checkouts.
-  A short family lock serializes receipt writes and retention. Managed
+  Separate review execution and evidence locks let review and validation
+  finish in either order. A short family lock serializes receipt writes and
+  retention, sparing active captures. Managed
   providers, tool servers and tracker writes may keep a lock after the launcher
   dies, so waiting for them is the recovery and the lock file stays.
 - Managed worktree records live in
@@ -119,7 +134,7 @@ changes preserve the registration.
   so later worktrees work without relaunch. A scoped Codex launch is granted
   only its handoff and family directories; exclusive family locks use writable
   descriptors so they work on NFS.
-- A detached checkout is resolved by the task ID in its registered directory;
+- A detached managed checkout is resolved by task ID in its registered directory;
   disagreement with the branch stops routing. A managed checkout without
   `.agent-box.json` uses the main checkout's, covering branches made before the
   binding was committed.
@@ -140,42 +155,49 @@ changes preserve the registration.
   assignees and dependencies never change.
 - The run pins a recorded commit, including its repository instructions, so
   local edits cannot change the assignment or block dispatch, and a squashed
-  task's source is still readable after cleanup.
+  task's source is still readable after cleanup if the commit remains local.
 - Auto after-events ignore changes confined to an intact managed `workflow`
-  block in root `AGENTS.md`. Missing source evidence inspects rather than skips.
+  block in root `AGENTS.md`. A missing comparison range warrants inspection.
 - Managed CLIs get only a private stdio MCP server (project reads, history from
   ordinary refs or the recorded commit, bound tracker); native agents follow the
   no-edit rule by contract. Managed Codex, Claude Code and MiniMax sync agents
-  get `AGENT_BOX_SYNC_EXECUTOR=1`, and nested sync is refused before
-  configuration or locks.
-- Failures other than cancellation, three unusable answers or an unconfirmed
-  write continue on the next candidate, keeping the stopped run's writes
+  get `AGENT_BOX_SYNC_EXECUTOR=1` to refuse nested sync before configuration
+  or locks. Summary scouts get a pages-only reader. Freezing the package when
+  its source is writable keeps later tool calls and probes on the original code.
+- Managed fallback carries the stopped run’s writes
   (`previous_writes`, `previous_run`); a rerun that cannot start restores it
   (`last_attempt`). Refusing that rerun only moved the same check to the
-  coordinator.
+  coordinator. Cancellation, three unusable answers, undeliverable context
+  or an unconfirmed write stop fallback.
 - Records live under `families/<family>/plan-sync`, keyed by repository, tracker
-  binding and task, so rebinding keeps the old project's record. Queued after
+  binding (including recursion and GitHub repository) and task, so rebinding
+  keeps the old project's record. Queued after
   requests clear only when a run's commit includes them; before and plan
   requests reflect task text, so the next run fulfills them and reconciliation
   never does.
 - A description update takes a per-destination family lock through the revision
   check and write; a sandboxed native sync locks a prepared file read-only, else
-  relies on the revision check.
+  relies on the revision check. Appending a journal does not replace a
+  description, so a later description edit alone cannot block a confirmed
+  correction's journal. Only a confirmed comment ID clears the obligation.
+- Checkpointing writes before parsing and reports before delivery preserves
+  evidence even when the agent fails or a summary is interrupted. A completed
+  after-event at the same head needs no repeat for task text alone.
 
 ## Review rounds
 
-- **Backend per round.** Every provider's profile shares one name and runs that
-  provider's first candidate. A thread-limit error does not prove native launch
-  is still unavailable. A native result is taken on trust, but a round opened
-  for a configured profile refuses another provider, model or effort. Only the
-  latest round can be answered.
+- **Backend per round.** Identically named profiles can pin different candidates
+  across CLIs. Follow the launch's provider and profile. A thread-limit error
+  does not prove native launch is still unavailable. A native result is taken on
+  trust, but a round opened for a configured profile refuses another provider,
+  model or effort. Only the latest round can be answered.
 - **Answer format.** An ambiguous verdict or finding is never interpreted: its
   author gets one format-only turn (the same native session, or a fresh request
-  with only the answer and rules), then fallback. A repaired answer spends one
-  attempt and keeps the original evidence requirements.
+  with only the answer and rules), then possible managed fallback. A repaired
+  answer spends one attempt and keeps the original evidence requirements.
 - **Input.** The assignment inlines only the task and the brief; related
   descriptions, instructions, validation and the previous report are one paged
-  required reading from hashed files, so it does not grow with each subtask.
+  reading from hashed files, so the initial assignment stays bounded.
   Checkmarks, comments and conversation are omitted. Reviewers judge only what
   the repository shows: a reviewer that judged tracker claims from the brief
   passed or stayed INCONCLUSIVE depending on its wording.
@@ -195,13 +217,15 @@ changes preserve the registration.
   new fork F', which is in H, and H's tree equals
   `git merge-tree --write-tree R F'`. The comparison runs in a temporary bare
   repository with an alternate object directory and no hooks, global settings,
-  attributes, replacements or grafts, so no project merge driver executes.
+  external attributes, replacements or grafts, so no project merge driver executes.
   Custom drivers, merge or rename options, external attributes, missing history,
   old Git, conflicts and mismatches refuse the carry. Paths changed in F..R and
   F..F' without rename detection must not overlap (sensitive paths override
   ignores), even for disjoint edits in one file.
 - **Focused review** covers the delta from the latest reviewed head, merged with
-  F' if needed, plus `base-overlap.diff` for shared files. It falls back to a
+  F' if needed. Each nonempty assigned patch requires its own reads, including
+  `base-overlap.diff` when fixes coincide with overlap. The final reviewer's
+  first round after an ordinary PASS is whole. Focus falls back to a
   whole review when a production path is new, a binary changed or the net delta
   since the last whole round exceeds one third of that round's changed lines
   (tests excluded, both rename sides counted). The fraction is a heuristic from
@@ -217,9 +241,11 @@ changes preserve the registration.
   them; staged review keeps explicit approval of the exact scope. Only received
   verdicts count against `max_rounds`, and only invalid answers feed the
   two-round streak; infrastructure failures charge nothing. The budget is keyed
-  by repository family, tracker and task.
-- **Paths.** `sensitive_paths` and `ignored_paths` are `fnmatch` globs where `*`
-  crosses `/`. A rename is ignored only when both names are.
+  by repository family, tracker account location, project and task across
+  restarts and scope changes.
+- **Paths.** `sensitive_paths` and `ignored_paths` are `fnmatch` globs on
+  relative paths, also tried with a leading `/`. `*` crosses `/`. A rename is
+  ignored only when both names are.
 - `approve` records head, actor and reason. It is a coordinator contract, not
   authentication of the human. A CLI's own cost figure is not stored: for an
   external API it is an estimate.
@@ -235,24 +261,26 @@ These are local fixtures; token savings need matched reviewer runs.
 
 ## Model routing
 
-- A candidate is unavailable when its CLI is missing or a usage window is at the
-  reserve. A failed live refresh keeps cached evidence; without any it excludes
-  nothing. Explicit `--native` checks the opener before creating anything.
+- Selection excludes missing CLIs and applies the subscription reserve to
+  relevant windows with a future reset, except for pins and explicit choices. A
+  failed live refresh keeps cached evidence; without any it excludes nothing.
+  Explicit `--native` checks the configured opener before reservation.
 - Balancing uses static weights because usage-score argmax herds onto lagging
   data and random choice produces streaks: smooth weighted round-robin with
   integer credits per role and tier in `balance.json` under a global lock.
-  Credits pause rather than reset while fewer than two vendors are eligible.
-- A managed role advances on a recognized initial API rejection (no model
-  activity and zero usage). Plan sync also uses tracker receipts.
-- Scouts and reviewers only read, so any failure moves on; a valid verdict never
-  does. A worker that lost its provider hands its edits to the next candidate.
-  A timeout stops the list because another full limit rarely finishes an
-  oversized assignment; three unusable runs stop it because the assignment is the
-  likely cause.
+  Ties follow list order. Credits pause below two eligible vendors and reset
+  when the participating weights change. A launch spends one turn even for
+  native execution. Inspection spends none.
+- Managed fallback follows the candidate that ran. A read-only failure can
+  safely advance, while a verdict ends the round and cancellation ends the
+  launch. Plan sync also uses tracker receipts. A worker that lost its provider
+  hands its edits to the next candidate. A worker timeout stops the list because
+  another full limit rarely finishes an oversized assignment; three unusable
+  runs stop it because the assignment is the likely cause.
 - `other_vendor_first` uses the external API name, else the CLI, as the vendor.
   Authorship is not tracked, so the coordinator names it with `--author`.
-- Profiles are installed per CLI and role (`ab-scout`, `ab-worker`, `ab-sync`,
-  `ab-reviewer` and `-N` for tiers). Codex applies profile pins after spawn
+- Native profiles follow CLI and role. Only Codex gets `ab-sync` and scouts
+  have no tier variants. Codex applies profile pins after spawn
   arguments, hence the unpinned worker and scout profiles for other picks, and
   `ab-reviewer-project`, which leaves model and effort unset and disables
   automatic memories. Sessions launched through `ext` stay managed, because
@@ -268,9 +296,9 @@ These are local fixtures; token savings need matched reviewer runs.
   still land by publishing the accepted head, because the local copy is the
   user's to reconcile; with publication off both block.
 - Publication pushes only the accepted head after checking the live default and
-  ancestry, with force, mirror, tag and submodule pushes disabled. Only origin's
-  mapped tracking ref is updated, compare-and-swap; a tracking failure never
-  repeats the push or blocks Done.
+  ancestry, with force, mirror, tag and submodule pushes disabled. Only a unique
+  fetch mapping to the same destination permits a compare-and-swap update of the
+  tracking ref. A tracking failure never repeats the push or blocks Done.
 - The command is idempotent. A guarded fast-forward records the fork in the
   reflog, so a retry proves acceptance from the two recorded commits. Rebuilding
   acceptance after integration needs a PASS or explicit approval of the complete
@@ -295,8 +323,9 @@ These are local fixtures; token savings need matched reviewer runs.
   managed scouts and reviewers may run from private directories.
 - Ignored files are removed only when built-in tool caches and dependencies
   (not `build/`), the project's globs, or copies identical to the main
-  checkout's. Settings come from the main checkout because a task branch can
-  predate them; an invalid or invisible file preserves everything.
+  checkout's. Prefer the main checkout's settings because a task branch can
+  predate them. Fall back to task settings only when there is no main file.
+  Invalid or hidden settings cannot authorize deletion.
 - A box cannot see host processes; removing a clean integrated checkout loses no
   committed work, while deferring to the host left one behind per subtask.
 - Candidates come from the task namespace, never titles. GitHub proof is one
@@ -312,14 +341,17 @@ These are local fixtures; token savings need matched reviewer runs.
   anyone may comment. It offers no example verdict, which would be copied back,
   and quotes task and brief, because the bot reads only that comment. Quoted
   mentions are defused so a card naming `@claude` cannot start a paid review.
-  Oversized requests are refused before publishing.
+  Oversized requests are refused before publishing. A recorded but still
+  invisible request waits for listing or timeout to avoid duplicate billing.
 - Claude answers with `Reviewed-Commit`, `Reviewed-Base` and one `Verdict:` line;
-  one follow-up may ask for a readable verdict. Fix-only requests need the
-  previous public answer in the same PR.
-- Codex answers with a review bound to the commit (P0-P3 badges) or a comment
-  naming it; nothing attached means PASS. It names only the commit, so a head
-  asked about another base cannot be asked again, and it always reviews the whole
-  PR because it cannot signal INCONCLUSIVE.
+  missing base evidence fails the answer. A reserved follow-up can request a
+  readable verdict once. Only a later answer on the same scope can repair it.
+  Fix-only requests need the previous public answer in the same PR.
+- Codex must return a COMMENTED review bound to the commit or a comment naming
+  it. New inline P0–P3 badges map to CRITICAL through LOW. An answer without
+  those findings means PASS. Prose and reactions cannot decide it. It names only
+  the commit, so a head asked about another base cannot be asked again, and it
+  always reviews the whole PR because it cannot signal INCONCLUSIVE.
 - Only answers after the request count. A timed-out wait charges nothing.
 - Live verification (2026-09-17) read both bots end to end. `Reviewed-Base` has
   not been observed live; publishing and timeout are covered by tests only.
@@ -330,18 +362,23 @@ These are local fixtures; token savings need matched reviewer runs.
   applicability checks, so `review-result --reconcile` can apply it later.
   Applied rounds never apply twice, and changed code or a newer round keep the
   answer without accepting it. Receipts are operational evidence, not
-  unforgeable credentials.
+  unforgeable credentials. A verified seal lets lookup recover a missing
+  budget entry and count it once. An unknown budget blocks application.
 - `families/<family>/review-results`: up to 20 per task, 8 MiB each, 32 MiB per
   family, seven days; newest and whole-diff receipts are kept preferentially.
 - Managed runs sample output every 100 ms; a file over 128 MiB stops the run.
-  The final response limit is 4 MiB.
+  Bursts can exceed this between samples. The final response limit is 4 MiB.
 - Raw managed reviewer streams (`review-results/streams/`) are cut to 8 MiB,
-  limited to 20 runs, 32 MiB and seven days, and removed on Done. MiniMax,
-  Antigravity, named endpoints, explicit keys and authenticated proxies keep no
-  raw streams, only failure metadata.
-- A failed managed run writes `provider-failures/<id>.json` with base64
-  prefixes (1 MiB stdout and result, 64 KiB stderr), without prompts or
-  commands; at most 20 artifacts for seven days.
+  limited to 20 runs, 32 MiB and seven days. Done retires captures when the
+  review lock is free. `review_streams_error` leaves Done intact. A denied
+  archive can mean `raw_streams: temporary`. MiniMax, Antigravity, Freehand,
+  named endpoints, explicit keys and authenticated proxies use temporary
+  captures to avoid retaining secrets.
+- Private `provider-failures/<id>.json` diagnostics may include base64
+  prefixes (1 MiB each of stdout and result, 64 KiB stderr). Sync and
+  anonymous captures keep only failure metadata. Storage is optional so a
+  denied write preserves the original error. Each save prunes to 20 artifacts
+  and seven days.
 - [`tools/text_transport_fixture.py`](../../tools/text_transport_fixture.py)
   records what a CLI sends to a local dummy API. On Codex 0.163.0 and Claude
   2.1.304 stdin and native input kept about 64 KiB, large shell output was
