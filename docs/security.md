@@ -1,59 +1,58 @@
 # Workspace and security model
 
 A workspace box is one trust boundary. Agent CLIs, shells, hooks and daemons
-inside the same box share one Unix user and PID namespace. Processes in the box can access each other's mounted state.
+inside it share one Unix user and PID namespace and can reach each other's
+mounted state.
 
 ## What a box can reach
 
-The workspace root is chosen simply:
+The workspace root is the Git top level of the current directory. Outside a Git
+worktree, including beneath a bare repository, it is the current directory.
+`--workspace PATH` overrides both when you want a broader tree.
 
-1. Inside a Git worktree: its top-level directory.
-2. Outside a Git worktree, including beneath a bare repository: the current
-   directory.
-3. `--workspace PATH` overrides both when you deliberately want a broader
-   tree.
+The box sees:
 
-The box sees that root at the same absolute path as the host, plus explicit
-`--mount` paths, a linked worktree's common Git directory (writable unless one
-of those mounts covers it), the host-backed agent state (`~/.claude`,
-`~/.codex`, the shared `~/.agents` tree), your host MiniMax and Antigravity
-logins and what the integrations you enabled expose. Like the Claude and Codex
-logins, the MiniMax and Antigravity ones are available in every new box without
-a setting; their conversations and settings stay separate per workspace. Every
-other credential and optional capability is a switch that starts off; see the
-[integrations](integrations/README.md) for what each one exposes.
+- that root at the same absolute path as on the host;
+- `--mount` paths;
+- a linked worktree's common Git directory, writable unless one of those mounts covers it;
+- writable `~/.claude`, its existing default `~/.claude.json` and `~/.codex`
+  (a real `~/.codex/packages` directory is read-only unless your
+  workspace or a mount makes it, or a part of it, writable), plus the shared
+  [`~/.agents` tree](integrations/skills.md) and its symlink targets;
+- your host MiniMax and Antigravity logins, with their conversations and settings
+  kept separately per workspace;
+- what the integrations you enabled expose.
 
-A [Freehand launch](usage.md#freehand) or `--freehand-state shell` can give
-a new box read/write access to the host’s `~/.freehand` at the same path.
-This includes ChatGPT sign-in, saved API keys, conversations and configuration.
-Every process in that box can read or change them. In particular, hooks edited
-in the box can run later on the host. Share this account only with trusted
-projects. Folder trust controls project instructions and skills. Freehand
-itself provides no sandbox.
+Git identity and provider transport settings are forwarded by default. Check the
+[integration defaults](integrations/README.md) before sharing a box.
 
-Workspace, extra and browser mounts cannot overlap the Freehand home, even
-before it exists. Keep it outside the project and use a real directory.
-Host `config apply` can install [skills](integrations/skills.md), a delegation
-grant, the Telegram turn hook, a local notification preference and the isolated
-browser registration. It uses Freehand’s `config.lock` for settings changes.
-Uninstall removes unchanged managed entries and keeps your account, trust
-decisions, custom integrations and conversations. Purge refuses configuration
-or state roots that overlap the Freehand home.
+### Freehand home
 
-Workspace and browser mounts exclude Herdr Core, private host recovery paths
-and the host coordination locks in `/dev/shm`, including before those paths
-exist. A bind of a parent directory includes future files beneath it. If the
-workspace resolves to such a parent, such as the whole home directory, launch
-from the project folder or use `--workspace PATH` to select it. A native
-`--host` launch can run from the whole home directory.
+A [Freehand launch](usage.md#freehand) beyond help or version, or
+`--freehand-state shell`, gives a new box read/write access to the host's
+`~/.freehand`. This includes ChatGPT sign-in, saved API keys, conversations
+and configuration. Every process in the box can read and change them. Hooks
+edited in the box run later on the host. Share this account only with trusted
+projects. Freehand itself provides no sandbox.
 
-Host coordination locks and transient launch files use a private directory
-in `/dev/shm` so a relocated state profile can launch with a read-only home.
-Only a workspace's own handoff directory is mounted in its box. Host tmux
-files, locks and sibling profiles stay outside the mount. Persistent MiniMax
-accounts still need writable private storage under the user's home or an
-explicit custom account directory. Purge refuses configuration or state
-roots that overlap the shared runtime or private state directories.
+### Paths that are refused
+
+- Keep mounts clear of `/var/lib/agent-box/launch-env`, reserved for this box's
+  session settings. Leave private state directories in place. Symlinks to other
+  profiles can block launches.
+- Workspace, extra and browser mounts cannot overlap the Freehand home, even
+  before it exists. Keep it outside the project and use a real directory.
+- Workspace and browser mounts cannot include Herdr Core, private host recovery
+  paths or the host coordination locks in `/dev/shm`, including before they
+  exist. A bind of a parent directory includes future files beneath it. If the
+  workspace resolves to such a parent, such as your whole home directory, launch
+  from the project folder or pass `--workspace PATH`. A `--host` launch may run
+  from the home directory.
+- Purge refuses configuration or state roots that overlap the Freehand home or
+  agent-box's shared runtime and private state directories.
+
+Persistent MiniMax accounts need writable private storage under your home or an
+explicit custom account directory.
 
 ## Container hardening
 
@@ -66,20 +65,10 @@ Every workspace box runs with:
 ```
 
 The container user mirrors your passwd identity, so files created in the
-workspace belong to you on the host rather than to root. Host paths come from
-the passwd entry, never from `$HOME`, so a poisoned environment cannot move a
-bind mount, a state directory or the container's home.
+workspace belong to you on the host. Host paths come from the passwd entry,
+never from `$HOME`, so a changed environment cannot move a bind mount, a state
+directory or the container's home.
 
-The opt-in `podman` image group keeps these flags and adds `SETUID`/`SETGID`,
-`/dev/net/tun`, unmasked `/proc` paths and two seccomp syscall allowances for
-nested namespace setup. It never enables privileged mode or exposes a host
-container-engine socket; see [nested Podman](nested-podman.md).
-
-## What agent-box is not
-
-agent-box provides isolated local execution for Claude Code, Codex CLI and
-MiniMax Code, workspace lifecycle, mounts and
-identity handling, detachable sessions, controlled credential exposure and
-local integrations. It does not implement a cloud scheduler, a multi-user
-control plane, a Telegram bot platform or a remote-control protocol of its
-own.
+The opt-in `podman` image group keeps these flags and adds a few permissions
+for nested namespaces. It never enables privileged mode or exposes a host
+container-engine socket. See [nested Podman](nested-podman.md#outer-permissions).
