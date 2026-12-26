@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 
 import tomllib
@@ -2131,6 +2132,15 @@ def agy_workflow_git(config, cwd, environment, *, spec=None):
         return None
 
 
+@cache
+def oci_runtime() -> str:
+    """A failure is remembered too: both forms of one box's arguments must agree on the answer."""
+    try:
+        return nested_podman.host_info()["ociRuntime"]["name"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
 def kvm_args(config: Config, enabled: bool = True) -> list[str]:
     """``/dev/kvm`` passthrough, when there is something in the box to use it.
 
@@ -2146,10 +2156,7 @@ def kvm_args(config: Config, enabled: bool = True) -> list[str]:
         warn("/dev/kvm exists but current user cannot access it; KVM disabled")
         return []
     args = ["--device=/dev/kvm"]
-    try:
-        runtime = nested_podman.host_info()["ociRuntime"]["name"]
-    except (OSError, ValueError, KeyError, TypeError):
-        runtime = ""
+    runtime = oci_runtime()
     if runtime == "crun":
         args.append("--group-add=keep-groups")
     else:

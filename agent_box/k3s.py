@@ -223,7 +223,7 @@ def check_host() -> None:
     try:
         info = nested_podman.host_info()
     except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"k3s: {str(exc).removeprefix('Nested Podman: ')}") from exc
+        raise AgentBoxError(f"k3s: {str(exc).removeprefix('Nested Podman: ').rstrip(': ')}") from exc
     if info.get("cgroupVersion") != "v2":
         raise AgentBoxError("k3s needs cgroup v2; this host's Podman reports "
                             f"{info.get('cgroupVersion') or 'an unknown version'}")

@@ -136,16 +136,20 @@ class KvmPassthroughTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime.Path, "exists", return_value=True))
         self.enterContext(mock.patch.object(runtime.os, "access", return_value=True))
         reply = mock.Mock(returncode=0, stdout='{"host": {"security": {"rootless": true}, "ociRuntime": {"name": "crun"}}}')
-        nested_podman.host_info.cache_clear()
-        self.addCleanup(nested_podman.host_info.cache_clear)
+        for query in (nested_podman.host_info, runtime.oci_runtime):
+            query.cache_clear()
+            self.addCleanup(query.cache_clear)
         with mock.patch.object(runtime.subprocess, "run", return_value=reply) as run:
             for _ in range(2):
                 self.assertEqual(runtime.kvm_args(config), ["--device=/dev/kvm", "--group-add=keep-groups"])
         run.assert_called_once()
         nested_podman.host_info.cache_clear()
-        with (mock.patch.object(runtime.subprocess, "run", side_effect=OSError("no Podman")),
+        runtime.oci_runtime.cache_clear()
+        with (mock.patch.object(runtime.subprocess, "run", side_effect=[OSError("no Podman"), reply]) as run,
               mock.patch.object(runtime, "warn") as warn):
-            self.assertEqual(runtime.kvm_args(config), ["--device=/dev/kvm"])
+            for _ in range(2):
+                self.assertEqual(runtime.kvm_args(config), ["--device=/dev/kvm"])
+        run.assert_called_once()
         self.assertIn("unknown", str(warn.call_args))
 
     def test_no_kvm_withholds_a_present_device(self):
