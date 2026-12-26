@@ -2,6 +2,11 @@
 
 ## 0.6.7
 
+- **Keep a managed review running if the waiting command exits.** Use
+  `agent-box workflow review TASK --keep-running`. If the connection drops,
+  run `agent-box workflow inspect TASK` and follow the result command to
+  retrieve the verdict without launching another review. Ctrl+C still
+  cancels a foreground review.
 - **Set speed per Codex subagent.** In new workflow sessions, a native Codex
   subagent can run Fast while the coordinator runs at standard speed, or vice
   versa. If the spawn tool lacks `service_tier`, the coordinator retries with
