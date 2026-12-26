@@ -923,7 +923,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("finish", first.id, cwd=first_root)["integrated_head"], first_head)
         self.assertEqual(gw.head_sha(parent_root), first_head)
         with self.assertRaisesRegex(
-            AgentBoxError, r"have diverged.*Run agent-box workflow validate 9 -- \S+python3 -c pass\. It merges ab/7-parent first",
+            AgentBoxError, r"have diverged.*Run agent-box workflow validate 9 -- \S+ -c pass\. It merges ab/7-parent first",
         ) as moved:
             self.dispatch("finish", sibling.id, cwd=sibling_root)
         self.assertIn(str(parent_root), str(moved.exception))
