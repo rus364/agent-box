@@ -20,12 +20,15 @@
   speeds with OpenAI Responses and named OpenAI Chat endpoints. The CLI and
   endpoint determine availability and cost.
 - When a CLI cannot set the requested speed, agent-box warns you and runs
-  the same model at its default speed. Your choice stays saved. This applies
-  to MiniMax Code, Antigravity CLI and Freehand's Anthropic API route.
+  the same model at its default speed. This applies to MiniMax Code,
+  Antigravity CLI and Freehand's Anthropic API route. Saved settings and
+  session pins stay unchanged. The coordinator keeps your chat choice until
+  you change it or end the session. Each `--model` applies to one launch.
   [Models and routing](docs/integrations/workflow.md#models-and-routing)
 - **Freehand 0.2.0.** For managed Freehand roles on the host, install
-  `freehand-ai==0.2.0`. If you enabled Freehand in the workspace image,
-  rebuild it with `agent-box build` or let the next new box do it automatically.
+  `freehand-ai==0.2.0`. The next new box automatically rebuilds a stale
+  workspace image even if Freehand is disabled. To rebuild ahead of time,
+  run `agent-box build`.
 - No configuration reset is needed. Current sessions keep running. When you
   finish, reopen host sessions and run `agent-box stop` before relaunching
   existing workspace boxes.
