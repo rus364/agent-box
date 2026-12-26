@@ -251,7 +251,7 @@ class DelegateCommandTests(WorkflowCase):
                     opened = self.delegate(role, "--model", spec, "--output", "reference", brief=brief)
                     self.assertEqual((opened["launch"], opened["profile"]), ("native", f"ab-{role}-unpinned"))
                     self.assertEqual(opened["spawn_options"], {"model": model, "reasoning_effort": effort})
-                    for token in ("fresh context", "both spawn_options", "managed_retry"):
+                    for token in ("fresh context", "all spawn_options", "managed_retry"):
                         self.assertIn(token, opened["instructions"])
                     run.assert_not_called()
                     retry = shlex.split(opened["managed_retry"])
@@ -262,17 +262,21 @@ class DelegateCommandTests(WorkflowCase):
                     run.assert_called_once()
                     run.reset_mock()
 
-    def test_fast_override_runs_managed_even_with_a_matching_native_profile(self):
-        """Native Codex would inherit the coordinator's speed and lose the user's request."""
+    def test_speed_is_passed_directly_to_the_native_codex_child(self):
+        """The pinned profile supplies model and effort, while only this child gets Fast."""
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [candidate("codex", "gpt-6.3-astra", "xhigh")]
             install_profiles(self.config)
             with (self.subTest(role=role), routing_session("codex"),
                   patch.object(workflow, "run", return_value=ANSWER) as run):
                 result = self.delegate(role, "--model", "codex:gpt-6.3-astra:xhigh:fast")
-                run.assert_called_once()
-                route = result["route"]
-                self.assertEqual((route["model"], route["effort"], route["speed"]), ("gpt-6.3-astra", "xhigh", "fast"))
+                run.assert_not_called()
+                self.assertEqual(result["profile"], "ab-" + role)
+                self.assertEqual(result["spawn_options"], {"service_tier": "priority"})
+                self.assertIn("codex:gpt-6.3-astra:xhigh:fast", result["managed_retry"])
+                other = self.delegate(role, "--model", "codex:other:high:standard")
+                self.assertEqual(other["spawn_options"], {"service_tier": "default", "model": "other",
+                                                         "reasoning_effort": "high"})
 
     def test_codex_unpinned_role_runs_a_session_pin_but_cannot_supply_default_effort(self):
         """Omitting effort can inherit the parent's override; a pinned model and effort travel as spawn options."""
@@ -451,7 +455,7 @@ class DelegateCommandTests(WorkflowCase):
                                      / workflow_state.repository_key(self.root) / "delegate-responses")
                 run.assert_not_called()
 
-    def test_balanced_delegates_preserve_explicit_speed_in_a_managed_launch(self):
+    def test_balanced_delegates_preserve_explicit_speed_in_a_native_launch(self):
         """A matching CLI must not inherit session speed when the selected candidate requests standard speed."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
         for role in ("worker", "scout"):
@@ -461,7 +465,8 @@ class DelegateCommandTests(WorkflowCase):
                     patch.object(workflow, "run", return_value=ANSWER) as run:
                 result = self.delegate(role)
             self.assertEqual(result["route"]["speed"], "standard")
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(result["spawn_options"]["service_tier"], "default")
+            run.assert_not_called()
 
     def test_sole_weighted_delegate_uses_native_only_when_its_session_is_detected(self):
         """A weighted vendor behind the opener can use its profile, but an unknown session must run managed."""
@@ -578,6 +583,8 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertNotIn("skipped_candidates", route)
                     command = shlex.split(route["managed"])
                     self.assertNotIn("--write-path", command)
+                    # Standard speed can now run natively on a matching Codex session.
+                    command.append("--managed")
                     command[command.index("--brief") + 1] = str(self.review_brief)
                     with contextlib.redirect_stdout(io.StringIO()) as stdout, \
                          contextlib.redirect_stderr(io.StringIO()) as stderr:
@@ -1762,8 +1769,8 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual(route["for_this_session"], "managed")
                 self.assertIn("workflow review 1" if role == "reviewer" else "workflow sync 1", route["managed"])
 
-    def test_explicit_speed_requires_managed_for_every_role(self):
-        """Native agents inherit speed; explicit requests require their own process."""
+    def test_explicit_speed_only_requires_managed_for_claude(self):
+        """Claude has no per-child speed override. Codex passes it at spawn time."""
         for role in ('worker', 'scout', 'reviewer'):
             for provider, model in (('claude', 'claude-opus-5'), ('codex', 'gpt-5.6-luna')):
                 for speed in ('inherit', 'standard', 'fast'):
@@ -1771,9 +1778,9 @@ class DelegateCommandTests(WorkflowCase):
                         self.config.workflow.role(role).models = [{**candidate(provider, model, 'high'), 'speed': speed}]
                         install_profiles(self.config)
                         route = self.run_workflow('inspect', '1')['execution'][role]
-                        native = {provider: 'ab-' + role} if speed == 'inherit' else {}
+                        native = {provider: 'ab-' + role} if speed == 'inherit' or provider == 'codex' else {}
                         self.assertEqual(route['native'], native)
-                        if speed != 'inherit':
+                        if not native:
                             self.assertIn('managed CLI to request ' + speed, route['native_limitation'])
                         self.assertIn('agent-box workflow', route['managed'])
 

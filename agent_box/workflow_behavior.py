@@ -43,8 +43,10 @@ COORDINATOR_MODELS = (
     "Keep each user-named role model, effort and speed for this session until changed, including an order such as "
     "\"A, then B when A runs out\". "
     f"Pass `--model {SPEC}` without `--native` on matching `workflow delegate`, `review` and `sync` launches. "
-    "For built-in Codex or Claude append `:fast` or `:standard` when requested, e.g. `--model codex:gpt-6.3-astra:xhigh:fast`. "
-    "Both run managed. Omit speed to inherit. A speed-only change keeps the chosen model and effort. "
+    "Append `:fast` or `:standard` for any provider, e.g. `--model codex:gpt-6.3-astra:xhigh:fast`. "
+    "Omit speed to inherit. A speed-only change keeps the chosen model and effort. "
+    "Pass every native spawn_options field, including service_tier, in fresh context. If the tool lacks a field, "
+    "use managed_retry before any work starts. Report unsupported speed without dropping it. "
     "Add `--final` to a review when it should also be the final reviewer. Never edit configuration for this.\n"
 )
 

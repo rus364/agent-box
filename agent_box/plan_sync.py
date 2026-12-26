@@ -778,7 +778,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     elif native:
         route = workflow.execution(config, "sync", tier, task.id, event=event)
         workflow.native_provider(route, provider)
-        workflow.require_native_reserve(config.workflow, route, models[0])
+        selected = models[0]
+        workflow.require_native_reserve(config.workflow, route, selected)
     else:
         selected = workflow.candidates(config, "sync", tier)
         if not managed:
@@ -840,7 +841,10 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         cleanup_sync_recovery(recovery)
     if route:
         from .delegation import bootstrap
-        return {**checked_result(result, config), "launch": "native", "profile": next(iter(route["native"].values())),
+        profile = next(iter(route["native"].values()))
+        options = workflow.native_spawn_options(selected, profile)
+        return {**checked_result(result, config), "launch": "native", "profile": profile,
+                **({"spawn_options": options, "instructions": workflow.SPAWN_INSTRUCTIONS} if options else {}),
                 "message": bootstrap("sync", artifact), "input": artifact,
                 "result_command": f"agent-box workflow sync {task.id} --result FILE",
                 "managed_retry": managed_command}

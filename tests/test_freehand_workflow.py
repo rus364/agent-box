@@ -68,6 +68,12 @@ if sys.argv[1:] == ["--version"]:
     print("freehand 0.1.6")
     sys.exit()
 settings = json.loads((profile / "config.json").read_text())
+speed_file = Path(__file__).resolve().with_name("speed")
+if speed_file.exists():
+    tier = {"service_tier": speed_file.read_text()}
+    expected = tier if issuer else {"provider": "openai-chat", "request_extra": tier}
+    for key, value in expected.items():
+        assert settings.pop(key) == value
 assert set(settings) == {"hooks", "mcp_servers", "notify"} and settings["notify"] == "off"
 assert list(settings["hooks"]) == ["pre_bash"] and list(settings["mcp_servers"]) == ["scope"]
 server = settings["mcp_servers"]["scope"]
@@ -354,6 +360,18 @@ class FreehandManagedTests(unittest.TestCase):
 
     def launch(self, role, prompt, *, route=None, timeout=10, **kwargs):
         return provider_runner.run(route or self.route, role, self.repo, prompt, timeout=timeout, **kwargs)
+
+    def test_freehand_sends_speed_only_through_a_transport_that_can_apply_it(self):
+        """Responses reads service_tier directly while Chat reads per-provider request_extra."""
+        self.sign_in()
+        for speed, tier in (("fast", "priority"), ("standard", "default")):
+            (self.base / "speed").write_text(tier)
+            for route in (PLAN, ROUTE):
+                with self.subTest(route=route, speed=speed):
+                    self.launch("scout", "read", route=dict(route, speed=speed))
+        self.settings.agents.external_apis["team-a"].mcode.api_format = "openai-responses"
+        with self.assertRaisesRegex(provider_runner.ProviderFailure, "Freehand Anthropic.*fast.*inherit"):
+            provider_runner.preflight(dict(ROUTE, effort="default", speed="fast"))
 
     def test_named_pins_tiers_and_saved_models_share_validation_and_billing_identity(self):
         """Freehand shares the selected endpoint's catalog without a separate subscription usage lookup."""

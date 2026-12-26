@@ -354,7 +354,7 @@ stops the launch.
   literal suffix in the ID, append `:default` (`mcode@lab:org/model:max:default`
   or `codex@lab:org/model:fast:default`). Other
   suffixes such as `:free` stay in the ID, except for Antigravity, where any
-  suffix must be a supported effort. Antigravity Gateway connections ignore a
+  suffix left after speed must be a supported effort. Antigravity Gateway connections ignore a
   pinned effort.
 - **Task tiers:** with `workflow.use_tiers` on, a task labelled `ab:tier:1`-`3`
   uses the non-empty `tiers.N` list for worker, sync and reviewer. Scouts have
@@ -363,10 +363,11 @@ stops the launch.
   authors' vendors to the end of configured lists. Balance among usable
   non-authors first. Name the authors with `--author VENDOR...` (`unknown` if
   unsure). Pins, empty lists and cloud review bypass this ordering.
-- **Speed:** `inherit` (default), `standard` or `fast`. Built-in Codex and Claude
-  run managed for `fast` and `standard` with any model ID. The provider determines
-  Fast availability and cost. MiniMax, Antigravity, Freehand and external APIs
-  take only `inherit`.
+- **Speed** defaults to `inherit`. Choose `standard` to turn Fast off or `fast`
+  to request it. Every model and provider accepts all three choices, including
+  named APIs. Changing the model keeps speed. A CLI without the requested
+  control reports why that candidate cannot start. Use `inherit` to let it
+  choose. The CLI and endpoint determine model support, availability and cost.
 - **Scouts** share `workflow.scout.limit` (1–16, default 3) with automatic
   summaries. Count native and managed scouts until completion. Native handoffs
   only check capacity at issue. To enforce the limit across sessions sharing
@@ -376,17 +377,24 @@ stops the launch.
   defaults to `enabled: true` and `interval_seconds: 1680` (10–3600). V2 uses
   that default timeout for `wait_agent`. Existing sessions keep their settings.
 
+| CLI | Explicit speed for a role |
+| --- | --- |
+| Codex | A native child can run Fast under a standard coordinator or standard under a Fast coordinator. New interactive workflow launches expose `spawn_agent.service_tier`. Managed runs also support speed, including named APIs. |
+| Claude Code | Children inherit the session setting. An explicit speed uses a managed run with `fastMode`, including named APIs. |
+| Freehand | The private role profile passes a tier for ChatGPT and named OpenAI Chat endpoints. The Anthropic API key route requires `inherit` to launch. |
+| MiniMax Code and Antigravity | Neither CLI exposes a speed control for roles. Use `inherit` to launch. Antigravity's Flash and Pro options select models. |
+
 **Native or managed.** The plain command (`delegate`, `review`, `sync` without
 `--native` or `--managed`) chooses after reserve and balancing, and returns a
 `launch: native` [handoff](#text-delivery) when the session's CLI can run the
-chosen built-in candidate on a verified profile (same model and effort,
-inherited speed); otherwise it runs managed. Only the chosen candidate matters,
+chosen built-in candidate on a verified profile with the requested model,
+effort and speed. Other candidates run managed. Only the chosen candidate matters,
 including a reserve fallback. Configured native reviewers and sync need explicit
 effort. Codex workers and scouts prefer a matching pinned profile, then an
 unpinned one with explicit effort. A handoff gives `message` and
 `result_command`. Configured picks add `profile` and `managed_retry`. Pass only
-`message` in fresh context (Codex `fork_turns="none"`), with both `model` and
-`reasoning_effort` when `spawn_options` is present. If the tool lacks an
+`message` in fresh context (Codex `fork_turns="none"`). Pass every field of
+`spawn_options` as a tool argument, including `service_tier` when supplied. If the tool lacks an
 argument or spawning fails before work starts, use the printed `managed_retry`
 if available. Picks also run managed for Claude Code plan sync, undetected or
 `ext` sessions, Claude sessions with nonempty `CLAUDE_CODE_EFFORT_LEVEL` or
@@ -448,7 +456,7 @@ picker uses levels from `agy models` (all if unknown). Native aliases are not
 available to managed runs, so use a named `agy@NAME` route with the underlying
 ID. Orchestrator models are refused. For an ID with the effort in its name use
 `default`. Explicit efforts are `none`, `low`, `medium`, `high`, `xhigh`, `max`
-if the model supports them. Speed is `inherit`; `--mode` is unavailable.
+if the model supports them. Use `inherit` speed to launch. `--mode` is unavailable.
 
 - **Google sign-in:** `agent-box --host agy login` or `agent-box agy login`.
   The subscription reserve applies to the model's quota pool.
@@ -480,12 +488,12 @@ counters do not confirm billing.
 
 ### Managed Freehand roles
 
-`freehand:MODEL[:EFFORT]` or `freehand@NAME:MODEL[:EFFORT]`, for any role.
+`freehand[@NAME]:MODEL[:EFFORT][:SPEED]` works for any role.
 Needs Freehand 0.1.6 on the host or in the
 [image](../usage.md#freehand); install it outside the checkout, or preflight
 skips it for a worker whose grants cover the executable, symlink target,
 script directory or installation prefix. Efforts as for Antigravity. Omit
-effort or use `default` to leave it unset. Speed is `inherit`.
+effort or use `default` to leave it unset.
 
 - **ChatGPT plan:** `agent-box --host freehand login` or
   `agent-box freehand login` (in a box start with `freehand` or

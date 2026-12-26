@@ -674,6 +674,15 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertIn("managed_retry", opened)
                 self.assertIn("fallback_command", opened)
 
+    def test_project_review_handoff_combines_speed_with_model_and_effort(self):
+        """Unpinned profiles need all three arguments in the same spawn."""
+        self.config.workflow.review.models = [candidate("codex", "other", "high")]
+        self.set_project_review_models([dict(candidate("codex", "gpt-6-luna", "max"), speed="standard")])
+        with routing_session("codex"):
+            opened = self.run_workflow("review", "1", *LUNA_SPAWN_FLAGS)
+            self.assertEqual(opened["spawn_options"], {"model": "gpt-6-luna", "reasoning_effort": "max",
+                                                       "service_tier": "default"})
+
     def test_a_project_codex_reviewer_uses_its_own_model_and_effort_natively(self):
         """Both launch paths bind Luna to the round without reconfiguring another repository's Sol profile."""
         self.config.workflow.review.models = [candidate("codex", "gpt-6.2-sol", "high")]
@@ -3219,6 +3228,21 @@ class FinalReviewTests(WorkflowCase):
             second = self.run_workflow("review", "1", "--managed")
         self.assertEqual(run.call_args.args[0]["model"], "m")
         self.assertNotIn("model_choice", second)
+
+    def test_native_speed_follows_the_reviewer_through_final_acceptance(self):
+        """A Fast verdict must satisfy the chosen Fast round and keep its exact managed retry."""
+        self.config.workflow.review.models = [candidate("codex", "review-model", "high")]
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run") as run:
+            for flags in ((), ("--native",)):
+                opened = self.run_workflow("review", "1", "--model", "codex:review-model:high:fast", "--final", *flags)
+                self.assertEqual(opened["spawn_options"], {"service_tier": "priority"})
+                self.assertIn("codex:review-model:high:fast", opened["managed_retry"])
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
+                                       "--model", "review-model", "--effort", "high")
+            self.assertEqual(result["route"]["speed"], "fast")
+            self.assertEqual(result["final_review"]["stage"], "complete")
+            run.assert_not_called()
 
     def test_named_model_reviews_on_the_session_profile_that_runs_it(self):
         """The user's model on their own subagent keeps every promise of a named round: no fallback, and --final completes."""

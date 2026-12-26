@@ -514,7 +514,8 @@ class AgentProfileTests(unittest.TestCase):
                                    else entry(provider, "managed", "default"), entry(provider, "native", "low")])
                 config.workflow.role(role).models = models
                 sync(config, codex, claude)
-                self.assertEqual(tomllib.loads((codex / f"agents/ab-{role}.toml").read_text())["model"], "native")
+                self.assertEqual(tomllib.loads((codex / f"agents/ab-{role}.toml").read_text())["model"],
+                                 "managed" if role == "scout" else "native")
                 claude_profile = claude / f"agents/ab-{role}.md"
                 if role == "sync":
                     self.assertFalse(claude_profile.exists())

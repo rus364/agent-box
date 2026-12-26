@@ -4538,6 +4538,23 @@ def native_candidate_limitation(candidate, role=None):
     return native_limitation(provider, candidate.get("speed", "inherit"))
 
 
+def native_spawn_options(candidate, profile):
+    """Pass only fields the profile leaves to the fresh Codex spawn."""
+    from .speed import service_tier
+    if not candidate or candidate["provider"] != "codex":
+        return {}
+    options = {}
+    if profile in UNPINNED_DELEGATE_PROFILES.values() or profile == PROJECT_REVIEWER_PROFILE:
+        options.update(model=candidate["model"], reasoning_effort=candidate["effort"])
+    if tier := service_tier(candidate.get("speed", "inherit")):
+        options["service_tier"] = tier
+    return options
+
+
+SPAWN_INSTRUCTIONS = ("Start in fresh context and pass all spawn_options explicitly. "
+                      "Run managed_retry if the tool lacks a requested argument or spawning fails before work starts.")
+
+
 def installed_project_reviewer():
     from . import runtime
     from .agent_profiles import installed_profile_matches
@@ -4561,7 +4578,7 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
         config = without_pin(config, role)
     path, _ = config.workflow.models_for(role, tier)
     provider = candidate["provider"]
-    if (not config.workflow.enabled or configuration_error(provider, candidate)
+    if (not config.workflow.enabled or configuration_error(candidate)
             or native_candidate_limitation(candidate, role)):
         return None
     if provider == "mcode":
@@ -4575,7 +4592,8 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
     else:
         models = saved.tiers.get(str(profile_tier), []) if isinstance(saved.tiers, dict) else []
     profile = profile_candidate(models, provider, role)
-    fields = (("model", ""), ("effort", "default"), ("speed", "inherit"))
+    # Codex takes speed at spawn. Claude profiles are eligible only for inherited speed.
+    fields = (("model", ""), ("effort", "default"))
     home = runtime.CODEX_HOME if provider == "codex" else runtime.CLAUDE_HOME
     if (profile["model"] and all(candidate.get(key, default) == profile.get(key, default) for key, default in fields)
             and installed_profile_matches(home, provider, role, profile_tier, profile, models)):
@@ -4844,7 +4862,7 @@ def launch_route(config, role, tier, task_id, authors=None, *, provider=None, br
     provider = provider or session_provider()
     project_options = []
     if role == "reviewer" and (path.startswith("--") or path in getattr(config, "_project_review_lists", ())):
-        project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
+        project_options = [native_spawn_options(spec, PROJECT_REVIEWER_PROFILE) for spec in models
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
     session_route = "balanced" if balanced else "native" if provider in native else "managed"
@@ -4974,7 +4992,7 @@ def reviewer_execution(config, task, candidate, provider=None, *, named=()):
     if route is None:
         route = {"mode": "delegate", "native": {}, "for_this_session": "managed", "managed": command}
     elif PROJECT_REVIEWER_PROFILE in route["native"].values():
-        route["project_spawn_options"] = [{"model": candidate["model"], "reasoning_effort": candidate["effort"]}]
+        route["project_spawn_options"] = [native_spawn_options(candidate, PROJECT_REVIEWER_PROFILE)]
     return {**route, "models": "--model" if named else "workflow.review.final_reviewer"}
 
 
@@ -5145,11 +5163,8 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
                    "managed_retry": managed, "message": bootstrap(args.role, artifact),
                    "result_command": "agent-box workflow delegate-result",
                    **({"failures": skipped} if skipped else {})}
-        if handoff["profile"] == UNPINNED_DELEGATE_PROFILES[args.role]:
-            handoff["spawn_options"] = {"model": selected["model"], "reasoning_effort": selected["effort"]}
-            handoff["instructions"] = ("Start in fresh context and pass both spawn_options explicitly. "
-                                       "Run managed_retry if the tool lacks either argument or spawning fails "
-                                       "before work starts.")
+        if options := native_spawn_options(selected, handoff["profile"]):
+            handoff.update(spawn_options=options, instructions=SPAWN_INSTRUCTIONS)
         if checkout is not None:
             handoff["checkout"] = checkout
             if issuer is None:
@@ -5342,6 +5357,12 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             return {**route, "managed": route["managed"] + " " + shlex.join(retry_options)}
         return route
 
+    def native_reviewer(candidate, profile):
+        expected = {key: candidate[key] for key in ("provider", "model", "effort")}
+        if candidate.get("speed", "inherit") != "inherit":
+            expected["speed"] = candidate["speed"]
+        return {**expected, "profile": profile}
+
     def open_native(route, expected, unpinned_profile=None, *, prepared=None):
         managed_retry = retry_route(route)["managed"] + " --managed" if expected else None
         # Launch-time selection already holds the execution lock.
@@ -5377,8 +5398,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                                 manifest_sha256=manifest_sha256)
                 raise
         profile = expected["profile"] if expected else unpinned_profile
-        spawn_options = ({"model": expected["model"], "reasoning_effort": expected["effort"]}
-                         if expected and expected["profile"] == PROJECT_REVIEWER_PROFILE else None)
+        spawn_options = native_spawn_options(expected, profile)
         configured = config.workflow.models_for("reviewer", tier)[1]
         fallback = expected and not final_reviewer and chosen is None and len(configured) > 1
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
@@ -5394,8 +5414,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "instructions": "Start a new read-only reviewer in fresh context without the parent's history"
                                 + (f" on profile {profile}" if profile else "")
                                 + " and pass message as its whole initial prompt. "
-                                + ("Pass both spawn_options explicitly. Run managed_retry if spawning fails before work starts. "
-                                   if spawn_options else "")
+                                + (SPAWN_INSTRUCTIONS + " " if spawn_options else "")
                                 + "Save its final message unchanged to a "
                                 "file outside the working tree and record it with result_command, naming the provider "
                                 "and model that ran, and the effort for a configured reviewer. "
@@ -5439,9 +5458,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     usage={first["provider"]: snap}, managed=False, native=True)
         elif chosen is None:
             require_native_reserve(config.workflow, retry, first)
-        expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
-                    "profile": profile}
-        return open_native(route, expected)
+        return open_native(route, native_reviewer(first, profile))
     if not managed and chosen is None and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)
         from .github_review import review as in_pull_request
@@ -5575,8 +5592,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             # The brief summary can take minutes, long enough for a commit or a landing.
             round_evidence()
             if route:
-                expected = {key: selected[key] for key in ("provider", "model", "effort")}
-                expected["profile"] = route["native"][selected["provider"]]
+                expected = native_reviewer(selected, route["native"][selected["provider"]])
                 output = open_native(route, expected, prepared=(descriptor, prompt, manifest_sha256))
                 if preflight_failures:
                     output["failures"] = preflight_failures
@@ -5729,6 +5745,7 @@ def native_result(args, root, binding, adapter, config, task):
         raise input_error
     effort = args.effort or (expected["effort"] if expected else None)
     route = {"provider": args.provider, "model": args.model, **({"effort": effort} if effort else {}),
+             **({"speed": expected["speed"]} if expected and "speed" in expected else {}),
              "backend": "native"}
     store_review_result(root, binding, task, descriptor, {"route": route, "report": report,
                                                           "diagnostics": {"usage": None}}, "native")

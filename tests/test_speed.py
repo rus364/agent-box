@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from agent_box import agent_profiles, launch_options, provider_runner, routing, runtime, workflow
 from agent_box.config import Config, load_config, model_entry, save_config
-from agent_box.errors import AgentBoxError
 
 
 class SpeedTests(unittest.TestCase):
@@ -119,15 +118,24 @@ class SpeedTests(unittest.TestCase):
                 self.assertEqual((spec['model'], spec['effort'], spec['speed']), expected)
                 self.assertEqual(launch_options.parse_spec('--model', workflow.model_spec(spec)), [spec])
 
-    def test_unsupported_speed_is_not_sent_as_part_of_the_model_id(self):
-        """Reject explicit speed on an unsupported route before selecting any CLI."""
-        for text in ('codex@lab:org/model:high:fast', 'mcode:model:standard', 'freehand:model:fast',
-                     'agy:gemini-test:fast', 'agy@lab:gemini-test:high:standard'):
-            with self.subTest(text=text):
-                with self.assertRaisesRegex(AgentBoxError, 'inherit') as error:
-                    launch_options.parse_spec('--model', text)
-                if text.startswith(('agy', 'mcode:')):
-                    self.assertNotIn(':default', str(error.exception))
+    def test_speed_is_a_launch_choice_even_when_a_transport_cannot_send_it(self):
+        """A saved pin must keep speed separate from the model until launch."""
+        for target in ('codex@lab:org/model:high', 'claude@lab:model:low', 'mcode:minimax/MiniMax-M4',
+                       'freehand:model', 'freehand@lab:model', 'agy:gemini-test', 'agy@lab:gemini-test:high'):
+            for speed in ('fast', 'standard'):
+                with self.subTest(target=target, speed=speed):
+                    spec, = launch_options.parse_spec('--model', f'{target}:{speed}')
+                    self.assertEqual(spec['speed'], speed)
+                    self.assertEqual(launch_options.parse_spec('--model', workflow.model_spec(spec)), [spec])
+                    config = Config()
+                    config.workflow.scout.models = [spec]
+                    self.assertEqual(config.workflow.validate(), [])
+                    if spec['provider'] in ('mcode', 'agy'):
+                        with self.assertRaisesRegex(provider_runner.ProviderFailure, f'{speed}.*inherit') as exc:
+                            provider_runner.check_settings(spec)
+                        self.assertEqual(exc.exception.stage, 'preflight')
+                    else:
+                        provider_runner.check_settings(spec)
         literal, = launch_options.parse_spec('--model', 'codex@lab:org/model:fast:default')
         self.assertEqual(literal['model'], 'org/model:fast')
 
@@ -146,43 +154,45 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[0]['speed'], 'standard')
         self.assertEqual(result['route']['speed'], 'standard')
 
-    def test_standard_is_available_without_fast_support_but_external_speed_is_rejected(self):
-        """Ordinary speed needs no Fast entitlement; arbitrary endpoints have no shared tier contract."""
-        for provider, model in (('codex', 'gpt-5.3-codex-spark'), ('claude', 'sonnet')):
-            provider_runner.check_settings(dict(provider=provider, model=model, effort='high', speed='standard'))
-            for speed in ('inherit', 'standard', 'fast'):
-                spec = dict(provider=provider, model=model, effort='high', speed=speed, api_provider='external')
-                if speed == 'inherit':
-                    provider_runner.check_settings(spec)
-                else:
-                    with self.assertRaisesRegex(provider_runner.ProviderFailure, 'external API candidates; use inherit'):
-                        provider_runner.check_settings(spec)
+    def test_codex_speed_is_per_spawn_and_never_written_to_a_profile(self):
+        """A second launch may request a different speed on the same installed role."""
+        for role in ('worker', 'scout', 'reviewer', 'sync'):
+            config = Config()
+            config.workflow.enabled = True
+            spec = model_entry(dict(provider='codex', model='new-model', effort='high', speed='fast'))
+            config.workflow.role(role).models = [spec]
+            with tempfile.TemporaryDirectory() as directory, self.subTest(role=role):
+                codex = Path(directory) / 'codex'
+                agent_profiles.sync(config, codex, Path(directory) / 'claude')
+                self.assertNotIn('service_tier', (codex / f'agents/ab-{role}.toml').read_text())
+                with patch.object(runtime, 'CODEX_HOME', codex):
+                    for speed in ('standard', 'fast', 'inherit'):
+                        self.assertEqual(workflow.native_profile(config, role, None, dict(spec, speed=speed)), 'ab-' + role)
 
-    def test_explicit_speed_removes_native_profiles_that_cannot_enforce_it(self):
-        """A native profile must not silently inherit the opposite speed from its parent."""
-        for provider, model, suffix in (('codex', 'gpt-6-astra', '.toml'), ('claude', 'claude-opus-5', '.md')):
-            for role in ('worker', 'scout', 'reviewer'):
-                for speed in ('standard', 'fast'):
-                    with self.subTest(provider=provider, role=role, speed=speed), tempfile.TemporaryDirectory() as directory:
-                        config = Config()
-                        config.workflow.enabled = True
-                        spec = model_entry(dict(provider=provider, model=model))
-                        config.workflow.role(role).models = [spec]
-                        codex, claude = Path(directory) / 'codex', Path(directory) / 'claude'
-                        agent_profiles.sync(config, codex, claude)
-                        profile = Path(directory) / provider / ('agents/ab-' + role + suffix)
-                        self.assertTrue(profile.exists())
-                        spec['speed'] = speed
-                        messages = agent_profiles.sync(config, codex, claude)
-                        self.assertTrue(any('managed CLI to request ' + speed in m for m in messages))
-                        self.assertFalse(profile.exists())
-                        spec['speed'] = 'inherit'
-                        agent_profiles.sync(config, codex, claude)
-                        self.assertTrue(profile.exists())
+    def test_explicit_speed_retires_claude_profiles_that_cannot_enforce_it(self):
+        """A Claude child could inherit the opposite speed from its parent."""
+        for role in ('worker', 'scout', 'reviewer'):
+            for speed in ('standard', 'fast'):
+                with self.subTest(role=role, speed=speed), tempfile.TemporaryDirectory() as directory:
+                    config = Config()
+                    config.workflow.enabled = True
+                    spec = model_entry(dict(provider='claude', model='claude-opus-5'))
+                    config.workflow.role(role).models = [spec]
+                    codex, claude = Path(directory) / 'codex', Path(directory) / 'claude'
+                    agent_profiles.sync(config, codex, claude)
+                    profile = claude / 'agents' / f'ab-{role}.md'
+                    self.assertTrue(profile.exists())
+                    spec['speed'] = speed
+                    messages = agent_profiles.sync(config, codex, claude)
+                    self.assertTrue(any('managed CLI to request ' + speed in m for m in messages))
+                    self.assertFalse(profile.exists())
+                    spec['speed'] = 'inherit'
+                    agent_profiles.sync(config, codex, claude)
+                    self.assertTrue(profile.exists())
 
     def test_apply_non_native_speed_removes_only_intact_owned_profiles(self):
-        """Neither explicit nor malformed speed may leave a stale native profile."""
-        for invalid in ({'model': 'new-model', 'speed': 'fast'},
+        """A malformed speed must not leave a stale native profile."""
+        for invalid in ({'model': 'new-model', 'speed': 'invalid'},
                         {'model': 'gpt-6-astra', 'speed': 'true'}):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
                 config = Config()

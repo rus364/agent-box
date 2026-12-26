@@ -3,24 +3,31 @@
 SPEEDS = ("inherit", "standard", "fast")
 
 
-def configuration_error(provider, spec):
+def configuration_error(spec):
     speed = spec.get("speed", "inherit")
     if speed not in SPEEDS:
         return "speed must be inherit, standard, or fast"
-    if speed != "inherit" and spec.get("api_provider"):
-        return "Explicit speed is not supported for external API candidates; use inherit"
-    if provider == "mcode" and speed != "inherit":
-        return "MiniMax Code has no service tier switch; use inherit"
-    if provider == "freehand" and speed != "inherit":
-        return "Freehand has no service tier switch. Use inherit"
-    if provider == "agy" and speed != "inherit":
-        return "Antigravity CLI has no service tier switch; use inherit"
+    return None
+
+
+def launch_error(provider, speed, *, transport=None):
+    """A saved choice can travel to another CLI before a role runs."""
+    if speed == "inherit":
+        return None
+    cli = {"mcode": "MiniMax Code", "agy": "Antigravity"}.get(provider)
+    if provider == "freehand" and transport == "anthropic":
+        cli = "Freehand Anthropic"
+    if cli:
+        return f"{cli} CLI cannot request {speed} speed. Use inherit"
     return None
 
 
 def native_limitation(provider, speed="inherit"):
-    if speed != "inherit":
-        reason = ("Codex native agents share the root session's service tier" if provider == "codex" else
-                  "Claude native profiles inherit speed")
-        return reason + "; use managed CLI to request " + str(speed)
-    return None
+    if provider == "claude" and speed != "inherit":
+        return f"Claude native profiles inherit speed. Use managed CLI to request {speed}"
+    return launch_error(provider, speed)
+
+
+def service_tier(speed):
+    """Codex spawn and OpenAI-compatible requests use wire values, not CLI aliases."""
+    return {"fast": "priority", "standard": "default", "inherit": None}[speed]

@@ -34,7 +34,7 @@ Codex project profile: before an empty-list round, confirm the spawn tool offers
 ## Native
 
 1. `workflow review ID --native [--author VENDOR...] [--provider PROVIDER] [--brief FILE]`. Use `--provider` for an undetected CLI. Without `message` do not spawn.
-2. Spawn a fresh read-only reviewer on `profile` when supplied (`fork_turns="none"` or `fork_context=false` in Codex) with `message` as its whole prompt and both `spawn_options` (`model`, `reasoning_effort`) as arguments when present.
+2. Spawn a fresh read-only reviewer on `profile` when supplied (`fork_turns="none"` or `fork_context=false` in Codex) with `message` as its whole prompt and every supplied `spawn_options` field (including `service_tier`) as a tool argument.
 3. From Claude Code or Codex submit the unchanged final message saved outside the tree with that launch's `result_command`, naming the actual reviewer and configured effort. Keep `--round=ROUND` to reject late answers. Otherwise the sole pending native round takes it, even under staged review. A mismatch leaves it pending. Use the assigned profile or the printed managed retry.
 4. If spawning or required arguments fail before work starts, tell the user why and run `managed_retry` as printed. With an empty list, restore the profile and restart or configure candidates. If a started reviewer becomes unavailable, run `fallback_command` when present. Do not loop spawns.
 

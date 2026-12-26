@@ -1291,16 +1291,17 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(result.config.workflow.scout.models[0]["speed"], speed)
                 self.assertEqual(config.workflow.scout.models[0]["speed"], "fast")
 
-    def test_restricted_candidates_offer_only_inherit_with_the_reason(self):
-        """The speed editor only offers choices supported by the CLI and the selected API."""
+    def test_every_candidate_offers_all_speeds(self):
+        """Keep the draft editable even when a CLI cannot send an explicit speed."""
         import curses
         opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
                   *select("models", ("workflow", "scout")), "\n", "\n", curses.KEY_DOWN, curses.KEY_DOWN, "\n"]
-        for provider, model, api, reason in (
-            ("mcode", "minimax/MiniMax-M4", "", "MiniMax Code has no service tier switch"),
-            ("agy", "gemini-pro-orchestrator", "", "Antigravity CLI has no service tier switch"),
-            ("freehand", "role-model", "", "Freehand has no service tier switch"),
-            ("codex", "gpt-6-astra", "lab", "Explicit speed is not supported for external API candidates"),
+        for provider, model, api in (
+            ("mcode", "minimax/MiniMax-M4", ""),
+            ("agy", "gemini-4-neon-low", ""),
+            ("freehand", "role-model", ""),
+            ("codex", "gpt-6-astra", "lab"),
+            ("claude", "some-model", "lab"),
         ):
             with self.subTest(provider=provider):
                 config = Config()
@@ -1309,12 +1310,10 @@ class ConfigMenuTests(unittest.TestCase):
                 _, screen = self.edit(config, [*opened, *["\x1b"] * 5])
                 speed_frame = next(frame for frame in screen.frames if "/ speed" in frame.splitlines()[0])
                 rows = {line.partition("|")[0].strip() for line in speed_frame.splitlines()}
-                self.assertEqual(rows & set(config_menu.SPEED_HELP), {"inherit"})
-                details = " ".join(line.partition("|")[2].strip() for line in speed_frame.splitlines())
-                self.assertIn(reason, details)
+                self.assertTrue(set(config_menu.SPEED_HELP) <= rows)
 
-    def test_switching_to_minimax_resets_explicit_speed(self):
-        """A switch of model and CLI must leave a draft that can be saved immediately."""
+    def test_switching_to_minimax_preserves_explicit_speed(self):
+        """Changing the CLI must not silently change speed."""
         import curses
         opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
                   *select("models", ("workflow", "scout")), "\n", "\n", "\n"]
@@ -1328,7 +1327,7 @@ class ConfigMenuTests(unittest.TestCase):
                 result, _ = self.edit(config, [*opened, *model, "\n", *save])
                 self.assertIsNotNone(result)
                 self.assertEqual(result.config.workflow.scout.models[0],
-                                 dict(provider="mcode", model=model, api_provider="", effort="default", speed="inherit"))
+                                 dict(provider="mcode", model=model, api_provider="", effort="default", speed=speed))
 
     def test_switching_a_tier_final_reviewer_to_builtin_agy_resets_inherited_effort(self):
         """A changed Antigravity model uses its default and remains the selected final reviewer."""

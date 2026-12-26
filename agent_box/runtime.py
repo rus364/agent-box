@@ -307,7 +307,8 @@ def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
     # V2 counts the coordinator; its explicit feature setting takes precedence
     # over agents.*. Set both from the same policy for either native tool surface.
     overrides = [f"agents.max_concurrent_threads_per_session={limit}",
-                 f"features.multi_agent_v2.max_concurrent_threads_per_session={limit + 1}"]
+                 f"features.multi_agent_v2.max_concurrent_threads_per_session={limit + 1}",
+                 "features.multi_agent_v2.expose_spawn_agent_service_tier=true"]
     policy = config.agents.codex.native_agent_wait
     if policy.enabled and not policy.validate():
         overrides.append(f"features.multi_agent_v2.default_wait_timeout_ms={policy.interval_seconds * 1000}")

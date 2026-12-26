@@ -247,6 +247,21 @@ class PlanSyncTests(WorkflowCase):
         run.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
+    def test_native_sync_keeps_speed_for_configured_and_named_runs(self):
+        """A native sync may need a different service tier from its coordinator."""
+        self.config.workflow.sync.models = [dict(candidate("codex", "gpt-sync", "high"), speed="standard")]
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run") as run:
+            for flags, tier in ((("--native",), "default"), ((), "default"),
+                                (("--model", "codex:gpt-sync:high:fast"), "priority")):
+                opened = self.run_workflow("sync", "1", *flags)
+                self.assertEqual(opened["spawn_options"], {"service_tier": tier})
+                if tier == "priority":
+                    self.assertIn("codex:gpt-sync:high:fast", opened["managed_retry"])
+                self.report.write_text("Sync: UNCHANGED\n")
+                self.run_workflow("sync", "1", "--result", str(self.report))
+            run.assert_not_called()
+
     def test_named_model_sync_uses_the_session_profile_that_runs_it(self):
         """The named model is the choice; the session's own subagent runs it when its profile is exactly that model."""
         self.config.workflow.sync.models = [candidate("agy", "gemini-helium", "high"), candidate("codex", "gpt-sync", "high")]

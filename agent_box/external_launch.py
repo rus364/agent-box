@@ -149,6 +149,11 @@ def check_route(config, route):
     identity = route_identity(config, route['api_provider'], route['provider'])
     if route.get('api_fingerprint') and route['api_fingerprint'] != identity['api_fingerprint']:
         raise AgentBoxError('External API definition changed after prepare; prepare a new route before execution')
+    if route['provider'] == 'freehand' and route.get('speed', 'inherit') != 'inherit':
+        from .speed import launch_error
+        _, endpoint = connection(config, route['api_provider'], 'freehand')
+        if error := launch_error('freehand', route['speed'], transport=endpoint.provider):
+            raise AgentBoxError(error)
 
 
 def check_model_effort(config, route):
@@ -329,7 +334,7 @@ def catalog(models):
 
 
 def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False,
-            private_names=None):
+            private_names=None, speed="inherit"):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     wrapper = []
@@ -459,7 +464,18 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     if cli == 'codex':
         env[API_ENV] = spec.api_key
         path = directory / 'models.json'
-        atomic_write_json(path, catalog(models), 0o600)
+        entries = catalog(models)
+        if managed and speed == 'fast':
+            # Codex silently drops a tier missing from the selected catalog entry.
+            # Limit the opt-in to this request and preserve user-supplied tier metadata.
+            selected = next(entry for entry in entries['models'] if entry['slug'] == model)
+            tiers = selected.get('service_tiers', [])
+            if not isinstance(tiers, list) or not all(isinstance(tier, dict) for tier in tiers):
+                raise AgentBoxError('Codex service_tiers metadata must be a list of objects')
+            if not any(tier.get('id') == 'priority' for tier in tiers):
+                selected['service_tiers'] = [*tiers, {'id': 'priority', 'name': 'Fast',
+                                                      'description': 'Request priority processing'}]
+        atomic_write_json(path, entries, 0o600)
         table = {'name': name, 'wire_api': 'responses', 'supports_websockets': False,
                  **endpoint.provider_options, 'base_url': endpoint.url,
                  'env_key': API_ENV, 'requires_openai_auth': False}

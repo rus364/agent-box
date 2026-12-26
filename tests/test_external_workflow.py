@@ -237,6 +237,29 @@ class ExternalRoutingTests(unittest.TestCase):
                 provider_runner.check_settings({'provider': 'claude', 'model': 'claude-opus-5',
                                                 'effort': 'high', 'speed': 'fast'})
 
+    def test_external_speed_reaches_only_the_selected_model_and_keeps_connection_settings(self):
+        """Codex filters unadvertised tiers. Claude must receive a single merged settings file."""
+        config = external_config()
+        with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}):
+            for provider in ('claude', 'codex'):
+                for speed in ('fast', 'standard', 'inherit'):
+                    with self.subTest(provider=provider, speed=speed), tempfile.TemporaryDirectory() as tmp:
+                        route = dict(candidate(provider), speed=speed)
+                        command = provider_runner.build_command(route, 'worker', Path(tmp), None)
+                        command, env = external_launch.prepare(command, 'deepseek', provider, config, tmp,
+                                                               os.environ, model=route['model'], speed=speed)
+                        if provider == 'claude':
+                            self.assertEqual(command.count('--settings'), 1)
+                            settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())
+                            self.assertEqual(settings.get('fastMode'), None if speed == 'inherit' else speed == 'fast')
+                            self.assertEqual(settings['env']['ANTHROPIC_MODEL'], route['model'])
+                            self.assertFalse(env.get('CLAUDE_CODE_USE_BEDROCK'))
+                        else:
+                            entries = json.loads((Path(tmp) / 'models.json').read_text())['models']
+                            for entry in entries:
+                                tiers = [t['id'] for t in entry.get('service_tiers', [])]
+                                self.assertEqual('priority' in tiers, speed == 'fast' and entry['slug'] == route['model'])
+
     def test_owned_native_profiles_are_removed_for_external_candidates(self):
         """Applying a configured API must not leave an owned profile pointing at a built-in endpoint."""
         config = external_config()
@@ -251,7 +274,7 @@ class ExternalRoutingTests(unittest.TestCase):
             agent_profiles.sync(config, codex, claude)
             self.assertFalse(path.exists())
         config.workflow.worker.tiers['1'][0]['speed'] = 'fast'
-        self.assertTrue(any('external API' in e for e in config.workflow.validate()))
+        self.assertEqual(config.workflow.validate(), [])
 
     def test_a_named_external_model_says_why_it_cannot_run_natively(self):
         """A bare "no matching profile" sends the user to profiles that could never carry the API."""

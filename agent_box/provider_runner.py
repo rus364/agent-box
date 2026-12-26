@@ -1362,17 +1362,20 @@ def check_settings(route):
             raise ProviderFailure("Unsupported Antigravity effort", "unsupported")
         if route.get("mode") not in (None, "default"):
             raise ProviderFailure("Managed Antigravity does not support --mode", "unsupported")
-    from .speed import configuration_error
-    error = configuration_error(route["provider"], route)
-    if error:
-        raise ProviderFailure(error, "unsupported")
-    if route["provider"] == "claude" and route.get("speed", "inherit") == "fast":
+    from .speed import configuration_error, launch_error
+    speed = route.get("speed", "inherit")
+    if error := configuration_error(route) or launch_error(route["provider"], speed):
+        raise ProviderFailure(error, "unsupported", stage="preflight")
+    if route["provider"] == "claude" and speed == "fast" and not route.get("api_provider"):
         from .external_launch import builtin_environment
-        environment = builtin_environment(os.environ)
-        blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                                    "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
-        if blocked:
-            raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
+        check_claude_fast(builtin_environment(os.environ))
+
+
+def check_claude_fast(environment):
+    blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                                "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
+    if blocked:
+        raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported", stage="preflight")
 
 
 def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
@@ -1413,11 +1416,11 @@ def preflight(route):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
         config = effective_config(project_root=command_root())
-        check_route(config, route)
         try:
+            check_route(config, route)
             check_model_effort(config, route)
         except AgentBoxError as exc:
-            raise ProviderFailure(str(exc), 'unsupported') from None
+            raise ProviderFailure(str(exc), 'unsupported', stage='preflight') from None
     from .external_launch import builtin_environment
     env = builtin_environment(os.environ)
     if route["provider"] == "agy":
@@ -2229,7 +2232,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     **({"stack": temporary} if freehand else {}))
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       private, env, model=route["model"], private_names=private_names)
+                                       private, env, model=route["model"], private_names=private_names,
+                                       speed=route.get("speed", "inherit"))
+                if route["provider"] == "claude" and route.get("speed") == "fast":
+                    check_claude_fast(env)
             if codex_notice:
                 hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
                 # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.

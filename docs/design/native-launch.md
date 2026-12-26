@@ -1,12 +1,12 @@
 # Native launch contract
 
-Decisions on native subagents versus managed processes, checked against Codex CLI
-0.153-0.160 and Claude Code 2.1.261-2.1.287. A live session's tool schema can
-differ, so it is checked in each session.
+Use the live session's tool schema. The speed checks below cover Codex CLI
+0.180.0 and Claude Code 2.1.358. See [model speed](workflow.md#model-speed).
 
 | Question | Decision and reason |
 | --- | --- |
-| Codex model and effort | Use the named profile. Pass both `spawn_options` when supplied and start fresh. Profile settings can override explicit values, and full-history forks can disallow overrides. |
+| Codex model and effort | Use the named profile. Pass all supplied `spawn_options` and start fresh. Profile settings can override explicit values, and full-history forks can disallow overrides. |
+| Speed | A fresh Codex child takes `service_tier` as a spawn argument. If absent from the tool schema, use the printed managed retry before spawning. Claude needs a managed run for explicit speed. |
 | Claude overrides | Safe or force mode and model or effort variables can override a profile, so the coordinator checks live settings; file contents alone are not enough. |
 | `default` effort | Workers and scouts may run natively with it. Reviews and plan sync need an explicit effort, because omitting it does not prove there is no inherited override. |
 | Fresh review | Every verdict round uses a new read-only reviewer without the parent's history. Instructions name the requirement, not a tool parameter, which differs between versions. Native results are recorded on trust. |
