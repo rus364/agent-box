@@ -12,7 +12,7 @@ Before the first change and after switching kubeconfig or context, run `kubectl 
 - Confirm that `KUBECONFIG` selects the project k3s file (`~/.kube/k3s.yaml` in a box) and context `agent-box`. A context name alone proves nothing. You are admin there. Data persists by default. Ask before deleting namespaces or volumes you did not create.
 - Treat every other target as external. Change only what the user requested for that cluster and name it in your report.
 - Forwarded files stay separate. Use `--kubeconfig ~/.kube/NAME --context NAME -n NS`. Managed box files are read-only, so `use-context` and `set-context` fail.
-- No `kubectl` or `helm`: ask the user to enable `box.tools.kubernetes` and rebuild (enabling k3s alone does not install them). No cluster: ask for `box.k3s.enabled` or `--k3s`; do not start k3s, kind or minikube.
+- No `kubectl` or `helm`: in a box ask the user to enable `box.tools.kubernetes`, stop the box and relaunch (enabling k3s alone does not install them); in a host session ask them to install the tool on the host. No cluster: ask for `box.k3s.enabled` or `--k3s`; do not start k3s, kind or minikube.
 
 ## Local images in the project cluster
 

@@ -5,7 +5,7 @@ description: Build, run, inspect and copy container images with Podman and Skope
 
 # ab-containers
 
-Podman and Skopeo are separate tool groups: check `command -v podman skopeo`, and ask the user to enable missing groups in `agent-box config`, stop the box and relaunch to rebuild.
+Podman and Skopeo are separate tool groups: check `command -v podman skopeo`. In a box ask the user to enable missing groups in `agent-box config`, stop the box and relaunch. In a host session ask them to install the tool on the host.
 
 ## Which Podman
 

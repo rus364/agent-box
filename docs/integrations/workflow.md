@@ -623,8 +623,8 @@ are shared, incremental acceptance is disabled, and carry and focus rules apply.
 `inspect` shows stage and route. Once started, staged review continues even
 below thresholds. A cloud bot may give the first review; the final one is local.
 Before a GitHub merge agent-box compares the PR's merge base with the locally
-validated scope, and if the base moved during the merge or queue the task stays
-In review until the merged scope is accepted. This fork check also covers exempt
+validated scope. If that merge base changed, also during the merge or queue, the
+task stays In review until the merged scope is accepted. This fork check also covers exempt
 diffs. A GitHub approval can satisfy branch protection. For staged acceptance
 use `workflow approve` after validation to accept both head and fork. If a fetch
 hid the diff, inspect, validation and local review can recover the merged fork

@@ -24,6 +24,9 @@ agent-box tracker setup --project 12               # preview boards and columns
 agent-box tracker setup --project 12 --apply       # save the binding
 ```
 
+If this repository's provider is not the global default, add it to each command
+until the binding is saved: `agent-box tracker --provider jira projects`.
+
 The binding stores the provider, project, `recursive` flag and connection URL in
 `.agent-box.json` (see
 [project configuration](../configuration.md#project-configuration)) and keeps
