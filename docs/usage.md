@@ -315,10 +315,10 @@ For MiniMax, Antigravity and Freehand in a box, grant keys explicitly. Nested
 `--host agy` drops ungranted Anthropic and Gemini API keys, and nested
 `--host freehand` drops every provider key it knows. Use `--env NAME` or save
 names in `box.env.forward`. Assignments in `box.env.set` apply after filtering
-when you launch the agent from the host. For nested Freehand also forward the
-name of an assigned key, except `GEMINI_API_KEY`. Either saved choice can select
-metered billing without a launch flag. All processes in a box share
-one trust boundary.
+when you launch the agent from the host. If a nested launch misses an assigned
+key, forward its name too. Either saved choice can select metered billing without
+a launch flag, nested launches included. All processes in a box share one trust
+boundary.
 
 ## Host mode
 
