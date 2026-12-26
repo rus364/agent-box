@@ -160,7 +160,8 @@ class BoxCreationTests(NestedPodmanDataTestCase):
         self.assertNotIn("marker", self.podman.volumes[self.volume])
         self.assertEqual(self.podman.volumes[self.volume][runtime.WORKSPACE_PATH_LABEL], spec.workspace_path)
         volume_created = next(i for i, call in enumerate(self.podman.calls) if call[:2] == ["volume", "create"])
-        self.assertLess(volume_created, self.podman.calls.index(spec.create_argv[1:]),
+        box_created = next(i for i, call in enumerate(self.podman.calls) if call[0] == "create" and spec.name in call)
+        self.assertLess(volume_created, box_created,
                         "the volume must exist, labelled, before --mount could create it bare")
 
     def test_kept_data_reaches_the_next_box(self):

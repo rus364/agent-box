@@ -714,6 +714,18 @@ def check_admitted_access(config):
                                     "workspace credential access or sidecar settings changed")
 
 
+def restrict_recovery_snapshots(config):
+    """A new box must not gain a login that was unavailable at admission."""
+    from .launch_options import CREDENTIAL_SNAPSHOTS
+    previous = _replacing.get()
+    if previous and (missing := previous.get("missing_snapshots")):
+        config._missing_snapshots = list(missing)
+        for key in missing:
+            section, setting = CREDENTIAL_SNAPSHOTS[key]
+            for layer in (config, config._project_base):
+                setattr(getattr(layer.credentials, section), setting, False)
+
+
 def box_creation_policy(spec):
     from . import runtime
     policy = spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
@@ -1757,9 +1769,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, record=record)
 
     check_recovery_admission()
-    check_admitted_access(config)
     creation_policy = box_creation_policy(spec) if spec else None
     effective = runtime.apply_box_policy(copy.deepcopy(config), creation_policy) if spec else config
+    check_admitted_access(effective)
     effective_policy = policy(effective)
     if previous and effective_policy != previous["effective_policy"]:
         raise manual("effective launch settings changed")
@@ -1865,11 +1877,13 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
                       "policy": policy(runtime.launch_config(options)),
                       "effective_policy": effective_policy, "container": container,
-                      "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
+                      "admitted_access": admitted_access(effective), "shared_policy": policy_digest(creation_policy) if spec else None,
                       "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+            if spec and creation_policy.get("missing_snapshots"):
+                record["missing_snapshots"] = creation_policy["missing_snapshots"]
             if agent == "mcode":
                 record.update(picker)
             if profile is not None:

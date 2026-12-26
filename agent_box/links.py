@@ -579,7 +579,7 @@ def ensure(workspace_id: str, container: str, config, *, host_network: bool = Fa
 
 
 def reattach(workspace_id: str, container: str) -> bool:
-    """Return False when only the box's creation record can restore the broker."""
+    """Return False when the host has lost the broker's opening policy."""
     try:
         context = read_json(context_file(workspace_id))
     except FileNotFoundError:

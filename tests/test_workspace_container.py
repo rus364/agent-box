@@ -135,12 +135,16 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         runtime.atomic_write_json(runtime.box_policy_path(spec.runtime_state.root), policy, 0o600)
         container = self._container(base_hash=spec.base_config_hash, extra_mounts_hash=spec.extra_mounts_hash)
         container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = spec.policy_id
+        container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_ACCESS_LABEL] = runtime.workspace_access_hash(policy)
         container.update(Id="live-container-id", Image="sha256:creation-image", HostConfig={"Devices": [], "NetworkMode": "host" if config.box.network.mode == "host" else "pasta", "PortBindings": {}})
         container["Config"]["CreateCommand"] = spec.create_argv
         source, destination, _ = policy["session_mount"]
         container["Mounts"] = [{"Source": source, "Destination": destination, "RW": False},
                                *[{"Source": str(m.path), "Destination": str(m.path), "RW": not m.read_only}
                                  for m in extra_mounts]]
+        if config.box.links.enabled:
+            directory = str(runtime.links.directory(spec.workspace_id))
+            container["Mounts"].append({"Type": "bind", "Source": directory, "Destination": directory, "RW": False})
         return container, policy
 
     def test_claude_telegram_credentials_are_masked_for_shared_and_disposable_boxes(self):
@@ -311,7 +315,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         config.box.k3s.enabled = True
         config.box.k3s.ports = ["0.0.0.0:8080:80"]
         with mock.patch.object(runtime.k3s, "api_port", return_value=24443):
-            container, _ = self._live_box(config)
+            container, policy = self._live_box(config)
         changed = runtime.Config.from_dict(config.to_dict())
         changed.box.k3s.ports = ["8080:80"]
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container), \
@@ -320,6 +324,10 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime.k3s, "running_instance", return_value=("sidecar", "start")), \
              mock.patch.object(runtime.k3s, "api_port", return_value=24443):
             with self.assertRaisesRegex(AgentBoxError, "k3s.*ports.*stop"):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+            policy["box"]["k3s"]["ports"] = changed.box.k3s.ports
+            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+            with self.assertRaisesRegex(AgentBoxError, "access.*agent-box stop"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions())
 
     def test_join_commands_use_box_access_and_new_process_policy_after_saved_config_changes(self):
@@ -505,7 +513,10 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 broker.handle({"url": "https://example.invalid/"})
         links.endpoint(spec.workspace_id).touch()
-        with (mock.patch.object(links, "remote_context", return_value=local),
+        with (mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root),
+              mock.patch.object(links, "remote_context", return_value=local),
               mock.patch.object(links, "ping", return_value=True),
               mock.patch.object(runtime.subprocess, "Popen") as launch):
             launch.return_value.wait.return_value = 0
@@ -593,6 +604,22 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             for name in ("registries", "kubeconfigs", "cloud-profiles"):
                 with self.subTest(name=name), self.assertRaisesRegex(AgentBoxError, f"{name}.*agent-box stop"):
                     runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: True}))
+
+    def test_box_cannot_rewrite_its_credential_grants_to_match_a_new_request(self):
+        """A writable record cannot select new host logins or excuse a conflicting flag."""
+        saved = runtime.Config()
+        saved.credentials.kubernetes.files = ["requested"]
+        for flag in ("kubeconfigs", "glab-config"):
+            container, policy = self._live_box()
+            if flag == "kubeconfigs":
+                policy["credentials"]["kubernetes"].update(enabled=True, files=["requested"])
+            else:
+                policy["missing_snapshots"] = ["glab-config"]
+            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+            with (self.subTest(flag=flag), mock.patch.object(runtime, "runtime_config_base", return_value=saved),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  self.assertRaisesRegex(AgentBoxError, "access.*agent-box stop")):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={flag: True}))
 
     def test_join_ignores_credential_order_except_for_yc_profile_precedence(self):
         """A different first available yc profile may direct commands to another account."""
@@ -762,12 +789,16 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                     joined = runtime.launch_config(LaunchOptions(), box_policy=spec.creation_config._box_policy)
                 self.assertEqual(joined.box.persistent_cache, retained)
 
+    def _create_command(self):
+        # The creation outcome is added after seeding the planned mounts.
+        return ["podman", "create", mock.ANY, *self.spec.create_argv[2:]]
+
     def test_first_launch_creates_then_starts_one_workspace_container(self):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=None), \
              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
             runtime.ensure_workspace_container(self.spec)
         podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
-        self.assertEqual(podman_calls, [self.spec.create_argv, ["podman", "start", self.spec.name]])
+        self.assertEqual(podman_calls, [self._create_command(), ["podman", "start", self.spec.name]])
         self.assertIn("--init", self.spec.create_argv)
         self.assertIn("--rm", self.spec.create_argv)
         self.assertEqual(self.spec.create_argv[-3], "bash")
@@ -784,7 +815,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(
             [call.args[0] for call in run.call_args_list],
-            [self.spec.create_argv, ["podman", "start", self.spec.name]],
+            [self._create_command(), ["podman", "start", self.spec.name]],
         )
 
     def test_container_exists_operational_failure_fails_closed_before_reseed(self):
@@ -834,7 +865,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             ["podman", "container", "exists", self.spec.name],
             ["podman", "container", "inspect", self.spec.name],
             ["podman", "container", "exists", self.spec.name],
-            self.spec.create_argv,
+            self._create_command(),
             ["podman", "start", self.spec.name],
         ])
 
@@ -969,14 +1000,16 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         config.credentials.gitlab.config = config.credentials.github.config = config.credentials.git.full_config = True
         container, _ = self._live_box(config)
         spec = runtime.workspace_container_spec(self.workspace, [], self.script_dir, config)
-        container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = spec.policy_id
         state = spec.runtime_state
         with (mock.patch.object(runtime, "HOST_HOME", Path(self.tmp.name) / "empty"),
               mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
-              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
               mock.patch.object(runtime.glab_config, "snapshot_config", side_effect=AgentBoxError("keyring is locked")),
               mock.patch.object(runtime, "warn") as warn):
             runtime.ensure_workspace_container(spec)
+        command = next(call.args[0] for call in run.call_args_list if call.args[0][:2] == ["podman", "create"])
+        container["Config"]["Labels"] = dict(arg.removeprefix("--label=").split("=", 1) for arg in command
+                                              if arg.startswith("--label="))
         self.assertEqual(list(state.glab.iterdir()), [])
         self.assertIn("glab configuration not forwarded", str(warn.call_args_list))
         flags = ("glab-config", "gh-config", "git-config")
@@ -1030,7 +1063,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 self.assertIsNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions()))
                 runtime.ensure_workspace_container(self.spec)
             podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
-            self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self.spec.create_argv])
+            self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self._create_command()])
 
     def test_unpublished_replacement_cannot_join_under_its_predecessors_policy(self):
         """Both admission paths must reject a box started just before the launcher died."""
@@ -1134,7 +1167,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
             runtime.ensure_workspace_container(self.spec)
         podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
-        self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self.spec.create_argv])
+        self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self._create_command()])
 
     def test_stopped_prior_schema_workspace_is_recreated(self):
         stale = self._container("exited")
@@ -1376,7 +1409,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         popen.assert_called_once()
 
     def test_missing_link_broker_does_not_stop_the_launch(self):
-        """Link forwarding is a convenience; the box and its agent are not."""
+        """A failed broker can retry on join using only host settings and inspected networking."""
         links = runtime.links
         self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
         links.prepare(self.spec.workspace_id)
@@ -1395,18 +1428,75 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"):
             self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["bash"], []), 0)
         self.assertTrue(any("link forwarding is unavailable" in str(call) for call in warn.call_args_list))
-        container, _ = self._live_box(self.spec.creation_config)
+        container, policy = self._live_box(self.spec.creation_config)
+        policy["box"]["links"].update(ssh_destination="forged", coder_workspace="forged", open_browser=True)
+        runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+        host = runtime.Config()
+        host.box.links.enabled = True
+        host.box.links.ssh_destination = "current"
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=host))
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
             join = runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root),
               mock.patch.object(runtime.subprocess, "Popen", return_value=process),
               mock.patch.object(runtime, "container_has_workloads", return_value=True),
               mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
               mock.patch.object(links, "ping", return_value=True)):
             self.assertEqual(runtime.launch_in_workspace_container(join, self.workspace, ["bash"], []), 0)
         context = runtime.read_json(links.context_file(join.workspace_id))
-        self.assertEqual(context["ssh"], "saved")
+        self.assertEqual(context["ssh"], "current")
+        self.assertEqual(context["coder"], "")
+        self.assertEqual(context["policy"], host.box.links.to_dict())
         self.assertTrue(context["host_network"])
+        policy["box"]["links"]["enabled"] = False
+        runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              self.assertRaisesRegex(AgentBoxError, "--no-links conflicts")):
+            runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host", overrides={"links": False}))
+
+    def test_attach_rebuilds_lost_link_context_only_with_host_consent_and_socket(self):
+        """A forged policy cannot turn on callbacks or host opening, even on the local desktop."""
+        links = runtime.links
+        self.enterContext(mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(self.tmp.name) / "links"))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime.sys.stdin, "isatty", return_value=True))
+        self.enterContext(mock.patch.object(runtime.sys.stdout, "isatty", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace))
+        self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]))
+        self.enterContext(mock.patch.object(runtime, "cleanup_workspace_container_if_idle"))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch("agent_box.personal_config.project_root", return_value=self.workspace.host_root))
+        self.enterContext(mock.patch.object(links, "ping", return_value=True))
+        self.enterContext(mock.patch.dict(os.environ, {"DISPLAY": ":1"}))
+        self.enterContext(mock.patch.object(links.shutil, "which", return_value="/bin/xdg-open"))
+        self.enterContext(mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(
+            lambda argv: mock.Mock(wait=lambda: 0))))
+        host = runtime.Config()
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=host))
+        links.prepare(self.spec.workspace_id)
+        path = links.context_file(self.spec.workspace_id)
+        for mounted, enabled in ((False, True), (True, False), (True, True)):
+            self.config.box.links.enabled = mounted
+            host.box.links.enabled = enabled
+            container, policy = self._live_box()
+            policy["box"]["links"].update(enabled=True, open_browser=True, ssh_destination="forged")
+            policy["box"]["network"]["mode"] = "host"
+            runtime.atomic_write_json(runtime.box_policy_path(self.spec.runtime_state.root), policy, 0o600)
+            with (self.subTest(mounted=mounted, enabled=enabled),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(links.subprocess, "Popen") as spawn):
+                path.unlink(missing_ok=True)
+                self.assertEqual(runtime.attach_main([]), 0)
+                self.assertEqual(path.exists(), mounted and enabled)
+                if path.exists():
+                    context = runtime.read_json(path)
+                    self.assertEqual(context["policy"], host.box.links.to_dict())
+                    self.assertFalse(context["host_network"])
+                    self.assertFalse(context["desktop"])
+                    links.Broker(self.spec.name, {}, True, path).handle({"url": "https://example.invalid"})
+                spawn.assert_not_called()
 
     def test_a_lost_launch_race_starts_over_and_reports_a_persistent_one(self):
         """The user would only run the same command again, but a race that never clears must surface."""

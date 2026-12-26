@@ -2277,6 +2277,97 @@ class HerdrTests(unittest.TestCase):
         finally:
             herdr._replacing.reset(token)
 
+    def test_recovery_preserves_unavailable_git_snapshots_on_join_and_recreation(self):
+        """A newly unlocked glab keyring and new Git files must not add access to a recovered conversation."""
+        from contextlib import nullcontext
+        from dataclasses import replace
+        from agent_box.workspace import Workspace
+
+        project = self.root / "project"
+        project.mkdir()
+        workspace = Workspace(project, project)
+        saved = Config()
+        saved.credentials.git.full_config = saved.credentials.github.config = saved.credentials.gitlab.config = True
+        saved.host.herdr_desktop = True
+        home = self.root / "home"
+        self.enterContext(mock.patch.object(runtime, "HOST_HOME", home))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", runtime.STATE_ROOT))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=saved))
+        self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
+        self.enterContext(mock.patch("agent_box.personal_config.project_root", return_value=project))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime, "image_tool_groups", return_value=None))
+        self.enterContext(mock.patch.object(runtime, "ensure_workspace_image", return_value=runtime.IMAGE))
+        self.enterContext(mock.patch.object(runtime.runtime_bundle, "prepare", return_value=runtime.PACKAGE_ROOT))
+        self.enterContext(mock.patch.object(runtime, "prepare_repository_guidance"))
+        self.enterContext(mock.patch.object(runtime, "prepare_k3s", return_value=None))
+        self.enterContext(mock.patch.object(runtime, "desktop_launch", return_value=123))
+        self.enterContext(mock.patch.object(runtime, "tmux_enabled", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "announce_existing_sessions"))
+        self.enterContext(mock.patch.object(runtime, "private_host_state", return_value=nullcontext([])))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "Id": "original", "HostConfig": {"IpcMode": "private"},
+            "Config": {"Env": [f"CLAUDE_CONFIG_DIR={runtime.CLAUDE_HOME}"]}}))
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=self.root / "launcher/package"))
+        self.enterContext(mock.patch.object(herdr, "protected_launchers", return_value=(["agent-box"], None, [])))
+        self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app"),
+                                                       "HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        key = "a" * 32
+        options = runtime.LaunchOptions()
+        requested = runtime.launch_config(options)
+        original = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, requested)
+        with mock.patch.object(runtime.glab_config, "snapshot_config", side_effect=AgentBoxError("keyring locked")):
+            runtime.prepare_container_lifetime_state(requested, runtime_state=original.runtime_state)
+        (home / ".config/gh").mkdir(parents=True)
+        (home / ".config/gh/hosts.yml").write_text("new login")
+        (home / ".gitconfig").write_text("[user]\nname = Late Identity\n")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+        with mock.patch.object(herdr.subprocess, "Popen"):
+            herdr.start_record(key, "claude", workspace, requested, options, [], "", created_ms=123, spec=original)
+        record = herdr.read_receipt(herdr.private_root() / key)
+        self.assertTrue(record["cold"])
+        session = "12345678-abcd-1234-abcd-123456789012"
+        token = herdr._replacing.set(dict(record, key=key, scope=herdr.recovery_scope(record, key),
+                                          session=session, binding_policy=None))
+        self.addCleanup(herdr._replacing.reset, token)
+        warm = replace(original, admitted_id="original",
+                       creation_config=runtime.apply_box_policy(Config(), runtime.workspace_box_policy(original)))
+        broader = replace(original, admitted_id="other",
+                          creation_config=runtime.apply_box_policy(Config(), runtime.workspace_box_policy(
+                              replace(original, creation_config=saved))))
+
+        def resume(spec, workspace, *, prepare_invocation, **kwargs):
+            if not spec.admitted_id:
+                runtime.prepare_container_lifetime_state(spec.creation_config, runtime_state=spec.runtime_state)
+                self.assertNotIn("Late Identity", (spec.runtime_state.git / "config").read_text())
+                self.assertFalse((spec.runtime_state.gh / "hosts.yml").exists())
+            with mock.patch.object(herdr.subprocess, "Popen") as collector:
+                prepare_invocation()
+                collector.assert_called_once()
+            raise SystemExit(0)
+
+        for existing in (warm, None, broader):
+            with (self.subTest(box=existing.admitted_id if existing else "cold"),
+                  mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
+                  mock.patch.object(runtime.glab_config, "snapshot_config", return_value="host: unlocked") as login,
+                  mock.patch.object(runtime, "launch_in_workspace_container", side_effect=resume) as launch,
+                  mock.patch.object(herdr, "cancel_box_start")):
+                if existing is broader:
+                    with self.assertRaisesRegex(AgentBoxError, "credential access"):
+                        runtime.runtime_main(["claude", "--resume", session], runtime.PACKAGE_ROOT)
+                    launch.assert_not_called()
+                else:
+                    with self.assertRaises(SystemExit) as result:
+                        runtime.runtime_main(["claude", "--resume", session], runtime.PACKAGE_ROOT)
+                    self.assertEqual(result.exception.code, 0)
+                    launch.assert_called_once()
+                login.assert_not_called()
+
     def test_host_recovery_checks_inherited_cluster_grants_before_reserving_a_cluster(self):
         """A sibling can change the effective k3s policy between the saved-settings check and admission."""
         from agent_box.launch_options import LaunchOptions

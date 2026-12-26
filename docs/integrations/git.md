@@ -35,7 +35,9 @@ A new box copies selected settings into `~/.config/git`, `~/.config/gh` and
 pruning to protect other checkouts. Run `agent-box stop` and relaunch to
 replace these copies. If a requested copy was unavailable at creation,
 repeating its flag on a later launch warns and joins the box without that
-host configuration. Fix the host source before recreating the box.
+host configuration. Automatic [Herdr recovery](herdr.md) also leaves out
+the missing copy, even if the keyring is now unlocked. To forward it, fix
+the host source, stop the box and start a new one manually.
 
 ## GitLab CLI
 

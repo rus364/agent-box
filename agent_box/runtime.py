@@ -107,6 +107,7 @@ CHATGPT_DESKTOP_RESOURCES = "/usr/lib/chatgpt/resources/"
 WORKSPACE_CONTAINER_SCHEMA = "4"
 WORKSPACE_RUNTIME_LABEL = "io.agent-box.runtime"
 WORKSPACE_CONTAINER_POLICY_LABEL = "io.agent-box.policy"
+WORKSPACE_CONTAINER_ACCESS_LABEL = "io.agent-box.access-hash"
 WORKSPACE_CONTAINER_LABEL = "io.agent-box.managed"
 WORKSPACE_CONTAINER_WORKSPACE_LABEL = "io.agent-box.workspace"
 WORKSPACE_CONTAINER_BASE_CONFIG_LABEL = "io.agent-box.base-config-hash"
@@ -927,7 +928,8 @@ def seed_git_config(target: Path, config: Config) -> bool:
     else:
         copied = False
         seed_state_dir(target)
-        if config.credentials.git.identity:
+        # A failed full copy did not expose the fallback identity either.
+        if config.credentials.git.identity and "git-config" not in getattr(config, "_missing_snapshots", ()):
             lines = []
             for key in GIT_IDENTITY_KEYS:
                 result = subprocess.run(
@@ -1082,6 +1084,9 @@ def prepare_container_lifetime_state(
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
+    # Recovery can already have withheld copies missing from the original box.
+    if not herdr.recovering() or not hasattr(config, "_missing_snapshots"):
+        config._missing_snapshots = []
     git = seed_git_config(runtime_state.git, config)
     gh = seed_state_dir(
         runtime_state.gh,
@@ -1107,7 +1112,6 @@ def prepare_container_lifetime_state(
     else:
         glab = seed_state_dir(runtime_state.glab)
     # Only creation knows which files came from the host. The box can edit all three copies.
-    config._missing_snapshots = []
     for key, copied in (("git-config", git), ("gh-config", gh), ("glab-config", glab)):
         section, setting = CREDENTIAL_SNAPSHOTS[key]
         if not copied and getattr(getattr(config.credentials, section), setting):
@@ -3184,6 +3188,17 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     return policy
 
 
+def workspace_access_hash(policy):
+    """Bind join decisions to Podman because the box can edit its copy of the policy."""
+    access = [policy["credentials"], policy.get("missing_snapshots", []), policy["box"]["k3s"]]
+    return hashlib.sha256(json.dumps(access, sort_keys=True).encode()).hexdigest()
+
+
+def workspace_links_mounted(workspace_id, container):
+    directory = str(links.directory(workspace_id))
+    return inspected_bind_mounts(container).get(directory) == (directory, True)
+
+
 def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
     """Recheck both the sidecar start and its port without renewing a running box's policy."""
     instance = k3s.running_instance(workspace_id)
@@ -3230,6 +3245,9 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             raise AgentBoxError("running workspace box has no current creation policy; end it with agent-box stop and rerun")
         try:
             policy = read_box_policy(state.root, policy_id)
+            if labels.get(WORKSPACE_CONTAINER_ACCESS_LABEL) != workspace_access_hash(policy):
+                raise AgentBoxError("workspace access differs from its creation policy; end it with agent-box stop and rerun")
+            policy["box"]["links"]["enabled"] = workspace_links_mounted(state.root.name, current)
             shared = apply_box_policy(Config(), policy)
             source, destination, read_only = policy["session_mount"]
             if not isinstance(source, str) or not isinstance(destination, str) or not isinstance(read_only, bool):
@@ -3496,8 +3514,8 @@ def _confirm_creation_policy(container: dict, spec: WorkspaceContainerSpec) -> N
         raise LaunchRaced("a workspace box appeared while this launch was starting")
 
 
-def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
-    """Create/start a compatible workspace box, recovering stopped stale boxes."""
+def ensure_workspace_container(spec: WorkspaceContainerSpec) -> dict | None:
+    """Create/start a workspace box or return the inspected box admitted for a join."""
     current = inspect_workspace_container(spec.name)
     require_workspace_state(current)
     if current is not None:
@@ -3510,7 +3528,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                 or current.get("State", {}).get("Status") != "running"
                 or not _container_belongs_to_workspace(current, spec.workspace_id)):
             raise LaunchRaced("the workspace box ended or changed while this launch was starting")
-        return
+        return current
     previous = None
     if current is None or current.get("State", {}).get("Status") != "running":
         previous = last_box_config(spec.runtime_state, spec.creation_config, require_readable=True)
@@ -3591,7 +3609,9 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             if info.returncode or not source.is_absolute():
                 raise AgentBoxError("Could not verify the nested Podman volume mount")
             protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
-        created = subprocess.run(spec.create_argv, text=True, capture_output=True)
+        # The outcome of Git and CLI snapshots is known only after seeding.
+        label = f"--label={WORKSPACE_CONTAINER_ACCESS_LABEL}={workspace_access_hash(policy)}"
+        created = subprocess.run([*spec.create_argv[:2], label, *spec.create_argv[2:]], text=True, capture_output=True)
         if created.returncode:
             # Podman's name uniqueness is the final arbiter when two first
             # launches race (including across different agent-box versions).
@@ -4074,22 +4094,26 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
     return True
 
 
-def refresh_workspace_links(workspace_id, name, *, box=None, creating=False, policy_id=None) -> None:
+def refresh_workspace_links(workspace_id, name, *, created_box=None, current=None) -> None:
     """A new box has no old broker. A join must first rule out stale desktop access."""
     try:
-        if not creating and links.reattach(workspace_id, name):
+        if created_box is not None:
+            if created_box.links.enabled:
+                links.ensure(workspace_id, name, created_box.links, host_network=created_box.network.mode == "host")
             return
-        if box is None and policy_id:
-            box = Config.from_dict(read_box_policy(workspace_state_root(workspace_id), policy_id)).box
-        if box and box.links.enabled:
-            # A missing context can mean failed setup or deliberate desktop withdrawal.
-            # Only creation can rule out a previous remote session.
-            links.ensure(workspace_id, name, box.links, host_network=box.network.mode == "host",
-                         allow_desktop=creating)
-        elif links.endpoint(workspace_id).exists():
-            raise ValueError("host link policy is missing. Restart the workspace box")
+        if not current or not workspace_links_mounted(workspace_id, current):
+            return
+        if links.reattach(workspace_id, name):
+            return
+        # The box can edit its creation record. Only the host can authorize a
+        # new destination, and a lost context cannot rule out a remote session.
+        settings = effective_config(load_config()).box.links
+        if not settings.enabled:
+            raise ValueError("host link policy is missing and links are disabled in the host settings")
+        host_network = current.get("HostConfig", {}).get("NetworkMode") == "host"
+        links.ensure(workspace_id, name, settings, host_network=host_network, allow_desktop=False)
     except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        if not creating:
+        if created_box is None:
             try:
                 links.withdraw_stale_desktop(workspace_id)
             except (OSError, ValueError) as failure:
@@ -4152,7 +4176,7 @@ def launch_in_workspace_container(
             if not spec.admitted_id:
                 confirm_k3s(spec)
             with mount_admission_lock():
-                ensure_workspace_container(spec)
+                current = ensure_workspace_container(spec)
             cleanup.push(finish_launch)
             if sync_logins:
                 agy_root = agy_state_root(STATE_ROOT, spec.runtime_state.root.name)
@@ -4189,9 +4213,8 @@ def launch_in_workspace_container(
                     raise LaunchRaced("the k3s sidecar changed during workspace join")
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
-            if spec.creation_config.box.links.enabled:
-                refresh_workspace_links(spec.workspace_id, spec.name, box=spec.creation_config.box,
-                                        creating=not spec.admitted_id)
+            refresh_workspace_links(spec.workspace_id, spec.name, current=current,
+                                    created_box=None if spec.admitted_id else spec.creation_config.box)
             # Only now does the box match this launch: a launch refused for
             # mounting differently must not rewrite a running box's logins.
             for problem in [*registries.sync(spec.creation_config, spec.runtime_state.root.name),
@@ -4868,6 +4891,7 @@ def _runtime_main(
         host_k3s.inherit(config, options, runtime_state.root)
         if existing is None:
             host_k3s.verify(config, runtime_state.root)
+            herdr.restrict_recovery_snapshots(config)
         herdr.check_admitted_access(config)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
     errors = config.box.validate()
@@ -5388,9 +5412,7 @@ def _attach(args, workspace_root, observe_desktop, container_id, recovery_scope)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
             bridge = not inside_box() and bool(separator) and agent in LAUNCH_AGENTS
-            labels = current.get("Config", {}).get("Labels") or {}
-            refresh_workspace_links(workspace_runtime_state(workspace).root.name, workspace_name,
-                                    policy_id=labels.get(WORKSPACE_CONTAINER_POLICY_LABEL))
+            refresh_workspace_links(workspace_identity(workspace), workspace_name, current=current)
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
             argv = exec_argv(name, workspace, command, [])

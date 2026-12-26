@@ -440,6 +440,11 @@ class AttachAndStopTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def _box_with_links(self, container_id=None):
+        directory = str(runtime.links.directory(runtime.workspace_identity(self.workspace)))
+        return {"Id": container_id or self.name, "State": {"Status": "running"},
+                "Mounts": [{"Type": "bind", "Source": directory, "Destination": directory, "RW": False}]}
+
     def test_ordinary_attach_reports_the_recorded_agent_exit(self):
         """A clean tmux client exit cannot hide a failed detached provider."""
         state = runtime.workspace_runtime_state(self.workspace)
@@ -518,10 +523,10 @@ class AttachAndStopTests(unittest.TestCase):
         events = []
         # The host bridge is under test; a suite run inside a box must not turn it off.
         with mock.patch.object(runtime, "inside_box", return_value=False), \
-             mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}), \
+             mock.patch.object(runtime, "inspect_workspace_container", return_value=self._box_with_links()), \
              mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
-             mock.patch.object(runtime.links, "reattach", side_effect=lambda *a: events.append("refresh")) as refresh, \
+             mock.patch.object(runtime.links, "reattach", side_effect=lambda *a: events.append("refresh") or True) as refresh, \
              mock.patch.object(herdr, "terminal", return_value=True), \
              mock.patch.object(herdr, "clear_status", side_effect=lambda: events.append("clear")), \
              mock.patch.object(runtime.clipboard, "launcher") as launcher:
@@ -544,7 +549,7 @@ class AttachAndStopTests(unittest.TestCase):
     def test_attach_survives_a_link_broker_that_cannot_restart(self):
         """A live session must stay reachable when only the browser convenience is broken."""
         with mock.patch.object(runtime, "inside_box", return_value=False), \
-             mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}), \
+             mock.patch.object(runtime, "inspect_workspace_container", return_value=self._box_with_links()), \
              mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
              mock.patch.object(runtime.links, "reattach", side_effect=ValueError("broker state")), \
@@ -623,7 +628,7 @@ class AttachAndStopTests(unittest.TestCase):
     def test_desktop_attach_pins_tmux_and_clipboard_to_the_container_id(self):
         """Both client channels use the exact box while the link broker keeps its creation name."""
         original = "a" * 64
-        container = {"Id": original, "State": {"Status": "running"}}
+        container = self._box_with_links(original)
         session = "codex-" + "b" * 32
         for manual in (True, False):
             process = mock.Mock(wait=mock.Mock(return_value=0))
