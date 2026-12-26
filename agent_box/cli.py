@@ -1361,10 +1361,11 @@ def _run_command(options, args) -> None:
         # A redraw has its own Git budget and reads usage settings without project overrides.
         # A version query works in a broken project. Live attach uses its admitted policy.
         # Tracker and workflow commands follow Git to another checkout and check that one's settings themselves.
-        # Help from a command's own parser must not depend on the project either.
+        # Help and shell startup files must not depend on the project either.
         asks_help = args[:1] in (["help"], ["-h"], ["--help"]) or (
             args[:1] and args[0] in NON_RUNTIME and bool({"-h", "--help"}.intersection(args[1:])))
-        if not asks_help and args[:1] not in (["attach"], ["statusline"], ["version"], ["tracker"], ["workflow"]):
+        if not asks_help and args[:1] not in (["attach"], ["statusline"], ["version"], ["tracker"], ["workflow"],
+                                              ["completion"]):
             from . import project_config
             project_config.load()
     except AgentBoxError as exc:

@@ -265,23 +265,25 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_non_repository_and_missing_git_still_validate_the_cwd_project(self):
-        """Help remains usable without Git but must still reject forbidden project fields."""
+        """Commands remain usable without Git but must still reject forbidden project fields."""
         from contextlib import redirect_stdout, redirect_stderr
         import io
         from agent_box import cli, repo_binding
         with patch.object(Path, 'cwd', return_value=self.root):
             self.assertEqual(project_config.project_path(self.root), self.path)
-            with patch.object(repo_binding.subprocess, 'run', side_effect=FileNotFoundError('git')):
-                with patch.object(cli.sys, 'argv', ['agent-box', '--help']), redirect_stdout(io.StringIO()):
+            with patch.object(repo_binding.subprocess, 'run', side_effect=FileNotFoundError('git')), \
+                 patch.object(cli, 'usage_command') as usage:
+                with patch.object(cli.sys, 'argv', ['agent-box', 'usage']), redirect_stdout(io.StringIO()):
                     cli.main()
+                usage.assert_called_once()
                 self.path.write_text(json.dumps({'version': 2, 'tracker': {'connections': {'vikunja': {'token': ''}}}}))
-                with patch.object(cli.sys, 'argv', ['agent-box', '--help']), \
+                with patch.object(cli.sys, 'argv', ['agent-box', 'usage']), \
                      redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit) as stopped:
                     cli.main()
                 self.assertNotEqual(stopped.exception.code, 0)
                 self.assertIn('PROJECT_CREDENTIALS_FORBIDDEN', output.getvalue())
 
-    def test_git_discovery_errors_stop_help_before_actions_without_tracebacks(self):
+    def test_git_discovery_errors_stop_a_command_before_actions_without_tracebacks(self):
         """A repository inspection failure must not silently switch to a subdirectory file."""
         from contextlib import redirect_stderr
         import io
@@ -292,8 +294,8 @@ class ProjectConfigTests(unittest.TestCase):
         for failure in failures:
             with self.subTest(failure=type(failure).__name__), \
                  patch.object(repo_binding.subprocess, 'run') as run, \
-                 patch.object(cli.sys, 'argv', ['agent-box', '--help']), \
-                 patch.object(cli, 'usage_text') as help_action, \
+                 patch.object(cli.sys, 'argv', ['agent-box', 'usage']), \
+                 patch.object(cli, 'usage_command') as action, \
                  redirect_stderr(io.StringIO()) as output:
                 if isinstance(failure, Exception):
                     run.side_effect = failure
@@ -304,7 +306,7 @@ class ProjectConfigTests(unittest.TestCase):
                 self.assertNotEqual(stopped.exception.code, 0)
                 self.assertIn('Git', output.getvalue())
                 self.assertNotIn('Traceback', output.getvalue())
-                help_action.assert_not_called()
+                action.assert_not_called()
 
     def test_session_tracker_selects_its_account_without_touching_saved_files(self):
         """--tracker/--project bind the session and bring a token by name; neither file changes."""

@@ -174,7 +174,8 @@ class LaunchOptionDispatchTests(unittest.TestCase):
                       contextlib.redirect_stdout(io.StringIO()) as output):
                     cli.main()
                 self.assertIn("Usage: agent-box", output.getvalue())
-        for argv in (["help"], ["--help"], ["-h"], ["links", "--help"], ["completion", "-h"], ["text", "--help"]):
+        for argv in (["help"], ["--help"], ["-h"], ["links", "--help"], ["completion"], ["completion", "-h"],
+                     ["text", "--help"]):
             with (self.subTest(argv=argv),
                   unittest.mock.patch("sys.argv", ["agent-box", *argv]),
                   unittest.mock.patch.object(project_config, "load", side_effect=AgentBoxError("broken project")),
