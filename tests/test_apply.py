@@ -1922,6 +1922,30 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn(f"Preserved user-owned or edited agent profile: {path}", report)
         self.assertEqual(path.read_bytes(), b"# mine\n")
 
+    def test_a_profile_saved_unchanged_during_publication_is_still_updated(self):
+        """An editor's save of the same bytes replaces the inode, but ownership is unchanged."""
+        from agent_box import agent_profiles
+        config = self._fully_enabled()
+        runtime.apply_config(config)
+        path = runtime.CODEX_HOME / "agents/ab-worker-1.toml"
+        config.workflow.worker.tiers["1"][0]["model"] = "next-model"
+        write = agent_profiles.write_shared_text
+        pending = [path.name]
+
+        def save_first(target, *args, **kwargs):
+            if target.name in pending:
+                pending.remove(target.name)
+                copy = path.with_suffix(".save")
+                copy.write_bytes(path.read_bytes())
+                copy.replace(path)
+            return write(target, *args, **kwargs)
+
+        with (mock.patch.object(agent_profiles, "write_shared_text", save_first), mock.patch("time.sleep"),
+              mock.patch.object(runtime, "warn")):
+            runtime.apply_config(config)
+        self.assertFalse(pending)
+        self.assertIn("next-model", path.read_text())
+
     def test_a_later_failure_keeps_independent_profile_and_desktop_errors_visible(self):
         """A broken menu, native profile or Codex config must not hide an earlier repair."""
         config = self._fully_enabled()

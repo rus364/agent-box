@@ -205,24 +205,13 @@ def _report_survivors(path, marker, messages):
 
 def reconcile_file(path, content, messages, *, temporary=False, check=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
-    from .runtime import retry_shared_change
-
     marker = path.with_name(path.name + ".agent-box")
-
-    def snapshot():
-        # A new save can withdraw ownership as well as replace the profile.
-        saved, stamp = read_shared_file(marker, preserve_special=True)
-        digests = ownership_digests(saved)
-        if temporary and content is None and not digests:
-            return None
-        original, info = read_shared_file(path, preserve_special=True)
-        return saved, stamp, digests, original, info
-
-    observed = retry_shared_change(snapshot)
-    if observed is None:
+    saved, stamp = read_shared_file(marker, preserve_special=True)
+    digests = ownership_digests(saved)
+    if temporary and content is None and not digests:
         _report_survivors(path, marker, messages)
         return
-    saved, stamp, digests, original, info = observed
+    original, info = read_shared_file(path, preserve_special=True)
     current = hashlib.sha256(original).hexdigest() if original is not None else None
     # A marker without its file is an interrupted creation/removal.
     intact = bool(digests) and (current in digests or info is None)
@@ -438,6 +427,7 @@ def guard_removal(directory, name, is_directory, *, provider_home, named_credent
 
 
 def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
+    from .runtime import warn
     from .workflow_state import open_directory
 
     create = any(profiles.values())
@@ -476,7 +466,9 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
         report = []
         for name, content in profiles.items():
             try:
-                reconcile_file(pinned / name, content, report)
+                # Each attempt rereads ownership, which recognizes an interrupted publication.
+                retried(lambda: reconcile_file(pinned / name, content, report), SharedFileConflict,
+                        lambda line: warn(line.replace(str(pinned), str(directory))), delays=FILE_RACE_DELAYS)
             except (AgentBoxError, OSError) as exc:
                 conflicts.append(str(exc).replace(str(pinned), str(directory)))
         messages.extend(line.replace(str(pinned), str(directory)) for line in report)

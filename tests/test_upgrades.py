@@ -147,7 +147,7 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertIn("second", profile.read_text())
         self.assertNotEqual(self.marker.read_bytes(), first)
 
-    def test_removal_during_profile_retirement_keeps_the_launch_and_retry_available(self):
+    def test_removal_during_profile_retirement_is_settled_by_the_same_launch(self):
         """An editor can unlink either file between the ownership read and the attribute snapshot."""
         self.apply.side_effect = lambda settings: agent_profiles.sync(settings, runtime.CODEX_HOME, runtime.CLAUDE_HOME)
         attributes = atomicio._shared_attributes
@@ -167,8 +167,8 @@ class AutomaticUpgradeTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(atomicio, "_shared_attributes", remove):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     upgrades.before_launch()
-                self.assertIn(str(profile), err.getvalue())
-                self.assertTrue(upgrades.reconcile())
+                self.assertIn(f"{profile} changed", err.getvalue())
+                self.assertFalse(profile.exists())
                 self.assertFalse(upgrades.reconcile())
 
     def test_registered_profiles_refresh_together_without_saving_config(self):

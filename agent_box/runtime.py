@@ -42,7 +42,7 @@ from . import notify_service
 from . import agy, agy_bridge, agy_settings, browser, freehand, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
-from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
+from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_owned_file, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import AgentProxyConfig, BoxConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
@@ -2445,7 +2445,18 @@ def box_policy_path(root: Path) -> Path:
 
 
 def read_box_policy(root: Path, policy_id: str) -> dict:
-    policy = migrations.BOX_POLICY.prepare(read_json(box_policy_path(root)))
+    path = box_policy_path(root)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # The box can replace its record, and a link or a FIFO must not hold up its caller.
+        data = read_owned_file(directory, path.name)
+    except ValueError:
+        raise AgentBoxError("unsafe workspace creation policy; end it with agent-box stop and rerun") from None
+    finally:
+        os.close(directory)
+    if data is None:
+        raise FileNotFoundError(path)
+    policy = migrations.BOX_POLICY.prepare(json.loads(data))
     if policy.get("policy_id") != policy_id:
         raise AgentBoxError("running workspace box has a different creation policy; stop and relaunch")
     return policy

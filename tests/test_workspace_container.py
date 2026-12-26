@@ -1528,6 +1528,15 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 self.assertEqual(runtime.attach_main([]), 0)
                 self.assertFalse(path.exists())
                 self.assertIn("link forwarding is unavailable", warn.call_args.args[0])
+        # The box can also replace the record itself. Opening a FIFO would hold the workspace lock forever.
+        record = runtime.box_policy_path(self.spec.runtime_state.root)
+        for problem, replace in (("fifo", os.mkfifo), ("link", lambda path: path.symlink_to("/dev/zero"))):
+            record.unlink()
+            replace(record)
+            with (self.subTest(problem=problem), mock.patch.object(runtime, "warn") as warn,
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+                self.assertEqual(runtime.attach_main([]), 0)
+                self.assertIn("link forwarding is unavailable", str(warn.call_args_list))
 
     def test_a_lost_launch_race_starts_over_and_reports_a_persistent_one(self):
         """The user would only run the same command again, but a race that never clears must surface."""
