@@ -5535,7 +5535,8 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             warn(f"workspace browser cleanup failed: {error}. Retry agent-box stop")
         incomplete = bool(browser_errors)
         try:
-            links.stop(runtime_state.root.name)
+            if not links.foreign_root():
+                links.stop(runtime_state.root.name)
         except (OSError, ValueError) as exc:
             incomplete = True
             warn(f"host link cleanup failed ({exc}). Retry agent-box stop")

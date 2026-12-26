@@ -205,7 +205,10 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
                 left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
                 keep.update((sessions, private, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)))
         try:
-            links.stop(item.id)
+            if links.foreign_root():
+                keep.add(links.directory(item.id))
+            else:
+                links.stop(item.id)
         except (OSError, ValueError) as exc:
             # Do not detach a busy broker from its socket before it can exit.
             keep.add(links.directory(item.id))

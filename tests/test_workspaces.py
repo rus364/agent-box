@@ -230,6 +230,17 @@ class RemovalTests(WorkspacesTestCase):
         self.assertIn("disk error", err.getvalue())
         self.assertIn(f"agent-box workspaces rm {PODMAN}", err.getvalue())
 
+    def test_removal_leaves_another_users_link_directory_alone_without_reporting_a_failure(self):
+        """In a shared /tmp that directory is neither ours to delete nor a cleanup the user could finish."""
+        entry = links.directory(STATE_ONLY) / "theirs"
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        self.removed.links.side_effect = PermissionError("denied")
+        with (mock.patch.object(links, "foreign_root", return_value=True), contextlib.redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 0)
+        self.assertNotIn("link", err.getvalue())
+        self.assertTrue(entry.exists())
+
     def test_broker_timeout_keeps_its_socket_and_context_discoverable_for_retry(self):
         """The socket may disappear on its own, leaving only the host policy to remove."""
         context = links.context_file(STATE_ONLY)

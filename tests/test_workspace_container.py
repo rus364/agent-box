@@ -1449,7 +1449,8 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with mock.patch.object(runtime.links, "foreign_root", return_value=True):
                 runtime.prepare_container_lifetime_state(self.config, runtime_state=state)
             stop.assert_not_called()
-            with self.assertRaisesRegex(AgentBoxError, "previous link broker.*read only"):
+            with (mock.patch.object(runtime.links, "foreign_root", return_value=False),
+                  self.assertRaisesRegex(AgentBoxError, "previous link broker.*read only")):
                 runtime.prepare_container_lifetime_state(self.config, runtime_state=state)
 
     def test_asking_for_links_in_a_box_without_them_warns_and_joins(self):
