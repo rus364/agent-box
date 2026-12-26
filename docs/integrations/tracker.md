@@ -24,10 +24,10 @@ agent-box tracker setup --project 12               # preview boards and columns
 agent-box tracker setup --project 12 --apply       # save the binding
 ```
 
-If this checkout selects no provider or another one, add it to each command until
-the binding is saved: `agent-box tracker --provider jira projects`. To move a
-bound repository to another provider, list the projects outside any repository,
-then run `agent-box tracker --provider jira setup --project KEY` in it.
+If this checkout selects no provider or another one, name it until the binding is
+saved: `agent-box tracker --provider jira projects`, then the same with `setup`.
+For an organization's GitHub project pass `owner/number` or its URL to `setup`;
+`projects` lists only your own before the repository is bound.
 
 The binding stores the provider, project, `recursive` flag and connection URL in
 `.agent-box.json` (see
