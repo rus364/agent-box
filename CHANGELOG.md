@@ -1,5 +1,22 @@
 # Release notes
 
+## 0.6.6
+
+- **Use Fast with new Codex and Claude models.** You can now save Fast for
+  any built-in model ID. The provider determines availability and cost.
+- **Ask for Fast in chat.** For example, ask for GPT-6.3 Astra with xhigh
+  effort and Fast for reviews. The coordinator keeps that choice for the
+  session until you change it. Switching to standard speed keeps the model
+  and effort.
+- Workflow `--model` and the `--worker`, `--scout`, `--reviewer` and `--sync`
+  launch options accept a speed suffix with or without effort, such as
+  `codex:gpt-6.3-astra:xhigh:fast` or `claude:opus:standard`. Both speeds
+  run managed. Omit speed to inherit it.
+- If a model ID itself ends in `:fast`, `:standard` or `:inherit`, append
+  `:default` to keep that suffix literal, as in `codex@lab:org/model:fast:default`.
+- No configuration reset is needed. Reopen host sessions and use
+  `agent-box stop` before relaunching existing workspace boxes.
+
 ## 0.6.5
 
 - **Work continues when a model fails.** The next model in the list takes over the
