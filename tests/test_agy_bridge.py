@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import agy_bridge, agy_settings, browser, cli, herdr, paths, personal_browser, remote_control
+from agent_box import agy_bridge, agy_settings, atomicio, browser, cli, herdr, paths, personal_browser, remote_control
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -194,6 +194,30 @@ class AgyBridgeTests(unittest.TestCase):
             self.assertTrue(data["editor"])
             self.assertIn(self.isolated, data["mcpServers"])
         self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+
+    def test_a_save_right_after_the_exchange_does_not_block_this_or_later_launches(self):
+        """A file with none of the proposed entries leaves nothing to compare by hand."""
+        self.registry.parent.mkdir()
+        self.registry.write_text("{}")
+        exchange = atomicio._rename_shared_file
+        edits = ['{"editor":true}']
+
+        def save(source, target, **kwargs):
+            exchange(source, target, **kwargs)
+            if edits and Path(target).name == self.registry.name:
+                copy = self.registry.with_suffix(".editor")
+                copy.write_text(edits.pop())
+                copy.replace(self.registry)
+
+        with (mock.patch.object(atomicio, "_rename_shared_file", save), mock.patch("time.sleep"),
+              contextlib.redirect_stderr(io.StringIO()), mock.patch.object(agy_bridge, "_start_observer"),
+              agy_bridge._registration(self.root, {self.isolated: ["fixture"]})):
+            self.assertFalse(edits)
+            data = json.loads(self.registry.read_bytes())
+            self.assertTrue(data["editor"])
+            self.assertIn(self.isolated, data["mcpServers"])
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
 
     def test_editor_winning_exclusive_creation_keeps_its_identical_browser(self):
         """An editor's identical first save must never count as our successful publication."""

@@ -537,7 +537,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertIn("read only", str(warn.call_args_list))
 
     def test_explicit_shared_flags_match_existing_box_or_name_the_conflict(self):
-        """Matching flags are useful for scripts; opposite shared switches require a new box."""
+        """Matching flags are useful for scripts; opposite access switches require a new box."""
         enabled = runtime.Config()
         enabled.credentials.registries.enabled = enabled.credentials.kubernetes.enabled = enabled.credentials.cloud.enabled = True
         enabled.credentials.registries.hosts = ["one"]
@@ -555,6 +555,8 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                      mock.patch.object(runtime.k3s, "api_port", return_value=24443), \
                      mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
                     self.assertIsNotNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: value})))
+                    if name == "links" and not value:
+                        continue  # A box without forwarding is joined with a warning.
                     with self.assertRaisesRegex(AgentBoxError, f"{name}.*agent-box stop"):
                         runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: not value}))
 
@@ -1449,6 +1451,18 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.ensure_workspace_container(self.spec)
         self.assertIn("old broker busy", str(warn.call_args_list))
         self.assertTrue(any(call.args[0][:2] == ["podman", "start"] for call in run.call_args_list))
+
+    def test_asking_for_links_in_a_box_without_them_warns_and_joins(self):
+        """The box may lack forwarding because its directory was unavailable. The same command must still work."""
+        container, _ = self._live_box()
+        options = LaunchOptions(overrides={"links": True})
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "warn") as warn):
+            joined = runtime.existing_workspace_spec(self.workspace, options)
+            config = runtime.launch_config(options, box_policy=joined.creation_config._box_policy)
+        self.assertIn("no host link forwarding", str(warn.call_args_list))
+        self.assertFalse(config.box.links.enabled)
+        self.assertNotIn("links", config._launch)
 
     def _prepare_link_attachment(self):
         links = runtime.links

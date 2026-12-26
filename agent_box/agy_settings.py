@@ -268,10 +268,17 @@ def _published_ownership(path, added, pending, contents, validate=_string_list):
     return None
 
 
-def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True, provider="Antigravity"):
+def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True, provider="Antigravity",
+               present=None):
+    """``present`` holds the entries of a file whose edits can be told apart from an interrupted update."""
     added, pending, original, info = _read_ownership(path, validate, empty, provider=provider)
     if pending is not None:
-        added = _published_ownership(path, added, pending, contents, validate)
+        recorded, added = added, _published_ownership(path, added, pending, contents, validate)
+        if added is None and present is not None:
+            proposed = validate(pending["added"], path, "pending.added")
+            if not any(name in present and name not in recorded for name in proposed):
+                # The saved file has nothing this update could have added.
+                added = recorded
         if added is None:
             raise AgentBoxError(f"Interrupted {provider} update in {path}. Compare ownership with {primary} before retrying.")
         if settle:

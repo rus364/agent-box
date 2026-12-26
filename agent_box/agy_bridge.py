@@ -89,7 +89,8 @@ def _read_registry(path, *, settle):
     if not isinstance(data.get("mcpServers", {}), dict):
         raise ValueError(f"Invalid mcpServers in {path}: expected named objects")
     ownership = agy_settings._ownership(pending_registration(path), path, original,
-                                        validate=_server_definitions, empty={}, settle=settle)
+                                        validate=_server_definitions, empty={}, settle=settle,
+                                        present=data.get("mcpServers", {}))
     return data, original, info, ownership
 
 

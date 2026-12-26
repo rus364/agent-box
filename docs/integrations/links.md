@@ -17,7 +17,8 @@ cannot enable it):
 | `box.links.ssh_destination` | empty | Workstation SSH alias or `user@server` |
 | `box.links.coder_workspace` | empty | Coder workspace, optionally `owner/workspace.agent` |
 
-`--links` and `--no-links` override enabled access when creating a box.
+`--links` and `--no-links` override enabled access when creating a box. Joining a
+box without forwarding with `--links` warns and continues.
 
 The broker belongs to the whole box, so every process in it can use it. Changing
 it needs `agent-box stop`. Detached sessions keep it until the box ends. Browser

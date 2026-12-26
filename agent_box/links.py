@@ -513,12 +513,13 @@ def stop(workspace_id: str) -> None:
         path.unlink(missing_ok=True)
     except (OSError, ValueError):
         pass
+    # The broker rereads this file for every URL. Even one that stays busy opens nothing more.
+    context_file(workspace_id).unlink(missing_ok=True)
     deadline = time.monotonic() + 6
     while path.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     if path.exists():
         raise ValueError("host link broker did not stop; retry after its pending requests finish")
-    context_file(workspace_id).unlink(missing_ok=True)
     process = _children.pop(workspace_id, None)
     if process is not None:
         with suppress(subprocess.TimeoutExpired):

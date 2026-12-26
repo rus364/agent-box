@@ -397,6 +397,26 @@ class LinkPolicyTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "another user"):
                 links.prepare("ws")
 
+    def test_a_broker_that_stays_busy_opens_nothing_for_a_later_box(self):
+        """An extra bind such as /tmp can expose the old socket to a box launched without forwarding."""
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(tmp)),
+              socket.socket(socket.AF_UNIX) as busy):
+            links.prepare("ws")
+            context = {"desktop": True}
+            links.context_file("ws").write_text(json.dumps(context))
+            busy.bind(str(links.endpoint("ws")))
+            busy.listen()
+            with (mock.patch.object(links.time, "monotonic", side_effect=[0, 0, 7]), mock.patch.object(links.time, "sleep"),
+                  mock.patch.object(links, "_receive", side_effect=TimeoutError),
+                  self.assertRaisesRegex(ValueError, "did not stop")):
+                links.stop("ws")
+            broker = links.Broker("box", context, True, links.context_file("ws"))
+            with (mock.patch.object(links.subprocess, "Popen") as opened,
+                  mock.patch.object(links.shutil, "which", return_value="/usr/bin/xdg-open"),
+                  self.assertRaises(FileNotFoundError)):
+                broker.handle({"url": "https://example.invalid"})
+            opened.assert_not_called()
+
     def test_reused_broker_refreshes_remote_hints_without_reenabling_the_server_browser(self):
         """A local/SSH shared box must protect remote sessions even after another local join."""
         with tempfile.TemporaryDirectory() as tmp, \

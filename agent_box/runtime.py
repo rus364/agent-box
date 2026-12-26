@@ -1131,7 +1131,7 @@ def prepare_container_lifetime_state(
         links.prepare(runtime_state.root.name)
     else:
         # The name can be reused before the old broker's liveness check.
-        # This box does not mount the socket, so a busy broker cannot serve it.
+        # A busy one has already lost its settings and serves no link of this box.
         try:
             links.stop(runtime_state.root.name)
         except (OSError, ValueError) as exc:
@@ -1457,6 +1457,8 @@ def launch_config(options=None, *, box_policy=None):
         for key in CREDENTIAL_SNAPSHOTS:
             if key in box_policy.get("missing_snapshots", ()):
                 overrides.pop(key, None)
+        if not config.box.links.enabled:
+            overrides.pop("links", None)
         config.box.browser.off = not browser_enabled
     launch_options.apply(config, overrides)
     config.box.network = requested_network(config.box.network, options)
@@ -3326,6 +3328,10 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             elif value and key in CREDENTIAL_SNAPSHOTS and key in policy.get("missing_snapshots", ()):
                 warn(f"This box has no forwarded {key.removesuffix('-config')} configuration. "
                      f"Check the host configuration, run agent-box stop and relaunch with --{key}")
+                continue
+            elif value and key == "links":
+                warn("This box has no host link forwarding. Open displayed links manually, or run agent-box stop "
+                     "and relaunch with --links")
                 continue
             flag = f"--{key}" if value else f"--no-{key}"
             raise AgentBoxError(f"{flag} conflicts with the running workspace box's shared {key} access; "
