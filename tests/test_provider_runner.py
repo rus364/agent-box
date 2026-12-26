@@ -1313,6 +1313,18 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report("Verdict: PASS\n- <strong>[HIGH]</strong> b:2 — bug", set(), {"HIGH"}, set())
 
+    def test_a_finding_that_shares_a_line_cannot_disappear(self):
+        """The incremental ceiling reads parsed findings, so a HIGH that is overlooked would be waived."""
+        from agent_box import provider_runner as runner
+        for rest in (". - [HIGH] change.py:31 — missing authorization check", " 2. [HIGH] auth.py:31: Missing check",
+                     " 2. [HIGH] Deployment overwrites live settings.",
+                     ". - [HIGH] [change.py:31](https://example.com/change.py) — wrong account",
+                     ". - **Severity: HIGH** change.py:23 — missing check",
+                     ". - [HIGH]\n  change.py:31 — wrong account selected",
+                     "\n- [LOW] **Severity: HIGH** change.py:12 — wrong account selected"):
+            with self.subTest(rest=rest), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + rest)
+
     def test_unbracketed_severity_with_a_location_cannot_hide_a_finding(self):
         """A second finding with a bare severity can change the incremental decision."""
         from agent_box import provider_runner as runner

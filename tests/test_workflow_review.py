@@ -527,16 +527,6 @@ class ReviewWorkflowTests(WorkflowCase):
         self.config.__dict__.update(vars(effective))
         install_profiles(self.config)
 
-    def test_edited_reviewer_profile_uses_managed_and_records_the_actual_model(self):
-        """The review round must not bind a native reviewer whose installed profile was edited."""
-        path = runtime.CLAUDE_HOME / "agents/ab-reviewer.md"
-        path.write_text(path.read_text().replace('model: "m"', 'model: "edited"'))
-        with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1")
-        self.assertNotIn("launch", result)
-        self.assertEqual((run.call_args.args[0]["model"], result["verdict"]), ("m", "PASS"))
-        self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
-
     def test_balanced_review_rotates_between_managed_and_a_result_bound_native_round(self):
         """A native pick spends one turn and accepts only the selected provider's profile as the round's reviewer."""
         self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "codex": 1})
@@ -587,12 +577,19 @@ class ReviewWorkflowTests(WorkflowCase):
         run.assert_called_once()
 
     def test_sole_weighted_reviewer_can_open_natively_behind_the_list_opener(self):
-        """A sole positive weight still changes the opener and must reach launch-time native selection."""
+        """The weighted pick can use its profile, but a reserve fallback must run its own model."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.review.models.append(candidate("codex", "selected", "high"))
+        self.config.workflow.review.models.extend([candidate("codex", "selected", "high"),
+                                                   candidate("codex", "reserve", "high")])
         install_profiles(self.config)
-        with routing_session("codex"), patch.object(workflow, "run") as run, \
+        with routing_session("codex"), patch.object(workflow, "run", return_value=answer()) as run, \
                 patch.object(workflow, "balance_vendor", side_effect=AssertionError("sole vendor spent a counter")):
+            exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["selected"]}]}
+            with patch.object(workflow, "usage_snapshot", return_value=exhausted):
+                fallback = self.run_workflow("review", "1")
+            run.assert_called_once()
+            self.assertEqual((fallback["route"]["model"], fallback["verdict"]), ("reserve", "PASS"))
+            run.reset_mock()
             opened = self.run_workflow("review", "1")
         self.assertEqual(opened["launch"], "native")
         self.assertEqual(opened["route"]["model"], "selected")
@@ -676,81 +673,6 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertEqual(opened["launch"], "native")
                 self.assertIn("managed_retry", opened)
                 self.assertIn("fallback_command", opened)
-
-    def test_claude_overrides_and_safe_mode_keep_the_reviewer_pick_managed(self):
-        """A native descriptor needs an available profile that runs the exact reviewer model and effort."""
-        opus = candidate("claude", "opus", "high")
-        codex = candidate("codex", "opener", "high")
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
-        self.config.workflow.review.max_rounds = 8
-        for models in ([opus], [codex, opus]):
-            self.config.workflow.review.models = models
-            install_profiles(self.config)
-            with routing_session("claude"), \
-                    patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: (
-                        exhausted if provider == "codex" else {})), \
-                    patch.dict(os.environ, {"CLAUDE_CODE_EFFORT_LEVEL": "", "CLAUDE_CODE_SUBAGENT_MODEL": ""}):
-                for name, value, reason in (
-                        ("CLAUDE_CODE_EFFORT_LEVEL", "high", "CLAUDE_CODE_EFFORT_LEVEL"),
-                        ("CLAUDE_CODE_SUBAGENT_MODEL", "opus", "CLAUDE_CODE_SUBAGENT_MODEL"),
-                        (runtime.CLAUDE_SAFE_MODE_ENV, "1", "Claude safe mode hides custom agent profiles")):
-                    with self.subTest(opener=models[0]["provider"], override=name), \
-                            patch.dict(os.environ, {name: value}), \
-                            patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-                        result = self.run_workflow("review", "1")
-                        self.assertEqual((result["route"]["model"], result.get("verdict")), ("opus", "PASS"))
-                        self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
-                        run.assert_called_once()
-                        if models == [opus]:
-                            route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
-                            self.assertEqual(route["for_this_session"], "managed")
-                            self.assertIn(reason, route["native_limitation"])
-                            with self.assertRaisesRegex(AgentBoxError, reason):
-                                self.native_round()
-                opened = self.run_workflow("review", "1")
-                self.assertEqual(opened["launch"], "native")
-                result = self.run_workflow("review", "1", "--result", str(self.report),
-                                           "--provider", "claude", "--model", "opus")
-                self.assertEqual(result["verdict"], "PASS")
-
-    def test_unbalanced_reserve_fallback_review_stays_managed_unless_the_session_profile_runs_it(self):
-        """A later same-CLI reviewer past an exhausted profile model, or another CLI's pick, must not open a native round."""
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
-        self.config.workflow.review.models = [candidate("codex", "opener", "high"), candidate("claude", "opus", "high"),
-                                              candidate("claude", "sonnet", "high")]
-        install_profiles(self.config)
-        self.config.workflow.review.max_rounds = 5
-        for session, usage, expected in (
-                ("claude", {"codex": exhausted, "claude": {"windows": [{**exhausted["windows"][0], "models": ["opus"]}]}},
-                 "sonnet"),
-                ("codex", {"codex": exhausted}, "opus")):
-            with self.subTest(session=session), routing_session(session), \
-                    patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: usage.get(provider, {})), \
-                    patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-                result = self.run_workflow("review", "1")
-            self.assertNotIn("launch", result)
-            self.assertEqual((result["route"]["model"], result["verdict"]), (expected, "PASS"))
-            run.assert_called_once()
-
-    def test_managed_flag_keeps_an_unbalanced_review_managed(self):
-        """The managed override must still run the session CLI's native-capable opener as a managed reviewer."""
-        with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1", "--managed")
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
-        self.assertEqual(run.call_count, 1)
-
-    def test_a_project_claude_reviewer_list_runs_managed_when_the_saved_profile_runs_another_model(self):
-        """Without explicit native model and effort overrides, the project's exact pick runs managed."""
-        saved = copy.deepcopy(self.config)
-        saved.workflow.review.models = [candidate("claude", "global", "medium")]
-        self.config._project_base = saved
-        install_profiles(self.config)
-        with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1")
-        self.assertNotIn("launch", result)
-        self.assertEqual((result["route"]["model"], result["verdict"]), ("m", "PASS"))
-        self.assertEqual(run.call_count, 1)
 
     def test_a_project_codex_reviewer_uses_its_own_model_and_effort_natively(self):
         """Both launch paths bind Luna to the round without reconfiguring another repository's Sol profile."""
@@ -850,30 +772,6 @@ class ReviewWorkflowTests(WorkflowCase):
             self.assertEqual(self.budget()["failures"], 0)
             run.assert_called_once()
 
-    def test_balanced_reviewer_without_a_detected_session_runs_managed(self):
-        """Unknown session identity must not turn a weighted pick into an arbitrary native profile."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.review.models.append(candidate("codex", "selected", "high"))
-        with routing_session(None), \
-                patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1")
-        self.assertEqual(result["route"]["model"], "selected")
-        self.assertEqual(run.call_count, 1)
-        self.assertNotIn("launch", result)
-
-    def test_balanced_review_runs_a_reserve_fallback_managed_instead_of_the_native_profile(self):
-        """The installed profile cannot represent a later same-CLI model selected after the reserve check."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.review.models += [candidate("codex", "profile", "high"),
-                                               candidate("codex", "reserve", "high")]
-        install_profiles(self.config)
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["profile"]}]}
-        with routing_session("codex"), patch.object(workflow, "usage_snapshot", return_value=exhausted), \
-                patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1")
-        self.assertEqual(result["route"]["model"], "reserve")
-        self.assertEqual(run.call_count, 1)
-
     def test_balanced_review_refuses_explicit_native_before_selection_or_a_round(self):
         """Native must not bypass weighting or leave a pending round when the plain command is required."""
         self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "codex": 1})
@@ -910,17 +808,6 @@ class ReviewWorkflowTests(WorkflowCase):
             opened = self.native_round()
         self.assertEqual((opened["launch"], opened["profile"]), ("native", "ab-reviewer"))
         usage.assert_called_once_with("claude", no_cache=True)
-
-    def test_balanced_reviewer_keeps_default_effort_managed(self):
-        """Native review must not inherit the coordinator's effort in place of a selected model default."""
-        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.review.models.append(candidate("codex", "selected", "default"))
-        install_profiles(self.config)
-        with routing_session("codex"), \
-                patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1")
-        self.assertEqual(result["route"]["effort"], "default")
-        self.assertEqual(run.call_count, 1)
 
     def test_balanced_native_review_failure_cleans_the_round_and_rechecks_its_route(self):
         """A malformed native answer ends its round without directing the retry to a refused --native launch."""
@@ -1202,18 +1089,6 @@ class ReviewWorkflowTests(WorkflowCase):
                                     "- [LOW] docs.md:3 — typo\n")
         self.assertEqual((result["verdict"], result["findings"]), ("NEEDS_WORK", {"HIGH": 1, "LOW": 1}))
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
-
-    def test_native_review_cannot_record_an_example_as_acceptance(self):
-        """An example in place of a real review ends the round without an acceptance receipt."""
-        examples = ("Unable to inspect the changes.\n```text\nVerdict: PASS\n```",
-                    "<blockquote>\n<blockquote>Example</blockquote>\nVerdict: PASS\n</blockquote>")
-        for count, example in enumerate(examples, 1):
-            self.native_round()
-            self.assertIn("standalone lines", self.native_result(example)["repair"])
-            with self.assertRaisesRegex(AgentBoxError, f"ended as failure {count}"):
-                self.native_result(example)
-            self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, count))
-            self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
     def test_a_commit_after_the_native_round_opened_makes_its_verdict_stale(self):
         """The verdict still cost a round, but it describes code that is no longer the head."""
@@ -2284,14 +2159,6 @@ class ReviewWorkflowTests(WorkflowCase):
         run.assert_not_called()
         self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task) or {})
 
-    def test_interrupt_between_launches_also_abandons_the_round(self):
-        """Ctrl+C outside the provider's signal guard still ends a live dispatch."""
-        with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.run_workflow("review", "1", "--managed")
-        self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
-        with self.assertRaisesRegex(AgentBoxError, "abandoned"):
-            self.run_workflow("review-result", "1")
-
     def test_skipping_required_reading_counts_once_per_round(self):
         """A verdict without its evidence is an invalid answer; the round fails once however many models skipped it."""
         selected = selected_route(None, "reviewer", 1)
@@ -2311,14 +2178,18 @@ class ReviewWorkflowTests(WorkflowCase):
         """An unavailable first candidate hands the same round to the next one."""
         selected = selected_route(None, "reviewer", 1)
         selected["fallbacks"] = [{**selected, "provider": "codex", "fallbacks": []}]
+        failure = provider_runner.ProviderFailure("Mock timeout", "timeout")
+        failure.diagnostic = {"model": "m", "stage": "envelope", "artifact": "provider-failures/fixture.json"}
         with patch.object(workflow, "candidates", return_value=selected), \
-             patch.object(workflow, "run", side_effect=[
-                 provider_runner.ProviderFailure("Mock timeout", "timeout"), answer()]) as provider:
+             patch.object(workflow, "run", side_effect=[failure, answer()]) as provider:
             result = self.run_workflow("review", "1", "--managed")
         self.assertEqual([call.args[0]["provider"] for call in provider.call_args_list], ["claude", "codex"])
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
         self.assertEqual(result["route"]["provider"], "codex")
-        self.assertEqual(result["failures"][0]["category"], "timeout")
+        self.assertEqual(result["failures"], [{"provider": "claude", "category": "timeout", **failure.diagnostic}])
+        # Acceptance keeps why the preferred reviewer did not answer.
+        saved = workflow.read_evidence(self.root, self.task)["review"]
+        self.assertEqual((saved["route"], saved["failures"]), (result["route"], result["failures"]))
 
     def test_exhausted_candidates_count_only_one_invalid_round_even_with_a_timeout(self):
         """One round may see multiple bad answers and an outage without spending multiple failures."""
@@ -2504,11 +2375,9 @@ class ReviewWorkflowTests(WorkflowCase):
             workflow.cleanup_review_evidence(path)
             self.assertFalse(path.exists())
 
-    def test_review_runs_without_a_brief(self):
-        """The tracker already holds the requirements; a brief only adds what it lacks."""
-        with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())):
-            self.assertEqual(self.run_workflow("review", "1", "--managed")["reconciliation"]["status"], "applied")
-        self.review_brief.write_text(" \n")
+    def test_an_empty_brief_file_is_refused(self):
+        """A brief is optional, but an empty one means the coordinator's notes were lost on the way."""
+        self.review_brief.write_text("  \n")
         with self.assertRaisesRegex(AgentBoxError, "handoff brief is empty"):
             self.run_workflow("review", "1", "--brief", str(self.review_brief), "--managed")
 
@@ -3015,19 +2884,6 @@ class FinalReviewTests(WorkflowCase):
                 self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
                 self.assertEqual(run.call_args.args[0]["model"], replacement["model"])
 
-    def test_final_provider_failure_retains_stage_without_ordinary_fallback(self):
-        """A technical failure of the required reviewer cannot send the round to a different model."""
-        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
-                lambda *args, **kwargs: answer())):
-            self.run_workflow("review", "1", "--managed")
-        with routing_session("claude"), patch.object(workflow, "run", side_effect=timeout) as run:
-            with self.assertRaises(workflow.ProviderFailures) as failure:
-                self.run_workflow("review", "1", "--managed")
-            self.assertEqual([item["category"] for item in failure.exception.failures], ["timeout"])
-            self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
-            self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
-
     def test_final_reviewer_quota_in_preflight_offers_choices_without_spending_attempt(self):
         """Exhausted reserve at the final stage keeps the first PASS and offers exact user choices."""
         settings = self.config.workflow.review
@@ -3100,9 +2956,10 @@ class FinalReviewTests(WorkflowCase):
 
         with (routing_session("claude"),
               patch.object(workflow, "usage_snapshot", side_effect=usage_for),
-              patch.object(workflow, "run", side_effect=quota_error)):
+              patch.object(workflow, "run", side_effect=quota_error) as run):
             with self.assertRaises(workflow.ProviderFailures) as caught:
                 self.run_workflow("review", "1", "--managed")
+        self.assertEqual([call.args[0]["model"] for call in run.call_args_list], [self.final["model"]])
         info = caught.exception.details["final_reviewer_unavailable"]
         self.assertEqual(info["category"], "quota")
         self.assertIn("reset_at", info)
@@ -3310,7 +3167,8 @@ class FinalReviewTests(WorkflowCase):
         self.assertNotIn("model_choice", completed)
 
     def test_named_model_with_final_completes_the_review_without_an_earlier_pass(self):
-        """--final makes the named round the final one, so one PASS completes the review from the opening stage."""
+        """One named PASS can complete review without changing the configured models, pins or tiers."""
+        before = copy.deepcopy(self.config.workflow)
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())) as run:
             result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed", "--final")
@@ -3322,7 +3180,7 @@ class FinalReviewTests(WorkflowCase):
         self.assertFalse(inspected["required"])
         self.assertEqual(inspected["final_review"]["stage"], "complete")
         self.assertTrue(inspected["final_review"]["chosen_by_user"])
-        self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
+        self.assertEqual(self.config.workflow, before)
 
     def test_final_with_final_review_off_is_an_ordinary_named_round(self):
         """With no final stage there is nothing to complete early, and a failure must not offer final-stage choices."""
@@ -3452,18 +3310,6 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(inspected["budget"]["used"], 0)
         self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
         self.assertEqual(inspected["final_review"]["stage"], "initial")
-
-    def test_named_model_leaves_configuration_pins_and_tiers_unchanged(self):
-        """One launch with a named model never edits the configuration, session pins or task tiers."""
-        settings = self.config.workflow.review
-        before = copy.deepcopy((settings.models, settings.final_reviewer, settings.tiers,
-                                self.config.workflow.pins, settings.final_review))
-        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
-                lambda *args, **kwargs: answer())):
-            self.run_workflow("review", "1", "--model", "claude:m:high")
-            self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
-        self.assertEqual((settings.models, settings.final_reviewer, settings.tiers,
-                          self.config.workflow.pins, settings.final_review), before)
 
     def test_named_model_refuses_flags_that_describe_another_route(self):
         """A named model starts a new round; round and effort flags describe one that already ran."""

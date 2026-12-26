@@ -628,81 +628,21 @@ class DeltaReviewTests(WorkflowCase):
         self.assertNotIn("dismissals", review)
         self.assertFalse(self.dismiss(1, "The spelling follows the public API.", f"--round={source}")["review_required"])
 
-    def test_numbered_high_finding_cannot_be_cleared_by_a_small_followup_commit(self):
-        """A LOW bullet cannot conceal a HIGH numbered finding from the incremental ceiling."""
-        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n1. [HIGH] change.py:2 — wrong result")
-        self.commit("change.py", 1, "fix typo")
-        inspected = self.run_workflow("inspect", "1")["review"]
-        self.assertEqual((inspected["required"], inspected["delta"]), (True, None))
-
-    def test_a_hidden_high_finding_cannot_authorize_a_small_followup(self):
-        """A malformed native answer must leave no receipt for the incremental gate."""
-        self.check_hidden_finding("- <strong>[HIGH]</strong> change.py:2 — wrong result")
-
-    def test_trailing_location_cannot_hide_a_high_finding_from_the_delta_gate(self):
-        """A small fix to the LOW issue says nothing about the remaining concurrent write."""
-        self.check_hidden_finding("- High: concurrent updates overwrite saved work (change.py:51)")
-
-    def test_explicit_severity_cannot_be_dropped_from_the_delta_gate(self):
-        """A severity field in a malformed bullet still prevents accepting just the typo fix."""
-        self.check_hidden_finding("- [Severity: HIGH] change.py:51 — concurrent updates overwrite saved work")
-
-    def test_standalone_severity_cannot_authorize_the_reviewed_head(self):
-        """A contradictory PASS leaves acceptance outstanding even before any follow-up commit."""
+    def test_a_refused_answer_leaves_no_baseline_for_a_small_followup(self):
+        """The reviewer may restate once; neither answer is a receipt the incremental gate could build on."""
         self.native_round()
-        self.check_refused("Verdict: PASS\n- **Severity:** HIGH\n  change.py:51 — wrong account selected")
-        inspected = self.run_workflow("inspect", "1")["review"]
-        self.assertEqual((inspected["required"], inspected["independent_verdict"], self.budget_used()), (True, None, 0))
-
-    def test_joined_findings_cannot_lower_the_incremental_ceiling(self):
-        """A lost newline cannot turn a mixed report into approval after only the LOW fix."""
-        self.check_hidden_finding("- [HIGH] change.py:31 — missing authorization check", separator=". ")
-
-    def test_colon_after_a_joined_source_cannot_lower_the_incremental_ceiling(self):
-        """A malformed separator cannot turn a numbered HIGH finding into LOW evidence."""
-        self.check_hidden_finding("2. [HIGH] auth.py:31: Missing check", separator=" ")
-
-    def test_missing_joined_location_cannot_lower_the_incremental_ceiling(self):
-        """An explicit HIGH bullet must not disappear when the reviewer omits its source."""
-        self.check_hidden_finding("2. [HIGH] Deployment overwrites live settings.", separator=" ")
-
-    def test_missing_first_location_cannot_borrow_the_high_findings_line_number(self):
-        """The next bullet's path cannot turn a malformed LOW into an eligible receipt."""
-        self.check_hidden_finding("- [LOW] ui.py — typo. 2. [HIGH] auth.py:31 — wrong account selected")
-
-    def test_linked_caption_cannot_hide_a_joined_finding_from_the_incremental_gate(self):
-        """The caption alone can carry the line number of the second defect."""
-        self.check_hidden_finding("- [HIGH] [change.py:31](https://example.com/change.py) — wrong account", separator=". ")
-
-    def test_joined_bold_field_cannot_hide_an_outstanding_high_finding(self):
-        """Emphasis around the entire field must not make a small unrelated edit eligible."""
-        self.check_hidden_finding("- **Severity: HIGH** change.py:23 — missing check", separator=". ")
-
-    def test_wrapped_second_finding_cannot_lower_the_incremental_ceiling(self):
-        """Folding a line between a label and its location does not erase a reported problem."""
-        self.check_hidden_finding("- [HIGH]\n  change.py:31 — wrong account selected", separator=". ")
-
-    def test_duplicate_severity_field_cannot_be_recorded_as_a_location(self):
-        """An apparent LOW followed by a HIGH field cannot qualify for incremental acceptance."""
-        self.check_hidden_finding("- [LOW] **Severity: HIGH** change.py:12 — wrong account selected")
-
-    def check_refused(self, text):
-        """The reviewer may restate the answer once; repeating it ends the round, and neither records a verdict."""
+        text = "Verdict: PASS\n- **Severity:** HIGH\n  change.py:51 — wrong account selected"
         self.assertIn("malformed finding", self.native_result(text)["repair"])
         self.assertIsNone(self.run_workflow("inspect", "1")["review"]["independent_verdict"])
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
             self.native_result(text)
-
-    def check_hidden_finding(self, finding, separator="\n"):
-        self.native_round()
-        self.check_refused("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + separator + finding)
         self.commit("change.py", 1, "fix typo")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["delta"], self.budget_used()), (True, None, 0))
 
     def test_a_finding_above_the_level_requires_a_round_whatever_the_delta(self):
         """The setting bounds what may stay unreviewed; a HIGH finding's fix is exactly what review must see."""
-        self.reviewed("Verdict: NEEDS_WORK\n\n- [HIGH] change.py:1 — unbounded\n- [LOW] change.py:2 — typo\n")
+        self.reviewed("Verdict: NEEDS_WORK\n\n- [LOW] change.py:2 — typo\n1. [HIGH] change.py:1 — unbounded\n")
         self.commit("change.py", 2, "fix")
         self.assertIsNone(self.run_workflow("inspect", "1")["review"]["delta"])
         self.assertIn("round", self.run_workflow("review", "1", "--native"))

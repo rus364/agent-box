@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from .atomicio import atomic_write_file
 from .errors import AgentBoxError
 from .paths import MANAGED_WORKTREES
-from .repo_binding import git_dir, repository_root
+from .repo_binding import common_git_dir, git_dir, repository_root
 
 REMOTE_QUERY_TIMEOUT = 15
 _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": "no"}
@@ -964,7 +964,7 @@ def branch_occupant(root, branch, main, worktrees):
     attached, _ = task_worktree(branch, main, worktrees)
     detached = {path.resolve() for path, name in worktrees.items() if name is None}
     if detached:
-        common = git_dir(root, common=True)
+        common = common_git_dir(root)
         for path, metadata in [(main, common), *_linked_worktree_gitdirs(common)]:
             if path not in detached:
                 continue
@@ -1043,7 +1043,7 @@ def recover_missing_worktree(root, path, branch, *, session_container=False):
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=root).returncode != 1:
         raise AgentBoxError(f"Cannot verify the surviving branch {branch} at {path}")
     # Git may suffix the administrative name. Match its back-pointer to the missing checkout.
-    metadata = [entry for registered, entry in _linked_worktree_gitdirs(git_dir(root, common=True))
+    metadata = [entry for registered, entry in _linked_worktree_gitdirs(common_git_dir(root))
                 if registered == path]
     if len(metadata) != 1:
         raise AgentBoxError(f"Cannot verify the retained Git index for {path}; inspect Git before retrying")
@@ -1085,7 +1085,8 @@ def verify_task_worktree(root, path, branch, *, managed=True):
     marker = path / ".git"
     valid_marker = marker.is_file() or (not managed and marker.is_dir())
     if (path.resolve() != path or marker.is_symlink() or not valid_marker
-            or repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True)
+            or repository_root(path, require_inside=True) != path
+            or path != root and git_dir(path, common=True) != common_git_dir(root)
             or current_branch(path) != branch):
         ownership = "managed " if managed else ""
         raise AgentBoxError(f"Cannot verify {ownership}worktree at {path} for {branch}; inspect Git worktree state")
@@ -1449,7 +1450,7 @@ def require_worktree_access(path):
 def fast_forward_worktree(root, path, branch, head, old, *, allow_dirty=False):
     """Fast-forward in place, or report dirtiness to a caller that can publish separately."""
     try:
-        if repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True):
+        if repository_root(path, require_inside=True) != path or git_dir(path, common=True) != common_git_dir(root):
             raise AgentBoxError("The registered checkout no longer belongs to this repository")
         if operation := worktree_operation(path):
             raise busy_worktree(path, operation)

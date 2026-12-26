@@ -11,36 +11,16 @@ def _locality(local: bool):
 class ContainerUrlTests(unittest.TestCase):
     """Which addresses get rewritten, and which are left exactly alone."""
 
-    def test_loopback_ip_becomes_the_container_host_alias(self):
-        self.assertEqual(
-            runtime.container_tracker_url("http://127.0.0.1:3456"),
-            "http://host.containers.internal:3456")
-
-    def test_localhost_becomes_the_container_host_alias(self):
-        self.assertEqual(
-            runtime.container_tracker_url("http://localhost:3456"),
-            "http://host.containers.internal:3456")
-
-    def test_ipv6_loopback_becomes_the_container_host_alias(self):
-        self.assertEqual(
-            runtime.container_tracker_url("http://[::1]:3456"),
-            "http://host.containers.internal:3456")
-
-    def test_scheme_port_and_path_survive_the_rewrite(self):
-        self.assertEqual(
-            runtime.container_tracker_url("https://127.0.0.1:8443/vikunja/api"),
-            "https://host.containers.internal:8443/vikunja/api")
-
-    def test_an_absent_port_stays_absent(self):
-        self.assertEqual(
-            runtime.container_tracker_url("http://localhost"),
-            "http://host.containers.internal")
-
-    def test_a_host_local_ip_literal_is_rewritten(self):
-        with _locality(True):
-            self.assertEqual(
-                runtime.container_tracker_url("http://192.168.1.203:3456"),
-                "http://host.containers.internal:3456")
+    def test_loopback_and_host_addresses_become_the_container_host_alias(self):
+        """The box reaches the host by its alias; scheme, port and path survive."""
+        for url, local, rewritten in (
+                ("http://127.0.0.1:3456", False, "http://host.containers.internal:3456"),
+                ("http://[::1]:3456", False, "http://host.containers.internal:3456"),
+                ("http://localhost", False, "http://host.containers.internal"),
+                ("https://127.0.0.1:8443/vikunja/api", False, "https://host.containers.internal:8443/vikunja/api"),
+                ("http://192.168.1.203:3456", True, "http://host.containers.internal:3456")):
+            with self.subTest(url=url), _locality(local):
+                self.assertEqual(runtime.container_tracker_url(url), rewritten)
 
     def test_a_dns_name_keeps_its_url_even_when_it_is_this_machine(self):
         """TLS and virtual-host routing depend on the name surviving."""
@@ -49,40 +29,28 @@ class ContainerUrlTests(unittest.TestCase):
                 runtime.container_tracker_url("https://pm.example.org/api"),
                 "https://pm.example.org/api")
 
-    def test_a_remote_server_is_returned_unchanged(self):
+    def test_remote_malformed_and_empty_addresses_are_not_rewritten(self):
+        """Guessing another destination would send the account's token somewhere else."""
         with _locality(False):
-            for url in ("https://tasks.example.com", "http://10.1.2.3:3456"):
+            for url, kept in (("https://tasks.example.com",) * 2, ("http://10.1.2.3:3456",) * 2,
+                              ("http://127.0.0.1:not-a-port",) * 2, ("   ", "")):
                 with self.subTest(url=url):
-                    self.assertEqual(runtime.container_tracker_url(url), url)
+                    self.assertEqual(runtime.container_tracker_url(url), kept)
 
-    def test_a_malformed_authority_is_handed_through(self):
-        self.assertEqual(
-            runtime.container_tracker_url("http://127.0.0.1:not-a-port"),
-            "http://127.0.0.1:not-a-port")
-
-    def test_an_empty_url_stays_empty(self):
-        self.assertEqual(runtime.container_tracker_url("   "), "")
 
 class HostAliasTests(unittest.TestCase):
-    def test_a_host_local_dns_name_is_mapped(self):
-        with _locality(True):
-            self.assertEqual(
-                runtime.tracker_host_alias("http://pm.example.org:3456"), "pm.example.org")
-
-    def test_a_remote_dns_name_is_not_mapped(self):
-        with _locality(False):
-            self.assertEqual(runtime.tracker_host_alias("https://tasks.example.com"), "")
-
-    def test_addresses_and_loopback_names_are_not_mapped(self):
-        """Those are the rewrite's job, not the host mapping's."""
-        with _locality(True):
-            for url in ("http://127.0.0.1:3456", "http://localhost", "http://[::1]:3456"):
-                with self.subTest(url=url):
-                    self.assertEqual(runtime.tracker_host_alias(url), "")
-
-    def test_unusable_input_maps_nothing(self):
-        self.assertEqual(runtime.tracker_host_alias("   "), "")
-        self.assertEqual(runtime.tracker_host_alias("http://pm.example.org:not-a-port"), "")
+    def test_only_a_host_local_dns_name_is_mapped(self):
+        """Addresses and loopback names are the rewrite's job, not the host mapping's."""
+        for url, local, alias in (
+                ("http://pm.example.org:3456", True, "pm.example.org"),
+                ("https://tasks.example.com", False, ""),
+                ("http://127.0.0.1:3456", True, ""),
+                ("http://localhost", True, ""),
+                ("http://[::1]:3456", True, ""),
+                ("   ", True, ""),
+                ("http://pm.example.org:not-a-port", True, "")):
+            with self.subTest(url=url), _locality(local):
+                self.assertEqual(runtime.tracker_host_alias(url), alias)
 
 
 class TrackerExposureTests(unittest.TestCase):

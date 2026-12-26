@@ -2,13 +2,16 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 
-from agent_box import atomicio, workflow_state
+from agent_box import atomicio, repo_binding, workflow_state
 from agent_box.errors import AgentBoxError
 
 
@@ -116,3 +119,66 @@ for _ in range(int(sys.argv[1])):
         self.assertEqual((launches.count("claude"), launches.count("codex")), (60, 20))
         self.assertEqual(json.loads(self.path.read_text())["keys"]["worker:none"]["credits"],
                          {"claude": 0, "codex": 0})
+
+
+class OneCommandTests(unittest.TestCase):
+    def test_the_repository_of_a_checkout_is_asked_once_and_forgotten_after_the_command(self):
+        """A later command may find another repository at the same path; its records must not follow the old one."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "checkout"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            child = root / "child"
+            child.mkdir()
+            with chdir(child), repo_binding.one_command():
+                with patch.object(subprocess, "run", side_effect=FileNotFoundError):
+                    self.assertEqual(repo_binding.repository_root(fallback=True), child)
+                with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+                    first = workflow_state.repository_family_key(root)
+                    self.assertEqual(repo_binding.repository_root(fallback=True), root)
+                    with repo_binding.one_command():
+                        self.assertEqual(workflow_state.repository_family_key(root), first)
+                        self.assertEqual(repo_binding.command_root(), root)
+                self.assertEqual(git.call_count, 2)
+                subprocess.run(["git", "init", "-q", child], check=True)
+                self.assertEqual(repo_binding.repository_root(child), child)
+                self.assertEqual(repo_binding.repository_root(environ=os.environ), child)
+            with chdir(child):
+                self.assertEqual(repo_binding.repository_root(), child)
+            shutil.rmtree(root)
+            moved = Path(directory) / "moved.git"
+            subprocess.run(["git", "init", "-q", f"--separate-git-dir={moved}", root], check=True)
+            with repo_binding.one_command():
+                self.assertNotEqual(workflow_state.repository_family_key(root), first)
+
+    def test_tracker_and_workflow_discover_the_invoking_checkout_once_per_command(self):
+        """Host session checks, binding, settings and GitHub need the same checkout as workflow records."""
+        from agent_box import cli, git_workflow, runtime
+        from agent_box.tracker import github_api
+        from github_fixtures import FakeGitHub, issue
+        from workflow_fixtures import repository
+
+        client = FakeGitHub([issue(7, status="Ready")])
+        binding = repo_binding.Binding("github", client.url, "octo/2")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        snapshot = Path(directory) / "runtime.json"
+        snapshot.write_text(json.dumps({
+            "container": False,
+            "tracker": {"enabled": True, "connections": {"github": {"token": "fake"}}},
+            "workflow": {"enabled": True, "merge_mode": "local"},
+        }))
+        with (chdir(repository(directory)), patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(snapshot)),
+              patch.object(runtime, "inside_box", return_value=False),
+              patch.object(repo_binding.Binding, "session", return_value=binding),
+              patch.object(github_api, "GitHubClient", return_value=client),
+              patch.object(git_workflow, "effective_push_url", return_value="https://github.com/octo/app.git")):
+            for args, common in ((["tracker", "status"], 0), (["workflow", "inspect", "7"], 1)):
+                with (self.subTest(args=args), patch.object(sys, "argv", ["agent-box", *args]),
+                      redirect_stdout(StringIO()) as output,
+                      patch.object(subprocess, "Popen", wraps=subprocess.Popen) as processes):
+                    with self.assertRaises(SystemExit) as exited:
+                        cli.main()
+                    self.assertEqual(exited.exception.code, 0, output.getvalue())
+                    probes = [call.args[0] for call in processes.call_args_list
+                              if call.args[0][:2] == ["git", "rev-parse"]]
+                    self.assertEqual(sum("--show-toplevel" in probe for probe in probes), 1)
+                    self.assertEqual(sum("--git-common-dir" in probe for probe in probes), common)

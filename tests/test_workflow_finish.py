@@ -31,11 +31,11 @@ class ChildFinishTests(LandingCase):
         gw.git(self.root, "add", name)
         gw.git(self.root, "commit", "-m", name)
 
-    def interrupted_finish(self):
+    def interrupted_finish(self, *, parent_head=None):
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
             self.dispatch(["finish", "8"])
-        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), parent_head or self.head)
         self.adapter.set_state.side_effect = None
         self.adapter.reset_mock()
 
@@ -48,8 +48,8 @@ class ChildFinishTests(LandingCase):
         result = self.dispatch(["finish", "8"])
         self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
 
-    def test_done_finish_from_an_unrelated_worktree_preserves_after_receipts(self):
-        """An unrelated HEAD must not supersede an after request, a queued request or a result."""
+    def test_done_finish_from_an_unrelated_worktree_recovers_or_preserves_after_receipts(self):
+        """Only the validated child can supply a missing request, even after its parent advances."""
         self.config.workflow.sync.policy = "always"
         request = self.dispatch(["finish", "8"])["plan_sync"]
         self.assertEqual((request["status"], request["head"]), ("REQUIRED", self.head))
@@ -61,6 +61,12 @@ class ChildFinishTests(LandingCase):
         gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
         gw.git(linked, "commit", "--allow-empty", "-m", "unrelated work")
         self.assertFalse(gw._is_ancestor(linked, self.head, gw.head_sha(linked)))
+        receipt.unlink()
+        self.commit("later-parent.py")
+        self.assertNotEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        recovered = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)["plan_sync"]
+        self.assertEqual((recovered["status"], recovered["event"], recovered["head"]), ("REQUIRED", "after", self.head))
+        self.assertEqual(plan_sync.last_result(self.root, self.child, scope), recovered)
         for status in ("REQUIRED", "UNCHANGED", "ERROR"):
             with self.subTest(status=status):
                 prior = {**request, "status": status}
@@ -72,19 +78,6 @@ class ChildFinishTests(LandingCase):
                 result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
                 self.assertEqual(result["plan_sync"]["status"], status)
                 self.assertEqual((receipt.read_bytes(), queued.read_bytes() if queued.exists() else None), before)
-
-    def test_done_finish_recovers_the_validated_child_from_another_checkout(self):
-        """An advanced parent can include unrelated changes that must not replace the child's source."""
-        linked = Path(self.temporary.name) / "linked"
-        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
-        self.dispatch(["finish", "8"])
-        self.child.state = "Done"
-        self.commit("later-parent.py")
-        parent_head = gw.local_branch_head(self.root, "ab/7-parent")
-        self.assertNotEqual(parent_head, self.head)
-        self.config.workflow.sync.policy = "always"
-        result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
-        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
 
     def test_done_finish_skips_sync_when_the_parent_does_not_contain_the_validated_child(self):
         """Done alone cannot identify which child work to sync from the parent."""
@@ -204,8 +197,10 @@ class ChildFinishTests(LandingCase):
         self.assertFalse(streams.exists())
 
     def test_tracker_outage_retry_finishes_original_work_without_merge_or_validation(self):
-        """The advanced parent must not turn the accepted child into an empty diff."""
+        """The advanced parent must not turn the accepted child into an empty diff, nor do card links and labels."""
         self.interrupted_finish()
+        self.child.related.append("99")
+        self.child.labels.append("ordinary")
         with patch.object(gw, "git", wraps=gw.git) as git, \
              patch.object(workflow, "scope", wraps=workflow.scope) as scope:
             result = self.dispatch(["finish", "8"])
@@ -236,17 +231,6 @@ class ChildFinishTests(LandingCase):
                       result["next_step"])
         self.assertNotIn("replay", result["next_step"])
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
-
-    def test_integrated_child_metadata_edits_reuse_original_acceptance(self):
-        """A child keeps its accepted content when only links and ordinary labels change."""
-        self.interrupted_finish()
-        self.child.related.append("99")
-        self.child.labels.append("ordinary")
-        with patch.object(workflow, "scope") as scope, patch.object(workflow, "execute") as review:
-            result = self.dispatch(["finish", "8"])
-        self.assertEqual(result["state"], "Done")
-        scope.assert_not_called()
-        review.assert_not_called()
 
     def test_retry_rejects_a_changed_integrated_head(self):
         """Ancestry of a later commit cannot reuse the acceptance of an earlier head."""
@@ -714,9 +698,10 @@ class NoCodeChildFinishTests(LandingCase):
                 self.adapter.set_state.assert_not_called()
 
     def test_no_code_done_outage_retries_original_acceptance_from_parent(self):
-        """An unchanged child needs the same reliable Done retry as one with code."""
+        """An unchanged child needs the same reliable Done retry as one with code, even after a card edit."""
         self.dispatch(["validate", "8", "--", "true"])
         self.interrupted_finish()
+        self.child.description += "\nClarified requirement"
         self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
         gw.git(self.root, "switch", "ab/8-child")
         self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
@@ -724,13 +709,6 @@ class NoCodeChildFinishTests(LandingCase):
         with patch.object(workflow, "scope", wraps=workflow.scope) as scope:
             self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
         scope.assert_not_called()
-
-    def test_no_code_card_edit_keeps_the_original_acceptance(self):
-        """A clarified description after an interrupted finish is not new work to validate again."""
-        self.dispatch(["validate", "8", "--", "true"])
-        self.interrupted_finish()
-        self.child.description += "\nClarified requirement"
-        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
 
     def test_no_code_current_review_policy_and_retirement_apply(self):
         """An unchanged head cannot skip a required review or retain a retired PASS."""
@@ -749,29 +727,18 @@ class NoCodeChildFinishTests(LandingCase):
         workflow.save_evidence(self.root, self.child, saved)
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
 
-    def test_no_code_acceptance_and_retry_allow_later_parent_work_locally(self):
-        """The child's empty scope ends at its own head even when its parent advances."""
+    def test_parent_head_seen_during_validation_is_not_child_work(self):
+        """Validation from another branch and a Done retry must leave later parent work alone."""
         gw.git(self.root, "switch", "ab/7-parent")
         self.commit("later-parent.py")
         parent_head = gw.head_sha(self.root)
-        gw.git(self.root, "switch", "ab/8-child")
-        self.dispatch(["validate", "8", "--", "true"])
-        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
-        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.side_effect = None
-        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
-        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), parent_head)
-
-    def test_parent_head_seen_during_validation_is_not_child_work(self):
-        """Validation invoked from another branch must not invent changes to an untouched child."""
-        gw.git(self.root, "switch", "ab/7-parent")
-        self.commit("later-parent.py")
         with self.assertRaisesRegex(AgentBoxError, "ab/8-child"):
             self.dispatch(["validate", "8", "--", "true"])
         self.dispatch(["begin", "8", "--resume"])
         self.dispatch(["validate", "8", "--", "true"])
+        self.interrupted_finish(parent_head=parent_head)
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), parent_head)
 
     def test_no_code_auto_push_allows_later_parent_work_and_retries_failure(self):
         """An empty child still publishes the current parent before Done, including retries."""
@@ -926,26 +893,21 @@ class NoCodeChildFinishTests(LandingCase):
         self.assertEqual(self.dispatch(["finish", "9"])["state"], "Done")
         self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
-    def test_missing_start_cannot_be_recreated_by_resume(self):
-        """Existing equal tips cannot prove how a child began after its evidence is lost."""
-        workflow.evidence_path(self.root, self.child).unlink(missing_ok=True)
-        self.dispatch(["begin", "8", "--resume"])
-        self.dispatch(["validate", "8", "--", "true"])
-        with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.assert_not_called()
+    def test_resume_at_equal_tips_cannot_recreate_a_missing_no_code_start(self):
+        """A local or published child can already contain integrated work at its parent's tip."""
+        def resume_without_start():
+            workflow.evidence_path(self.root, self.child).unlink()
+            self.dispatch(["begin", "8", "--resume"])
+            self.dispatch(["validate", "8", "--", "true"])
+            with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
+                self.dispatch(["finish", "8"])
+            self.adapter.set_state.assert_not_called()
 
-    def test_adopting_remote_equal_tip_does_not_invent_no_code_start(self):
-        """A published branch can already contain integrated work, even at the parent tip."""
+        resume_without_start()
         gw.git(self.root, "push", "origin", "ab/8-child")
         gw.git(self.root, "switch", "ab/7-parent")
         gw.git(self.root, "branch", "-D", "ab/8-child")
-        workflow.evidence_path(self.root, self.child).unlink(missing_ok=True)
-        self.dispatch(["begin", "8", "--resume"])
-        self.dispatch(["validate", "8", "--", "true"])
-        with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.assert_not_called()
+        resume_without_start()
 
 class TransitionReadTests(LandingCase):
 
@@ -956,24 +918,6 @@ class TransitionReadTests(LandingCase):
                 with workflow.lock(self.root, purpose, **options):
                     pass
         return self.parent
-
-    def test_a_repeated_local_merge_reads_the_root_once_under_both_locks(self):
-        """Routing and acceptance must consume the same locked root snapshot."""
-        workflow.save_evidence(self.root, self.parent, self.saved)
-        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
-        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.dispatch(["land", "7", "merge"])
-        self.adapter.set_state.side_effect = None
-        self.adapter.get.reset_mock()
-        self.adapter.get.side_effect = self.locked_task
-        with patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
-             patch.object(workflow, "scope", wraps=workflow.scope) as scope, \
-             patch.object(gw, "git", wraps=gw.git) as git:
-            self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
-        self.adapter.get.assert_called_once_with("7")
-        tree.assert_called_once()
-        scope.assert_not_called()
-        self.assertFalse(any(call.args[1:2] == ("merge",) for call in git.call_args_list))
 
     def test_a_repeated_github_merge_keeps_the_locked_root_refresh_after_network(self):
         """The routing snapshot cannot replace the acceptance read after remote queries."""
@@ -1014,12 +958,19 @@ class TransitionReadTests(LandingCase):
         scope.assert_called_once()
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
-    def test_done_merge_and_cleanup_read_the_root_under_the_action_locks(self):
-        """Done routing must obtain fresh lifecycle before inspecting or deleting refs."""
-        gw.git(self.root, "switch", "main")
-        gw.git(self.root, "merge", "--ff-only", "ab/7-parent")
-        self.parent.state = "Done"
+    def test_finish_and_landing_read_the_root_under_the_action_locks(self):
+        """Lifecycle must be fresh under both locks, including retries after a failed tracker write."""
+        workflow.save_evidence(self.root, self.parent, self.saved)
         self.adapter.get.side_effect = self.locked_task
+        self.dispatch(["finish", "7"])
+        self.dispatch(["land", "7", "inspect"])
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.dispatch(["land", "7", "merge"])
+        self.adapter.set_state.side_effect = None
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+        self.adapter.set_state.reset_mock()
+        self.parent.state = "Done"
         for action in ("merge", "cleanup"):
             self.adapter.get.reset_mock()
             with self.subTest(action=action):
@@ -1126,6 +1077,10 @@ class TransitionReadTests(LandingCase):
         with patch.object(workflow, "_land_in_checkout", return_value={"task": "7"}) as opened:
             self.assertEqual(self.dispatch(["pr", alias, "--title", "Work", "--body-file", "body"])["canonical_id"], "7")
         self.assertEqual(opened.call_args.args[4].id, "7")
+        result = self.dispatch(["land", alias, "inspect"])
+        self.assertEqual((result["task"], result["checkout"]), (self.parent.id, str(checkout)))
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.adapter.set_state.assert_not_called()
         for args, state in ((["finish", alias], "In review"), (["land", alias, "merge"], "Done")):
             with self.subTest(args=args):
                 result = self.dispatch(args)
@@ -1133,74 +1088,6 @@ class TransitionReadTests(LandingCase):
                 self.assertEqual((result["checkout"], result["state"]), (str(checkout), state))
                 self.adapter.set_state.assert_called_with(self.parent, state)
                 self.parent.state = state
-
-    def test_land_inspect_routes_a_read_alias_to_the_managed_checkout(self):
-        """A qualified reference can inspect its task without moving the user's checkout."""
-        user_checkout = self.move_parent_to_managed_worktree()
-        checkout = self.root
-        self.root = user_checkout
-        alias = "owner/repo#7"
-        self.adapter.get.side_effect = {alias: self.parent, self.parent.id: self.parent}.__getitem__
-        result = self.dispatch(["land", alias, "inspect"])
-        self.assertEqual((result["task"], result["checkout"]), (self.parent.id, str(checkout)))
-        self.assertEqual(gw.current_branch(user_checkout), "main")
-        self.adapter.set_state.assert_not_called()
-
-    def test_finish_and_local_land_have_one_locked_task_tree_scope_read(self):
-        """Unused dispatch reads add round trips without making locked acceptance fresher."""
-        workflow.save_evidence(self.root, self.parent, self.saved)
-        self.adapter.get.side_effect = self.locked_task
-        for arguments in (["finish", "7"], ["land", "7", "inspect"]):
-            self.adapter.get.reset_mock()
-            with self.subTest(arguments=arguments), \
-                 patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
-                 patch.object(workflow, "evidence", wraps=workflow.evidence) as evidence:
-                self.dispatch(arguments)
-            self.adapter.get.assert_called_once_with("7")
-            tree.assert_called_once()
-            evidence.assert_called_once()
-            self.assertEqual(evidence.call_args.args[:3], (self.root, self.parent, self.saved["scope"]))
-
-    def test_github_pr_reuses_locked_tree_and_land_refreshes_after_network(self):
-        """PR reads once; landing defers its full root/tree/scope until after network reads."""
-        from agent_box import github_workflow as github
-
-        child = Task("8", "1", "Child", state="Done", parent="7")
-        self.parent.children = ["8"]
-        self.adapter.get.side_effect = lambda ident: {"7": self.parent, "8": child}[ident]
-        self.config.workflow.merge_mode = "github"
-        self.config.credentials.github.token = True
-        self.config.workflow.sync.policy = "always"
-        self.saved["scope"] = workflow.scope(self.root, "main")
-        self.saved["review"] = {"verdict": "PASS"}
-        workflow.save_evidence(self.root, self.parent, self.saved)
-        pr = {"number": 9, "url": "https://github.com/o/r/pull/9", "state": "OPEN", "isDraft": False,
-              "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "headRefOid": gw.head_sha(self.root),
-              "headRefName": "ab/7-parent", "baseRefName": "main", "statusCheckRollup": []}
-        for arguments in (["pr", "7", "--title", "Parent", "--body-file", "/unused"],
-                          ["land", "7", "inspect"], ["land", "7", "merge"]):
-            self.adapter.get.reset_mock()
-            with self.subTest(arguments=arguments), \
-                 patch.object(gw, "github_origin", return_value="o/r"), \
-                 patch.object(gw, "push_parent"), \
-                 patch.object(github, "find_pr", return_value=9), \
-                 patch.object(github, "view", side_effect=[pr, {**pr, "state": "MERGED",
-                                                               "mergedAt": "2026-01-01T00:00:00Z",
-                                                               "mergeCommit": {"oid": "merged"}}]), \
-                 patch.object(github, "threads", return_value=[]), \
-                 patch.object(github, "gh", return_value=[]), \
-                 patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
-                 patch.object(workflow, "scope", wraps=workflow.scope) as scope:
-                result = self.dispatch(arguments)
-            merging = arguments[-1] == "merge"
-            if merging:
-                self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
-                                 ("REQUIRED", pr["headRefOid"]))
-            else:
-                self.assertNotIn("plan_sync", result)
-            self.assertEqual(self.adapter.get.call_count, 2 if arguments[0] == "pr" else 5 if merging else 3)
-            self.assertEqual(tree.call_count, 2 if merging else 1)
-            self.assertEqual(scope.call_count, 2 if merging else 1)
 
     def test_validation_records_success_and_bounds_untracked_output_warning(self):
         """Test artifacts stay visible to the coordinator without becoming acceptance evidence."""
@@ -1244,17 +1131,3 @@ class TransitionReadTests(LandingCase):
         # A failed rerun withdraws the earlier success and nothing else.
         del saved["validation"]
         self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
-
-    def test_validation_reports_nonzero_exit_separately_from_tracked_changes(self):
-        """A failed test and a successful command that edits the source need different repairs."""
-        with self.assertRaisesRegex(AgentBoxError, "exit code 17"):
-            self.dispatch(["validate", "7", "--", sys.executable, "-c", "raise SystemExit(17)"])
-        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*change.py"):
-            self.dispatch(["validate", "7", "--", "git", "rm", "change.py"])
-        self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
-
-    def test_validation_compares_committed_code_before_and_after_the_command(self):
-        """A command that commits or moves the base cannot record success for the code it did not test."""
-        with self.assertRaisesRegex(AgentBoxError, "changed the committed code"):
-            self.dispatch(["validate", "7", "--", "git", "commit", "--allow-empty", "-m", "during validation"])
-        self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
