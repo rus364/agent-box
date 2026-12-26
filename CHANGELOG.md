@@ -13,9 +13,9 @@
   Code needs a managed launch for explicit speed. Freehand supports both
   speeds with OpenAI Responses and named OpenAI Chat endpoints. The CLI and
   endpoint determine availability and cost.
-- MiniMax Code, Antigravity CLI and Freehand's Anthropic API route can only
-  run with `inherit`. For other speeds, agent-box reports the unsupported
-  setting at launch.
+- When a CLI cannot set the requested speed, agent-box warns you and runs
+  the same model at its default speed. Your choice stays saved. This applies
+  to MiniMax Code, Antigravity CLI and Freehand's Anthropic API route.
   [Models and routing](docs/integrations/workflow.md#models-and-routing)
 - **Freehand 0.2.0.** For managed Freehand roles on the host, install
   `freehand-ai==0.2.0`. If you enabled Freehand in the workspace image,
