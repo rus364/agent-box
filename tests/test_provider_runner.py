@@ -1820,7 +1820,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':os.environ['HTTP_PROXY']}})); "
                "print(json.dumps({'type':'turn.completed'}))")
         command = [sys.executable, "-c", cli]
-        def fake_cli(route, role, root, output, read_paths):
+        def fake_cli(route, role, root, output, read_paths, *, environment=None):
             self.assertIsNone(output)
             wrapper = "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], close_fds=True).returncode)"
             return [sys.executable, "-c", wrapper, *command]

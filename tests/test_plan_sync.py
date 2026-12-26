@@ -1502,7 +1502,7 @@ class PlanSyncTests(WorkflowCase):
         second = candidate("claude", "two", "high")
         last = candidate("codex", "three", "high")
         envelope = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
-        def command(route, role, root, result, read_paths):
+        def command(route, role, root, result, read_paths, *, environment=None):
             if route["provider"] == "claude":
                 return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope,
                         "--mcp-config", "{}"]
