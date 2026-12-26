@@ -2078,6 +2078,24 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertEqual(list(inputs.glob("*")), [])
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
 
+    def test_review_speed_refusal_precedes_failed_backup_in_cli_without_spending_budget(self):
+        """A skipped reviewer explains the fallback even when the replacement cannot answer."""
+        import io
+        self.config.workflow.review.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast"),
+                                              candidate("codex", "backup", "high")]
+        failure = provider_runner.ProviderFailure("private provider text", "quota", stage="initial-rejection")
+        failure.diagnostic = {"reason": "quota", "private": "private provider text"}
+        stdout = io.StringIO()
+        with (routing_session("claude"), patch.object(workflow, "run", side_effect=failure) as run,
+              patch.object(workflow.sys, "stdout", stdout)):
+            self.assertEqual(workflow.main(["review", "1", "--managed"]), 2)
+        run.assert_called_once()
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual([item["category"] for item in payload["failures"]], ["unsupported", "quota"])
+        self.assertRegex(payload["failures"][0]["reason"], "Antigravity.*fast.*inherit")
+        self.assertNotIn("private provider text", stdout.getvalue())
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 0))
+
     def test_infrastructure_and_abandoned_native_rounds_preserve_the_answer_streak(self):
         """Only a bad answer can move the stop closer, even after a prior reviewer mistake."""
         with patch.object(workflow, "run", side_effect=provider_runner.VerdictCountError(True)), \

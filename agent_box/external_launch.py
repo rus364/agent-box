@@ -145,24 +145,41 @@ def route_identity(config, name, cli):
     return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest()}
 
 
-def check_route(config, route):
+def check_route(config, route, *, environment=None):
     identity = route_identity(config, route['api_provider'], route['provider'])
     if route.get('api_fingerprint') and route['api_fingerprint'] != identity['api_fingerprint']:
         raise AgentBoxError('External API definition changed after prepare; prepare a new route before execution')
-    check_freehand_speed(config, route)
+    check_external_speed(config, route, environment=environment)
 
 
-def check_freehand_speed(config, route):
-    """Inspection needs only the selected transport, even when the snapshot omits the key."""
-    if (route['provider'] != 'freehand' or route.get('speed', 'inherit') == 'inherit'
-            or not valid_name(route.get('api_provider'))):
+def check_external_speed(config, route, *, environment=None):
+    """Inspection and preflight share launch settings even when the snapshot omits the key."""
+    if route.get('speed', 'inherit') == 'inherit' or not valid_name(route.get('api_provider')):
         return
     spec = config.agents.external_apis.get(route['api_provider'])
-    if spec and spec.enabled:
+    if not spec or not spec.enabled:
+        return
+    if route['provider'] == 'freehand':
         from .speed import launch_error
         endpoint = freehand.external_route(spec)
         if error := launch_error('freehand', route['speed'], transport=endpoint.provider):
             raise AgentBoxError(error)
+    elif route['speed'] == 'fast' and route['provider'] == 'codex':
+        settings = model_settings(spec.codex.models, route['model'], spec.codex.fallback)
+        codex_service_tiers(settings['metadata'])
+    elif route['speed'] == 'fast' and route['provider'] == 'claude':
+        from .provider_runner import check_claude_fast
+        env = builtin_environment(os.environ) if environment is None else environment
+        _, overrides = model_environment(spec.claude, route['model'], env, managed=True)
+        # Named launches clear ambient cloud selectors before applying the model's settings.
+        check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
+
+
+def codex_service_tiers(metadata):
+    tiers = metadata.get('service_tiers', [])
+    if not isinstance(tiers, list) or not all(isinstance(tier, dict) for tier in tiers):
+        raise AgentBoxError('Codex service_tiers metadata must be a list of objects')
+    return tiers
 
 
 def check_model_effort(config, route):
@@ -484,9 +501,7 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
             # Codex silently drops a tier missing from the selected catalog entry.
             # Limit the opt-in to this request and preserve user-supplied tier metadata.
             selected = next(entry for entry in entries['models'] if entry['slug'] == model)
-            tiers = selected.get('service_tiers', [])
-            if not isinstance(tiers, list) or not all(isinstance(tier, dict) for tier in tiers):
-                raise AgentBoxError('Codex service_tiers metadata must be a list of objects')
+            tiers = codex_service_tiers(selected)
             if not any(tier.get('id') == 'priority' for tier in tiers):
                 selected['service_tiers'] = [*tiers, {'id': 'priority', 'name': 'Fast',
                                                       'description': 'Request priority processing'}]

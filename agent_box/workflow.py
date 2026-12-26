@@ -3075,8 +3075,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if "unconfirmed_write" in previous_writes[-1]:
                     # Its tracker process can outlive the agent. A new run waits for the
                     # task lock that process holds; this launch already has the lock.
-                    raise ProviderFailures("The sync agent may have written tasks: its last tracker write is unconfirmed "
-                                           "and may still be running", failures) from None
+                    target = previous_writes[-1]["unconfirmed_write"]["task"]
+                    raise ProviderFailures(f"The sync agent may have written tasks: its last tracker write for {target} "
+                                           "is unconfirmed and may still be running", failures) from None
             # Nothing was written while every failed attempt was read-only.
             failure = NoSyncProvider if role == "sync" and not previous_writes else ProviderFailures
             if exc.category == "interrupted":
@@ -4703,7 +4704,7 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
     """
     from . import agy, mcode_account, paths, runtime
     from .atomicio import read_owned_file
-    from .external_launch import builtin_environment, check_freehand_speed
+    from .external_launch import builtin_environment, check_external_speed
     from .provider_runner import check_settings
 
     if not config.workflow.enabled:
@@ -4721,7 +4722,7 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
         reason = fix = None
         try:
             check_settings(spec)
-            check_freehand_speed(config, spec)
+            check_external_speed(config, spec)
         except AgentBoxError as exc:
             reason = str(exc)
             fix = f"Update {path} in agent-box config."
@@ -5651,7 +5652,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                           f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
                 raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
                 detail = f". Raw streams: {raw}" if raw.is_dir() else ""
-                public_failures = [diagnostic_path(item) for item in exc.failures]
+                public_failures = preflight_failures + [diagnostic_path(item) for item in exc.failures]
                 if (final_reviewer is not None and not interrupted and not invalid_answer and exc.failures
                         and all(item["category"] in FINAL_REVIEWER_UNAVAILABLE for item in exc.failures)):
                     item = exc.failures[0]

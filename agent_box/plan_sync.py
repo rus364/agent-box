@@ -896,21 +896,21 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         complete(root, task, scope, config, result, report)
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:
+            result["failures"] = skipped + exc.failures
             for key in SYNC_EVIDENCE:
                 if evidence := exc.failures[-1].get(key):
                     result[key] = evidence
         result.pop("recovery", None)
         if isinstance(exc, workflow.NoSyncProvider):
             result.update(status="REQUIRED", reason=exc.message)
-            if exc.failures:
-                result["failures"] = skipped + exc.failures
             if any(item["category"] == "interrupted" for item in exc.failures):
                 # Keep a last capture, but cancellation also rules out a paid summary.
                 _save_required(root, task, scope, result)
             else:
                 finish_delivery(root, task, scope, config, result)
-            raise
-        result.update(status="ERROR", reason=str(exc))
+            raise workflow.NoSyncProvider(exc.message, result.get("failures", []), details=exc.details) from None
+        reason = exc.message if isinstance(exc, workflow.ProviderFailures) else str(exc)
+        result.update(status="ERROR", reason=reason)
         # Even a rejected outcome can contain evidence of writes to reconcile.
         if "report" in result and "report_page_id" not in result:
             try:
@@ -918,9 +918,12 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             except (AgentBoxError, OSError) as error:
                 result["report_delivery_error"] = str(error)
         save(root, task, scope, result)
-        raise AgentBoxError(
-            f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
+        message = (
+            f"Plan sync failed: {reason}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
             "Rerun the same command to continue from the recorded writes, or check the affected tasks yourself and run "
             f"agent-box workflow sync {task.id} --reconcile FILE."
-        ) from None
+        )
+        if result.get("failures"):
+            raise workflow.ProviderFailures(message, result["failures"]) from None
+        raise AgentBoxError(message) from None
     return checked_result(result, config)

@@ -269,6 +269,31 @@ class PlanSyncTests(WorkflowCase):
         run.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
+    def test_named_codex_fast_checks_selected_tiers_before_replacing_a_sync_receipt(self):
+        """Malformed tier metadata must fail before recording a possible tracker writer."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        endpoint = self.config.agents.external_apis["deepseek"].codex
+        metadata = endpoint.models["external-small"]["metadata"]
+        metadata["service_tiers"] = ["priority"]
+        self.config.workflow.sync.models = [dict(candidate("codex", "external-small", "high"),
+                                                 api_provider="deepseek", speed="fast")]
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED", "report": "Prior receipt"})
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        prior = path.read_bytes()
+        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+            for flags in ((), ("--managed",), ("--model", "codex@deepseek:external-small:high:fast")):
+                with self.subTest(flags=flags), self.assertRaisesRegex(
+                        AgentBoxError, "Codex service_tiers metadata must be a list of objects"):
+                    self.run_workflow("sync", "1", *flags)
+                self.assertEqual(path.read_bytes(), prior)
+            run.assert_not_called()
+            metadata["service_tiers"] = [{"id": "priority", "name": "Custom Fast"}]
+            self.assertEqual(self.run_workflow("sync", "1")["status"], "UNCHANGED")
+            run.assert_called_once()
+
     def test_named_claude_fast_preflight_preserves_the_completed_sync_receipt(self):
         """A connection or model disabling Fast must reject the choice before opening a writer record."""
         from test_external_config import external_config
@@ -374,6 +399,32 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(result["failures"], failed.exception.failures)
             self.assertEqual([item["category"] for item in result["failures"]], ["authentication", "unsupported"])
             run.assert_called_once()
+
+    def test_sync_speed_failures_reach_cli_and_receipt_when_the_backup_fails(self):
+        """A quota rejection permits retry, but an unconfirmed write still requires recovery guidance."""
+        self.config.workflow.sync.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast"),
+                                            candidate("codex", "backup", "high")]
+        for stage, status in (("initial-rejection", "REQUIRED"), ("execution", "ERROR")):
+            failure = ProviderFailure("private provider text", "quota", stage=stage)
+            failure.diagnostic = {"stage": stage, "reason": "quota"}
+            if stage == "execution":
+                failure.diagnostic["unconfirmed_write"] = {"task": "2", "action": "update"}
+            stdout = io.StringIO()
+            with (self.subTest(stage=stage), contextlib.redirect_stdout(stdout),
+                  patch.object(workflow, "run", side_effect=failure) as run):
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                run.assert_called_once()
+                payload = json.loads(stdout.getvalue())
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(saved["status"], status)
+                self.assertEqual(payload["failures"], saved["failures"])
+                self.assertEqual([item["category"] for item in payload["failures"]], ["unsupported", "quota"])
+                self.assertRegex(payload["failures"][0]["reason"], "Antigravity.*fast.*inherit")
+                self.assertNotIn("Antigravity", payload["error"])
+                self.assertNotIn("private provider text", stdout.getvalue() + repr(saved))
+                if stage == "execution":
+                    self.assertIn("--reconcile FILE", payload["error"])
+                    self.assertEqual(saved["unconfirmed_write"], failure.diagnostic["unconfirmed_write"])
 
     def test_native_sync_keeps_speed_for_configured_and_named_runs(self):
         """A native sync may need a different service tier from its coordinator."""

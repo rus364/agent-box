@@ -237,6 +237,38 @@ class ExternalRoutingTests(unittest.TestCase):
                 provider_runner.check_settings({'provider': 'claude', 'model': 'claude-opus-5',
                                                 'effort': 'high', 'speed': 'fast'})
 
+    def test_named_fast_warnings_use_only_the_supplied_connection_and_selected_model(self):
+        """Inspection has no connection key and must resolve Fast overrides without a CLI probe."""
+        config = external_config()
+        config.workflow.enabled = True
+        api = config.agents.external_apis["deepseek"]
+        api.api_key = ""
+        config.workflow.scout.models = [dict(candidate(cli), speed=speed)
+                                        for cli in ("claude", "codex") for speed in ("inherit", "standard", "fast")]
+        flag = "CLAUDE_CODE_DISABLE_FAST_MODE"
+        api.codex.models["external-large"]["metadata"]["service_tiers"] = ["priority"]
+        with (patch.dict(os.environ, {flag: "1", "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_FOUNDRY": "1"}),
+              patch.object(external_launch.freehand, "keyed_connection") as key,
+              patch.object(workflow, "preflight") as probe, patch("agent_box.config.effective_config") as load):
+            for connection, model, blocked in (({}, {}, True), ({flag: "0"}, {}, False),
+                                               ({flag: "0"}, {flag: "1"}, True), ({flag: "1"}, {flag: "0"}, False)):
+                api.claude.env = connection
+                api.claude.models["external-small"]["env"] = model
+                issues = workflow.candidate_preflight_issues(config)
+                if blocked:
+                    issue, = issues
+                    self.assertIn("claude@deepseek:external-small:high speed=fast", issue["candidate"])
+                    self.assertIn("Claude fast is unsupported with " + flag, issue["reason"])
+                else:
+                    self.assertEqual(issues, [])
+            api.codex.models["external-small"]["metadata"]["service_tiers"] = ["priority"]
+            issue, = workflow.candidate_preflight_issues(config)
+            self.assertIn("codex@deepseek:external-small:high speed=fast", issue["candidate"])
+            self.assertIn("Codex service_tiers metadata must be a list of objects", issue["reason"])
+            key.assert_not_called()
+            probe.assert_not_called()
+            load.assert_not_called()
+
     def test_named_claude_fast_rechecks_the_prepared_environment_before_launch(self):
         """A successful preflight cannot authorize Fast if the launch environment now disables it."""
         route = dict(candidate('claude'), speed='fast')
@@ -273,6 +305,24 @@ class ExternalRoutingTests(unittest.TestCase):
                             for entry in entries:
                                 tiers = [t['id'] for t in entry.get('service_tiers', [])]
                                 self.assertEqual('priority' in tiers, speed == 'fast' and entry['slug'] == route['model'])
+
+    def test_named_codex_fast_preserves_existing_tiers_without_editing_other_models(self):
+        """A private catalog may add priority once and must preserve the endpoint's tier descriptions."""
+        config = external_config()
+        models = config.agents.external_apis["deepseek"].codex.models
+        tiers = [{"id": "flex", "name": "Flexible"}, {"id": "priority", "name": "Custom Fast"}]
+        models["external-small"]["metadata"]["service_tiers"] = tiers
+        models["external-large"]["metadata"]["service_tiers"] = tiers[:1]
+        with tempfile.TemporaryDirectory() as tmp:
+            for selected in models:
+                external_launch.prepare(["codex"], "deepseek", "codex", config, tmp, {},
+                                        model=selected, speed="fast")
+                entries = json.loads((Path(tmp) / "models.json").read_text())["models"]
+                saved = {entry["slug"]: entry["service_tiers"] for entry in entries}
+                self.assertEqual(saved["external-small"], tiers)
+                self.assertEqual([tier["id"] for tier in saved["external-large"]],
+                                 ["flex", "priority"] if selected == "external-large" else ["flex"])
+                self.assertEqual(models["external-large"]["metadata"]["service_tiers"], tiers[:1])
 
     def test_named_codex_worker_keeps_speed_and_trusted_hooks_in_one_config_scope(self):
         """Exec-local overrides can discard the global connection and speed settings at process creation."""

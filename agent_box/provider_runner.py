@@ -1423,14 +1423,8 @@ def preflight(route):
         from .external_launch import check_model_effort, check_route
         config = effective_config(project_root=command_root())
         try:
-            check_route(config, route)
+            check_route(config, route, environment=env)
             check_model_effort(config, route)
-            if named_claude_fast(route):
-                from .external_launch import auth_name, connection, model_environment
-                _, endpoint = connection(config, route["api_provider"], "claude")
-                _, overrides = model_environment(endpoint, route["model"], env, managed=True)
-                # Named launches clear ambient cloud selectors before applying the model's settings.
-                check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), 'unsupported', stage='preflight') from None
     if route["provider"] == "agy":
@@ -2182,7 +2176,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
-                    check_route(api_config, route)
+                    check_route(api_config, route, environment=env)
                     check_model_effort(api_config, route)
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
