@@ -2344,7 +2344,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                 # Setup can outlive the waiter. Only an already dispatched
                                 # review may continue without it, including on a repair turn.
                                 if reviewer and review_supervisor.waiter_gone():
-                                    raise Interrupted
+                                    if repair:
+                                        invalid("verdict", "answer needs a format repair but the waiting command exited")
+                                    raise ProviderFailure("Waiting command exited before reviewer launch",
+                                                          "waiter-lost", stage="launch")
                                 process = subprocess.Popen(
                                     command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=provider_stdout,
                                     stderr=stderr, text=True, encoding="utf-8", start_new_session=True, pass_fds=work_fds)

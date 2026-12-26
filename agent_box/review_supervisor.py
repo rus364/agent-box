@@ -1,5 +1,6 @@
 """Keep one managed reviewer and its receipt writer alive across caller loss."""
 import contextlib
+import fcntl
 import json
 import os
 import signal
@@ -18,11 +19,17 @@ def waiter_gone():
     return _waiter is not None and os.getppid() != _waiter
 
 
+def _private_fd(fd):
+    # A closed standard stream can give its slot to a lock or the diagnostics file.
+    return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) if fd < 3 else fd
+
+
 def _detach(keep):
     os.setsid()
-    with open(os.devnull, "r+b") as null:
-        for fd in range(3):
-            os.dup2(null.fileno(), fd)
+    # The sweep below also closes null unless it occupies a standard slot.
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in range(3):
+        os.dup2(null, fd)
     # In particular, an agent's extra output pipe can keep its shell waiting
     # even after stdin, stdout and stderr have all been replaced.
     for fd in map(int, os.listdir("/proc/self/fd")):
@@ -35,10 +42,13 @@ def _supervise(action, cleanup, locks, errors, mask):
     code = 1
     try:
         with cleanup:
+            locks = tuple(map(_private_fd, locks))
+            if errors.fileno() < 3:
+                errors = os.fdopen(_private_fd(errors.fileno()), "w", encoding="utf-8")
             _detach((*locks, errors.fileno()))
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             if not waiter_gone():
-                action()
+                action(locks)
         code = 0
     except KeyboardInterrupt:
         code = 130

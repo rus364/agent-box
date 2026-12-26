@@ -4,12 +4,13 @@ import multiprocessing
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import sys
 import time
 from unittest.mock import patch
 
-from agent_box import config, provider_runner, workflow, workflow_state
+from agent_box import config, mcode_launch, provider_runner, workflow, workflow_state
 from agent_box.errors import AgentBoxError
 from workflow_fixtures import BINDING, WorkflowCase, candidate
 
@@ -22,17 +23,23 @@ from pathlib import Path
 
 base = Path(__file__).parent
 mode = (base / "mode").read_text()
-with (base / "calls").open("a") as calls:
-    print(os.getpid(), file=calls)
-sys.stdin.read()
-print(json.dumps({"type": "turn.started"}), flush=True)
-(base / "active").touch()
-deadline = time.monotonic() + 20
-while not (base / "finish").exists():
-    assert time.monotonic() < deadline
-    time.sleep(.01)
+probe = sys.argv[1:] == ["--version"]
+if not probe:
+    with (base / "calls").open("a") as calls:
+        print(os.getpid(), file=calls)
+    sys.stdin.read()
+    print(json.dumps({"type": "turn.started"}), flush=True)
+if probe or mode not in ("fallback", "repair"):
+    (base / "active").touch()
+    deadline = time.monotonic() + 20
+    while not (base / "finish").exists():
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+if probe:
+    print("0.9.2")
+    sys.exit()
 
-if mode != "unread":
+if mode not in ("unread", "fallback"):
     settings = "\n".join(arg for arg in sys.argv if arg.startswith(("mcp_servers.scope.command=", "mcp_servers.scope.args=")))
     server = tomllib.loads(settings)["mcp_servers"]["scope"]
     package = Path(json.loads(Path(server["args"][-1]).read_text())["paths"][0])
@@ -45,7 +52,7 @@ if mode != "unread":
 report = "Verdict: PASS\n"
 if mode == "findings":
     report = "Verdict: NEEDS_WORK\n- [HIGH] edit.py:1 — first\n- [LOW] edit.py:2 — second\n"
-elif mode == "malformed":
+elif mode in ("malformed", "repair"):
     report = "No verdict."
 print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=report))))
 if mode != "incomplete":
@@ -72,7 +79,7 @@ class KeepRunningReviewTests(WorkflowCase):
         self.enterContext(patch.object(workflow, "candidates", return_value=self.selected))
         self.enterContext(patch.object(config, "effective_config", return_value=self.config))
         self.enterContext(patch.object(provider_runner.shutil, "which",
-                                       side_effect=lambda name, path=None: str(cli) if name == "codex" else name))
+                                       side_effect=lambda name, path=None: str(cli) if name in ("codex", "mcode") else name))
         self.enterContext(patch.object(provider_runner, "SESSION_TEMP_ROOT", self.base))
         self.enterContext(patch.dict(os.environ, CODEX_API_KEY="fixture-only"))
 
@@ -82,7 +89,7 @@ class KeepRunningReviewTests(WorkflowCase):
             self.assertLess(time.monotonic(), deadline, "Timed out waiting for review fixture")
             time.sleep(.01)
 
-    def launch(self, mode="pass", *, keep=True):
+    def launch(self, mode="pass", *, keep=True, closed=()):
         (self.base / "mode").write_text(mode)
         reader, writer = os.pipe()
         self.output = self.enterContext(os.fdopen(reader, "rb"))
@@ -93,6 +100,8 @@ class KeepRunningReviewTests(WorkflowCase):
             # Leave a third reference open as an agent launcher might.
             os.dup2(writer, 1)
             os.dup2(writer, 2)
+            for fd in closed:
+                os.close(fd)
             flags = ["--keep-running"] if keep else []
             raise SystemExit(workflow.main(["review", "1", "--managed", *flags]))
 
@@ -126,12 +135,15 @@ class KeepRunningReviewTests(WorkflowCase):
         self.assertEqual(self.output.read(1), b"")
 
     def test_late_findings_reconcile_once_after_waiter_group_termination(self):
-        """The supervisor must still serve reads, validate and save a reply without a foreground caller."""
-        round_id = self.launch("findings")
+        """Even with stdin closed the supervisor must retain the lock, serve reads and save a late reply."""
+        round_id = self.launch("findings", closed=(0,))
         self.lose_waiter()
         command = workflow.reconcile_command(self.task, round_id)
         review = self.run_workflow("inspect", "1")["review"]
         self.assertEqual(review["pending_round"]["status"], "running")
+        pid = (self.base / "calls").read_text().strip()
+        inherited = [fd.readlink().name for fd in Path(f"/proc/{pid}/fd").iterdir() if int(fd.name) > 2]
+        self.assertEqual(inherited, [f"review-{workflow_state.family_lock_key(self.task.id)}.lock"])
         self.assertEqual(review["result_command"], command)
         lookup = ("review-result", "1", "--round=" + round_id)
         with self.assertRaisesRegex(AgentBoxError, "still running.*" + command):
@@ -178,8 +190,8 @@ class KeepRunningReviewTests(WorkflowCase):
         self.assertFalse(self.delegation_input(result).exists())
 
     def test_foreground_failure_keeps_provider_diagnostics(self):
-        """The caller still needs the provider error even if the CLI printed a plausible verdict."""
-        self.launch("failed")
+        """Closed stdin and stderr must leave the anonymous error file usable by both processes."""
+        self.launch("failed", closed=(0, 2))
         self.release()
         result = json.load(self.output)
         self.assertEqual(self.command.exitcode, 2)
@@ -196,6 +208,23 @@ class KeepRunningReviewTests(WorkflowCase):
             self.assertTrue(self.delegation_input(opened).exists())
             recorded = self.native_result(round_id=opened["round"])
             self.assertEqual(recorded["reconciliation"]["status"], "applied")
+
+    def test_native_retries_keep_the_managed_wait_policy(self):
+        """A fallback after either native launch must preserve the caller's scope and supervision."""
+        self.selected.update(candidate("claude", "m", "high"))
+        self.config.workflow.review.models.append(candidate("codex", "backup", "high"))
+        self.config.workflow.review.other_vendor_first = True
+        for flags in ((), ("--native",)):
+            with self.subTest(flags=flags):
+                opened = self.run_workflow("review", "1", *flags, "--author", "codex", "--keep-running",
+                                           "--brief", str(self.review_brief), "--whole-diff")
+                for key, pending in (("managed_retry", None), ("fallback_command", opened["round"])):
+                    command = shlex.split(opened[key])
+                    self.assertEqual(command.count("--keep-running"), 1)
+                    retry = workflow.parser().parse_args(command[2:])
+                    self.assertTrue(retry.managed and retry.whole_diff)
+                    self.assertEqual((retry.brief, retry.author, retry.round), (str(self.review_brief), ["codex"], pending))
+                self.native_result(round_id=opened["round"])
 
     def assert_cancelled(self, number, *, keep):
         self.selected["fallbacks"] = [candidate("codex", "backup", "high")]
@@ -218,16 +247,20 @@ class KeepRunningReviewTests(WorkflowCase):
         """A caller that did not opt in keeps ordinary cancellation on termination."""
         self.assert_cancelled(signal.SIGTERM, keep=False)
 
-    def test_waiter_loss_during_provider_setup_prevents_dispatch(self):
-        """The reservation can exist before a provider has started any paid work."""
+    def pause_setup(self, *, repair=False):
         prepare = provider_runner.managed_environment
 
         def pause(env):
-            (self.base / "active").touch()
-            self.wait_until((self.base / "finish").exists)
+            if not repair or (self.base / "calls").exists():
+                (self.base / "active").touch()
+                self.wait_until((self.base / "finish").exists)
             return prepare(env)
 
-        with patch.object(provider_runner, "managed_environment", side_effect=pause):
+        return patch.object(provider_runner, "managed_environment", side_effect=pause)
+
+    def test_waiter_loss_during_provider_setup_prevents_dispatch(self):
+        """The reservation can exist before a provider has started any paid work."""
+        with self.pause_setup():
             round_id = self.launch()
             self.lose_waiter()
             self.release()
@@ -235,8 +268,18 @@ class KeepRunningReviewTests(WorkflowCase):
         state = workflow.read_review_state(self.root, BINDING, self.task)
         self.assertEqual((state["abandoned_round"], state["used"], state["failures"]), (round_id, 0, 0))
 
-    def assert_unanswered(self, mode, streak):
-        self.selected["fallbacks"] = [candidate("codex", "backup", "high")]
+    def test_waiter_loss_during_repair_setup_preserves_invalid_answer(self):
+        """An undispatched restatement cannot erase the original malformed review."""
+        with self.pause_setup(repair=True):
+            self.assert_unanswered("repair", 1)
+
+    def test_waiter_loss_during_fallback_probe_preserves_invalid_answer(self):
+        """An unread PASS counts once even if the next CLI is still checking its version at waiter loss."""
+        with patch.object(mcode_launch, "builtin", return_value=("fixture", {})):
+            self.assert_unanswered("fallback", 1, fallback=candidate("mcode", "minimax/MiniMax-M4", "high"))
+
+    def assert_unanswered(self, mode, streak, *, fallback=None):
+        self.selected["fallbacks"] = [fallback or candidate("codex", "backup", "high")]
         round_id = self.launch(mode)
         self.lose_waiter()
         self.release()

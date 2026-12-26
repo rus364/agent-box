@@ -2673,8 +2673,8 @@ def review_retry_flags(args):
         flags.extend(["--brief", args.brief])
     if args.whole_diff:
         flags.append("--whole-diff")
-    if getattr(args, "author", None):
-        flags.extend(["--author", *args.author])
+    if args.keep_running:
+        flags.append("--keep-running")
     return flags
 
 
@@ -2693,6 +2693,8 @@ def ordinary_review_command(task_id, args, *, managed=False, native=False, model
         if args.final:
             parts.append("--final")
     parts.extend(review_retry_flags(args))
+    if getattr(args, "author", None):
+        parts.extend(["--author", *args.author])
     return shlex.join(parts)
 
 
@@ -5350,9 +5352,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             review_results.require_writable_receipts(WORKFLOW_STATE, root)
         return current
 
-    retry_options = ["--brief", args.brief] if args.brief else []
-    if args.whole_diff:
-        retry_options.append("--whole-diff")
+    retry_options = review_retry_flags(args)
 
     def retry_route(route):
         if retry_options and "managed" in route:
@@ -5360,7 +5360,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         return route
 
     def open_native(route, expected, unpinned_profile=None, *, prepared=None):
-        managed_retry = retry_route(route)["managed"] + " --managed" if expected else None
+        route = retry_route(route)
+        managed_retry = route["managed"] + " --managed" if expected else None
         # Launch-time selection already holds the execution lock.
         with lock(root, "review", task=task.id) if args.native else contextlib.nullcontext():
             if prepared is None:
@@ -5477,11 +5478,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     result["next"] = (f"Report the timeout. Set {path} for local review. "
                                       + (limitation or "Cannot detect this session's CLI."))
                     return result
-            command = ["agent-box", "workflow", "review", task.id, "--managed" if models else "--native"]
-            if args.whole_diff:
-                command.append("--whole-diff")
-            if args.brief:
-                command.extend(["--brief", args.brief])
+            command = ["agent-box", "workflow", "review", task.id, "--managed" if models else "--native", *retry_options]
             if models and args.author:
                 command.extend(["--author", *args.author])
             elif models and authors_missing(config, None):
@@ -5581,7 +5578,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             output["failures"] = preflight_failures + output.get("failures", [])
             store_review_result(root, binding, task, descriptor, output, "managed")
 
-    def run_reviewer():
+    def run_reviewer(review_fds):
         start_review(root, binding, task, limit, round_id, fingerprint, "managed",
                      settings=settings, final_review=final, pending_input=descriptor["input"],
                      replaces_native=args.round, focused=focus, whole_diff=args.whole_diff)
@@ -5596,11 +5593,12 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             raise
         except ProviderFailures as exc:
             interrupted = any(item["category"] == "interrupted" for item in exc.failures)
+            unstarted = len(exc.failures) == 1 and exc.failures[0]["category"] == "waiter-lost"
             invalid_answer = not interrupted and any(
                 item["category"] == "invalid-report" and item.get("stage") in ("verdict", "evidence")
                 for item in exc.failures)
             failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer,
-                                             abandoned=interrupted)
+                                             abandoned=interrupted or unstarted)
             status = (f"failure {failures} of {REVIEW_FAILURE_LIMIT} in a row" if invalid_answer else
                       f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
             raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
@@ -5656,7 +5654,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             if args.keep_running:
                 review_supervisor.run(run_reviewer, cleanup, review_fds, reconcile_command(task, round_id))
             else:
-                run_reviewer()
+                run_reviewer(review_fds)
     return {**review_result(root, binding, adapter, task, config, round_id, reconcile=True), **full_review_reason}
 
 
