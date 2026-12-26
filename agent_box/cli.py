@@ -1104,7 +1104,7 @@ def config_apply() -> None:
     elif os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         print("agent-box: apply Antigravity settings from a host terminal outside the rendered session")
     report = runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)
-    for line in report or ["configuration applied; nothing changed"]:
+    for line in report or ["configuration applied"]:
         print(f"agent-box: {line}")
     from .external_config import model_warnings
     for problem in (runtime.tracker_warnings(config) + runtime.audio_warnings(config)

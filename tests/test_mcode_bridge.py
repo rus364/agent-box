@@ -691,11 +691,40 @@ input()
         """Cleanup may discover a broken registration before a second file interrupts retirement."""
         self.registry.write_text("[")
         bridge.pending_registration(self.registry).symlink_to(self.registry.name)
-        with (mock.patch.object(bridge, "reconcile_hooks", side_effect=bridge.SharedFileConflict("hook save")),
+        with (mock.patch("time.sleep"),
+              mock.patch.object(bridge, "reconcile_hooks", side_effect=bridge.SharedFileConflict("hook save")),
               self.assertRaises(bridge.SharedFileConflict) as failure):
             runtime.apply_config(None, mcode_session=(self.root, (), (), True))
         self.assertIn("hook save", str(failure.exception))
         self.assertIn(str(self.registry), str(failure.exception))
+
+    def test_a_save_before_publication_keeps_the_latest_servers_and_hooks(self):
+        """Each registry must merge a late edit once and still retire only the temporary entries."""
+        hooks = self.root / "hooks.json"
+        self.original["mcpServers"][PERSONAL] = {"command": "mine"}
+        self.registry.write_text(json.dumps(self.original))
+        hooks.write_text('{"enabled":true,"hooks":{}}')
+        write = bridge.atomicio.write_shared_json
+        pending = {self.registry.name, hooks.name}
+
+        def save(path, *args, **kwargs):
+            if path.name in pending:
+                pending.remove(path.name)
+                path.write_text(json.dumps({**json.loads(path.read_bytes()), "editor": True}))
+            write(path, *args, **kwargs)
+
+        with (mock.patch.object(bridge.atomicio, "write_shared_json", save), mock.patch("time.sleep"),
+              contextlib.redirect_stderr(io.StringIO()) as warnings,
+              bridge.registrations(self.root, {ISOLATED, PERSONAL}, ["Stop"]) as report):
+            self.assertEqual(sum(PERSONAL in line for line in report), 1)
+            self.assertIn(ISOLATED, json.loads(self.registry.read_bytes())["mcpServers"])
+            self.assertIn("Stop", json.loads(hooks.read_bytes())["hooks"])
+            for path in (self.registry, hooks):
+                self.assertTrue(bridge.pending_registration(path).is_symlink())
+                self.assertIn(str(path), warnings.getvalue())
+            self.assertNotIn("/proc/self/fd/", warnings.getvalue())
+        self.assertEqual(json.loads(self.registry.read_bytes()), {**self.original, "editor": True})
+        self.assertEqual(json.loads(hooks.read_bytes()), {"enabled": True, "hooks": {}, "editor": True})
 
     def test_check_uses_the_saved_account_before_inspecting_registration_conflicts(self):
         """A clean shell profile cannot prove browser availability in the launch profile."""
@@ -1103,13 +1132,16 @@ input()
 
     def test_registry_or_skill_conflicts_cannot_strand_a_displaced_role(self):
         """Account repairs can retry later, but the observer is about to lose the moved directory."""
+        self.enterContext(mock.patch("time.sleep"))
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
         write = bridge.atomicio.write_shared_json
         rename = os.rename
 
         def save(path, *args, **kwargs):
             if moved.exists() and path.name == filename:
-                path.write_text('{"editor":true}')
+                # Keep the registration so every retry still has a removal to attempt.
+                edits.append(json.dumps({**json.loads(path.read_bytes()), "editor": len(edits)}))
+                path.write_text(edits[-1])
             write(path, *args, **kwargs)
 
         def replace(source, target):
@@ -1123,6 +1155,7 @@ input()
         for filename in ("mcp.json", "hooks.json", "skills"):
             with self.subTest(filename=filename):
                 root = self.root / filename.split(".")[0]
+                edits = []
                 moved = root / "moved"
                 dest = bridge.SKILLS_VIEW / "demo"
                 link = root / "skills" / bridge.skill_link_name(dest)
@@ -1138,11 +1171,12 @@ input()
                 if filename == "skills":
                     self.assertEqual(os.readlink(link), "second")
                 else:
-                    self.assertEqual((root / filename).read_text(), '{"editor":true}')
+                    self.assertEqual((root / filename).read_text(), edits[-1])
                 self.assertFalse(list(moved.iterdir()))
 
     def test_conflicting_hook_write_retracts_only_this_launches_new_servers(self):
         """Rollback must preserve a sibling's server and any settings edited after publication."""
+        self.enterContext(mock.patch("time.sleep"))
         path = self.root / "hooks.json"
         write = bridge.atomicio.write_shared_json
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
@@ -1175,6 +1209,34 @@ input()
                 self.assertEqual(servers[ISOLATED], bridge.server_entry(ISOLATED))
                 self.assertEqual(PERSONAL in servers, edited)
                 self.assertEqual(path.read_bytes(), b'{"enabled":true,"hooks":{},"owner":true}')
+
+    def test_a_save_during_browser_rollback_keeps_the_edit_and_the_hook_failure(self):
+        """An editor racing rollback cannot strand an unobserved server or hide a recovery path."""
+        write = bridge.atomicio.write_shared_json
+
+        def save(path, doc, *args, **kwargs):
+            if path.name == "hooks.json":
+                raise bridge.SharedFileConflict("hooks still busy")
+            if ISOLATED not in doc["mcpServers"] and "editor" not in doc:
+                path.write_text(json.dumps({**json.loads(path.read_bytes()), "editor": True}))
+                raise bridge.SharedFileConflict(f"concurrent files preserved in {path.parent}/saved")
+            write(path, doc, *args, **kwargs)
+
+        with (mock.patch.object(bridge.atomicio, "write_shared_json", save), mock.patch("time.sleep"),
+              contextlib.redirect_stderr(io.StringIO()) as warnings,
+              self.assertRaisesRegex(bridge.SharedFileConflict, "hooks still busy"),
+              bridge.registrations(self.root, {ISOLATED}, ["Stop"])):
+            self.fail("started without a working registration")
+        self.assertIn(str(self.root / "saved"), warnings.getvalue())
+        self.assertEqual(json.loads(self.registry.read_bytes()), {**self.original, "editor": True})
+
+    def test_next_launch_names_a_hook_edit_left_by_an_observer(self):
+        """Detached retirement must leave the saved hook file discoverable to a plain launch."""
+        saved = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=self.root)) / "hooks.json"
+        saved.write_text("editor's copy")
+        with contextlib.redirect_stderr(io.StringIO()) as warnings, bridge.registrations(self.root, (), launch={}):
+            self.assertIn(str(saved.parent), warnings.getvalue())
+        self.assertEqual(saved.read_text(), "editor's copy")
 
     def test_hook_lifetime_respects_disablement_and_edits(self):
         """Never enable another hook, restore a deleted one or remove customized actions."""

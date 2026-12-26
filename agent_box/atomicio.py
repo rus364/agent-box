@@ -448,13 +448,17 @@ def _restore_displaced_file(staged, path, candidate, contents, attributes, can_d
     return ours
 
 
+class UnpublishedChange(SharedFileConflict):
+    """The proposed edit was never installed or its exchange was successfully undone."""
+
+
 def _require_shared_snapshot(path, original_stat, conflict):
     try:
         current = path.lstat()
     except FileNotFoundError:
-        raise SharedFileConflict(conflict) from None
+        raise UnpublishedChange(conflict) from None
     if not os.path.samestat(current, original_stat) or current.st_ctime_ns != original_stat.st_ctime_ns:
-        raise SharedFileConflict(conflict)
+        raise UnpublishedChange(conflict)
 
 
 def _snapshot_attributes(path, original_stat, conflict):
@@ -463,7 +467,7 @@ def _snapshot_attributes(path, original_stat, conflict):
         attributes = _shared_attributes(path)
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENODATA:
-            raise SharedFileConflict(conflict) from None
+            raise UnpublishedChange(conflict) from None
         raise
     _require_shared_snapshot(path, original_stat, conflict)
     return attributes
@@ -529,7 +533,7 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
         except (OSError, AgentBoxError) as exc:
             disposable = _matches_exchanged_file(staged, candidate, proposed, candidate_attributes)
             if original is None and isinstance(exc, FileExistsError):
-                raise SharedFileConflict(conflict) from None
+                raise UnpublishedChange(conflict) from None
             if not (disposable and exchanged and protect_writers):
                 raise
             # Only native role files tolerate a temporary absence. A missing
@@ -540,7 +544,7 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
             if not _retire_shared_entry(path, lambda claimed: matches(
                     claimed, original_stat, original, attributes),
                     retain=recoveries if retain else None, replacement=staged):
-                raise SharedFileConflict(conflict) from None
+                raise UnpublishedChange(conflict) from None
             exchanged = False
         if not exchanged:
             disposable = not os.path.lexists(staged)
@@ -566,7 +570,7 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
         if _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
             disposable = _restore_displaced_file(staged, path, candidate, proposed, candidate_attributes, can_discard)
         if disposable:
-            raise SharedFileConflict(conflict)
+            raise UnpublishedChange(conflict)
         raise SharedFileConflict(f"{conflict}; concurrent files preserved in {directory}")
     except OSError as exc:
         saved = "" if disposable else f"; displaced files preserved in {directory}"

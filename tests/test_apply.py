@@ -2178,6 +2178,17 @@ class ApplyConfigTests(unittest.TestCase):
         cli.config_apply()
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
 
+    def test_config_apply_acknowledges_a_silent_tracker_refresh(self):
+        """A changed tracker token reaches the runtime even when no integration reports a change."""
+        config = self._enabled()
+        runtime.apply_config(config)
+        config.tracker.connections["vikunja"].token = "renewed"
+        config_module.save_config(config)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.config_apply()
+        self.assertIn("renewed", (runtime.TRACKER_RUNTIME_DIR / "config.json").read_text())
+        self.assertEqual(output.getvalue(), "agent-box: configuration applied\n")
+
     def test_saved_defaults_make_setup_available_without_workflow(self):
         """A regular session can discover setup after the first save, even on a tracker-free host."""
         with (mock.patch.object(upgrades, "in_session", return_value=False),

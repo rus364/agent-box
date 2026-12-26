@@ -324,6 +324,21 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 env = {SOCKET_ENV: endpoint, display: "existing-display"}
                 self.assertIs(agy.login_environment(["login"], env), env)
 
+    def test_unavailable_link_directory_does_not_stop_a_launch(self):
+        """Forwarding is optional. The box and its nested sessions must agree that it is off."""
+        self.config._project_base = Config()
+        self.config.box.links.enabled = self.config._project_base.box.links.enabled = True
+        self.config._launch = {"links": True}
+        with (mock.patch.object(runtime.links, "LINKS_RUNTIME_DIR", self.root / "missing/links"),
+              mock.patch.object(runtime, "warn") as warn):
+            launch = self.plan_launch(["agy", "login"])
+        self.assertEqual(sum("without host link forwarding" in str(call) for call in warn.call_args_list), 1)
+        self.assertEqual(launch.args[2], [agy.BINARY, "login"])
+        self.assertNotIn("missing/links", str(launch.args[0].create_argv))
+        self.assertNotIn(runtime.links.SOCKET_ENV, str(launch.args[0].create_argv))
+        self.assertFalse(runtime.workspace_box_policy(launch.args[0])["box"]["links"]["enabled"])
+        self.assertFalse(self.config._project_base.box.links.enabled or self.config._launch["links"])
+
     def test_state_always_mounted_and_old_box_rejected(self):
         """Every new box mounts workspace state and an old box gives stop and relaunch commands."""
         created, *_ = self.plan_launch(["shell"]).args

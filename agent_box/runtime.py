@@ -1131,7 +1131,11 @@ def prepare_container_lifetime_state(
         links.prepare(runtime_state.root.name)
     else:
         # The name can be reused before the old broker's liveness check.
-        links.stop(runtime_state.root.name)
+        # This box does not mount the socket, so a busy broker cannot serve it.
+        try:
+            links.stop(runtime_state.root.name)
+        except (OSError, ValueError) as exc:
+            warn(f"could not stop the previous link broker: {exc}")
     if config.tracker.enabled or config.workflow.enabled:
         if workflow_seed is not None:
             workflow_seed.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2564,19 +2568,22 @@ def withhold_from_nested_box(config: Config) -> list[str]:
     if not inside_box():
         return []
     warnings = [message for name, message in NESTED_WITHHELD.items() if getattr(config.box, name).enabled]
+    withhold_box_features(config, NESTED_WITHHELD)
+    return warnings
+
+
+def withhold_box_features(config, names):
     # Every layer, even where a project switched one off: the snapshot
     # renders from the layer beneath the project, and replays the session's
     # launch flags over the box policy.
     for layer in (config, getattr(config, "_project_base", config)):
         policy = getattr(layer, "_box_policy", None)
-        for name in NESTED_WITHHELD:
+        for name in names:
             setattr(layer.box, name, replace(getattr(layer.box, name), enabled=False))
             if policy is not None:
                 policy["box"][name]["enabled"] = False
-        for name in NESTED_WITHHELD:
             if getattr(layer, "_launch", {}).get(name):
                 layer._launch[name] = False
-    return warnings
 
 
 def nested_launch_options(options):
@@ -4891,6 +4898,13 @@ def _runtime_main(
     if errors:
         raise AgentBoxError(errors[0])
     if existing is None:
+        if config.box.links.enabled:
+            # The socket directory is part of the box's mounts, so forwarding is settled before they are planned.
+            try:
+                links.prepare_directory(workspace_identity(workspace))
+            except (OSError, ValueError) as exc:
+                withhold_box_features(config, ("links",))
+                nested.append(f"this box starts without host link forwarding: {exc}; open displayed links manually")
         # Creation repeats this under its lock; an unreadable record is known now.
         last_box_config(runtime_state, config, require_readable=True)
         prepare_network(config)
@@ -5962,9 +5976,13 @@ def _allow_host_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
 
-def retry_shared_change(operation, *args, retry=True, **kwargs):
+def retry_shared_change(operation, *args, retry=True, pinned=None, **kwargs):
     """Retry before an integration collects errors as text. Uninstall keeps its original stop conditions."""
-    return retried(lambda: operation(*args, **kwargs), SharedFileConflict, warn,
+    def report(line):
+        # A preserved edit must still be findable after the provider closes its directory descriptor.
+        warn(line if pinned is None else line.replace(str(pinned), os.path.realpath(pinned)))
+
+    return retried(lambda: operation(*args, **kwargs), SharedFileConflict, report,
                    delays=FILE_RACE_DELAYS if retry else ())
 
 

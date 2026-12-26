@@ -358,6 +358,23 @@ def _scout_recovery(home, messages, location=None):
         messages.append(f"MiniMax: cannot access scout recovery notes in {notes}: {exc}")
 
 
+def _recovery_names(folder):
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if RECOVERY_DIRECTORY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                yield entry.name
+
+
+def warn_preserved_edits(folder, directory):
+    """Detached observers have no terminal. Surface their recovery directories at the next launch."""
+    from .runtime import warn
+    try:
+        for name in _recovery_names(folder):
+            warn(f"Inspect preserved profile edits in {directory / name}")
+    except OSError as exc:
+        warn(f"Could not check for preserved edits in {directory} ({exc.strerror})")
+
+
 def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
     """Pin both nested directories. Writers hold the account lock."""
     spec = None if check else mcode_scout(models)
@@ -381,10 +398,8 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
             location = Path(os.readlink(f"/proc/self/fd/{fd}"))
         directory = Path(f"/proc/self/fd/{fd}")
         previous = len(messages)
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                if RECOVERY_DIRECTORY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                    messages.append(f"MiniMax: inspect preserved scout files in {directory}/{entry.name}")
+        for name in _recovery_names(fd):
+            messages.append(f"MiniMax: inspect preserved scout files in {directory}/{name}")
         path = directory / "agent.md"
         try:
             from .mcode_bridge import profile_idle

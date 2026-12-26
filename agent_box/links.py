@@ -490,9 +490,13 @@ def private_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def prepare(workspace_id: str) -> None:
+def prepare_directory(workspace_id: str) -> None:
     private_directory(LINKS_RUNTIME_DIR)
     private_directory(directory(workspace_id))
+
+
+def prepare(workspace_id: str) -> None:
+    prepare_directory(workspace_id)
     # A recreated box must not inherit an old broker's host-opening policy.
     stop(workspace_id)
 

@@ -1,6 +1,7 @@
 """A shared Antigravity MCP registry leaves each browser grant with its provider process."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -164,6 +165,105 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(pending))
         self.assertEqual(self.registry.read_bytes(), b"")
         self.assertEqual(self.registry.stat().st_ctime_ns, before.st_ctime_ns)
+
+    @contextlib.contextmanager
+    def _save_during_publication(self):
+        write = agy_settings.write_shared_text
+        edited = False
+
+        def save(path, *args, **kwargs):
+            nonlocal edited
+            if not edited:
+                edited = True
+                path.write_text(json.dumps({**json.loads(path.read_bytes()), "editor": True}))
+            write(path, *args, **kwargs)
+
+        with (mock.patch.object(agy_settings, "write_shared_text", save), mock.patch("time.sleep") as pause,
+              contextlib.redirect_stderr(io.StringIO()) as warnings):
+            yield pause
+        self.assertIn(str(self.registry), warnings.getvalue())
+        self.assertNotIn("/proc/self/fd/", warnings.getvalue())
+
+    def test_browser_registration_merges_a_save_before_publication(self):
+        """An editor changing unrelated settings must not cost this launch its browser."""
+        self.registry.parent.mkdir()
+        self.registry.write_text("{}")
+        with (mock.patch.object(agy_bridge, "_start_observer"), self._save_during_publication(),
+              agy_bridge._registration(self.root, {self.isolated: ["fixture"]})):
+            data = json.loads(self.registry.read_bytes())
+            self.assertTrue(data["editor"])
+            self.assertIn(self.isolated, data["mcpServers"])
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+
+    def test_editor_winning_exclusive_creation_keeps_its_identical_browser(self):
+        """An editor's identical first save must never count as our successful publication."""
+        write = agy_settings.write_shared_text
+
+        def save(path, rendered, *args, **kwargs):
+            path.write_text(rendered)
+            write(path, rendered, *args, **kwargs)
+
+        with (mock.patch.object(agy_settings, "write_shared_text", save), mock.patch("time.sleep"),
+              mock.patch.object(agy_bridge, "_start_observer"),
+              agy_bridge._registration(self.root, {self.isolated: ["fixture"]})):
+            original = self.registry.read_bytes()
+        self.assertEqual(self.registry.read_bytes(), original)
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+
+    def test_failed_exec_retires_the_browser_even_during_a_save(self):
+        """A launch that returns before exec must clean up without waiting for another session."""
+        with contextlib.ExitStack() as launch:
+            launch.enter_context(mock.patch.object(agy_bridge, "_start_observer"))
+            launch.enter_context(agy_bridge._registration(self.root, {self.isolated: ["fixture"]}))
+            with self._save_during_publication():
+                launch.close()
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+
+    def test_cleanup_retry_preserves_a_sibling_that_joined_during_the_wait(self):
+        """A cleanup wait must release the directory and recheck which session is last."""
+        browsers = {self.isolated: ["fixture"]}
+        self.enterContext(mock.patch.object(agy_bridge, "_start_observer"))
+        with contextlib.ExitStack() as first, contextlib.ExitStack() as sibling:
+            first.enter_context(agy_bridge._registration(self.root, browsers))
+
+            def join(_delay):
+                folder = os.open(self.registry.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(folder)
+                sibling.enter_context(agy_bridge._registration(self.root, browsers))
+
+            with self._save_during_publication() as pause:
+                pause.side_effect = join
+                first.close()
+            self.assertIn(self.isolated, json.loads(self.registry.read_bytes())["mcpServers"])
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+
+    def test_last_observer_retires_the_browser_even_during_a_save(self):
+        """A detached session may have no further launch to finish a contested retirement."""
+        self.registry.parent.mkdir()
+        agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+        folder = os.open(self.registry.parent, os.O_RDONLY | os.O_DIRECTORY)
+        lock = os.open(agy_bridge.LOCK, os.O_RDONLY | os.O_CREAT, 0o600, dir_fd=folder)
+        request = {"pid": os.getppid(), "folder": folder, "lock": lock, "browsers": {}}
+        with (mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))),
+              mock.patch.object(agy_bridge.socket, "socket"), mock.patch.object(agy_bridge, "_serve"),
+              self._save_during_publication()):
+            agy_bridge.watch()
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+
+    def test_next_launch_names_a_registry_edit_left_by_an_observer(self):
+        """A detached observer has no terminal on which to show the preserved copy."""
+        self.registry.parent.mkdir()
+        saved = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=self.registry.parent)) / self.registry.name
+        saved.write_text("editor's copy")
+        with (mock.patch.object(agy_bridge, "_start_observer"), contextlib.redirect_stderr(io.StringIO()) as warnings,
+              agy_bridge._registration(self.root, {self.isolated: ["fixture"]})):
+            self.assertIn(str(saved.parent), warnings.getvalue())
+        self.assertEqual(saved.read_text(), "editor's copy")
 
     def test_redirected_profile_with_mcp_receipt_reports_cleanup_until_restored(self):
         """Unowned registries are left alone and recorded registrations survive a directory redirect."""

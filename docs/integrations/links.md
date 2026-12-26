@@ -24,7 +24,8 @@ it needs `agent-box stop`. Detached sessions keep it until the box ends. Browser
 profiles and host commands are not exposed. Nested boxes have no broker and
 only print links. If the broker fails to start, agent-box warns and prints
 links. The next join or attachment retries forwarding using the box's original
-settings.
+settings. If the socket directory is unavailable, the box is created without
+forwarding.
 
 Automatic opening stays off until the box stops if any session is remote or
 headless or the broker lost its settings. If agent-box cannot disable automatic

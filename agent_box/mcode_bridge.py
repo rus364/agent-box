@@ -238,9 +238,14 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
 
 
 def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None,
-              active_scout=None, retry_reads=True, *, check=False, report=None):
+              active_scout=None, retry=True, *, check=False, report=None):
+    from .runtime import retry_shared_change
     if report is None:
         report = []
+
+    def registry(operation, wanted, retiring, **options):
+        return retry_shared_change(operation, directory, wanted, retiring, check, pinned=directory,
+                                   retry=retry, **options)
 
     def reconcile_scout():
         from .agent_profiles import sync_mcode
@@ -275,16 +280,19 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             if only_pending and not pending:
                 continue
             if filename == "mcp.json":
-                report.extend(reconcile_servers(directory, names, retiring, check, added=added, retry=retry_reads))
+                report.extend(registry(reconcile_servers, names, retiring, added=added))
             else:
-                report.extend(reconcile_hooks(directory, events, retiring, check, retry=retry_reads))
+                report.extend(registry(reconcile_hooks, events, retiring))
             if retiring and not wanted and pending and not check:
                 atomicio.retire_shared_symlink(marker, lambda dest: dest == filename)
-        except SharedFileConflict:
+        except SharedFileConflict as exc:
             if added:
                 # A sibling can still need other registrations, even when
                 # this launch failed before acquiring its observer.
-                reconcile_servers(directory, (), True, False, scope=added)
+                try:
+                    registry(reconcile_servers, (), True, scope=added)
+                except (AgentBoxError, OSError, ValueError) as rollback:
+                    exc.add_report([f"MiniMax: cannot roll back browser registrations: {rollback}"])
             raise
         except (ValueError, OSError, AgentBoxError) as exc:
             if wanted or pending:
@@ -398,10 +406,9 @@ def handler_count(hooks):
     return count
 
 
-def reconcile_hooks(directory, events, retiring, check, *, retry):
-    from .runtime import retry_shared_change
+def reconcile_hooks(directory, events, retiring, check):
     path = directory / "hooks.json"
-    data, info = retry_shared_change(atomicio.read_shared_file, path, retry=retry)
+    data, info = atomicio.read_shared_file(path)
     if data is not None and len(data) > HOOK_BYTES:
         # Reformatting an ignored file could activate unrelated commands.
         raise ValueError("hook settings exceed 256 KiB")
@@ -443,11 +450,11 @@ def reconcile_hooks(directory, events, retiring, check, *, retry):
     return report
 
 
-def reconcile_servers(directory, names, retiring, check, *, added=None, scope=None, retry=False):
+def reconcile_servers(directory, names, retiring, check, *, added=None, scope=None):
     """Only the last launch removes exact registrations. Preserve edited entries."""
-    from .runtime import BROWSER_MCP_SERVER_NAME, retry_shared_change
+    from .runtime import BROWSER_MCP_SERVER_NAME
     path = directory / "mcp.json"
-    data, info = retry_shared_change(atomicio.read_shared_file, path, retry=retry)
+    data, info = atomicio.read_shared_file(path)
     doc = atomicio.parse_shared_json(data) if data is not None else {}
     if not isinstance(doc, dict) or not isinstance(doc.setdefault("mcpServers", {}), dict):
         raise ValueError("expected an mcpServers object")
@@ -610,13 +617,13 @@ def check_profile():
 
 
 def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None,
-                  preserved=None, active_scout=None, retry_reads=True):
+                  preserved=None, active_scout=None, retry=True):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
         notices = [] if preserved is not None else None
-        session = (pinned, names, events, retiring, skills, only_pending, scout, notices, active_scout, retry_reads)
+        session = (pinned, names, events, retiring, skills, only_pending, scout, notices, active_scout, retry)
         report = runtime.apply_config(None, mcode_session=session)
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
@@ -634,7 +641,7 @@ def cleanup_profile(directory, *, only_pending=False, preserved=None):
             if not idle(lock):
                 return []
             # Host apply already retries the whole scan. Uninstall stops on a contested file.
-            return apply_profile(directory, folder, only_pending=only_pending, preserved=preserved, retry_reads=False)
+            return apply_profile(directory, folder, only_pending=only_pending, preserved=preserved, retry=False)
     except (FileNotFoundError, BlockingIOError):
         return []
     except SharedFileConflict:
@@ -719,6 +726,7 @@ def retire_profile(directory, folder, lock, active_scout):
 @contextlib.contextmanager
 def registrations(directory, names, events=(), skills=None, *, session=True, launch=None, scout=None, observer=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
+    from .agent_profiles import ScoutDirectory, warn_preserved_edits
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock), contextlib.ExitStack() as stack:
         claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
@@ -729,6 +737,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield []
             return
+        warn_preserved_edits(folder, directory)
         expected = launch.get("skills_identity") if launch else None
         warning = stack.enter_context(skill_view(skills, launch is not None, expected))
         claim_skills(lock, None if warning else skills)
@@ -744,7 +753,6 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         installed = False
         try:
             source = SKILLS_VIEW if skills and not warning else None
-            from .agent_profiles import ScoutDirectory
             lifetime = stack.enter_context(contextlib.ExitStack())
             active_scout = ScoutDirectory(lifetime)
             if not retiring:

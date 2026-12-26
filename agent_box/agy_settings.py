@@ -10,7 +10,8 @@ import re
 import stat
 
 from . import claude_settings, paths
-from .atomicio import parse_shared_json, read_shared_file, retire_shared_file, write_shared_json, write_shared_text
+from .atomicio import (UnpublishedChange, json_bytes, parse_shared_json, read_shared_file, retire_shared_file,
+                       write_shared_json, write_shared_text)
 from .errors import AgentBoxError
 from .mounts import verify_mounted_object
 
@@ -336,9 +337,17 @@ def _publish(path, data, changed, original, info, marker_path=None, ownership=No
                 # Commit ownership only after publication. A crash between the
                 # two writes can be resolved from the exact shared-file bytes.
                 pending = {"before": _digest(original), "after": _digest(rendered.encode()), "added": added}
-                write_shared_json(marker_path, {"added": owned, "pending": pending}, marker, marker_info)
+                receipt = {"added": owned, "pending": pending}
+                write_shared_json(marker_path, receipt, marker, marker_info)
                 try:
                     write_shared_text(path, rendered, original, info, **write_options)
+                except UnpublishedChange:
+                    # An editor won before publication. Revoke only our pending claim, even
+                    # when the editor saved exactly the entries we were about to install.
+                    current, stamp = read_shared_file(marker_path)
+                    if current == json_bytes(receipt):
+                        _write_marker(marker_path, owned, current, stamp)
+                    raise
                 except Exception:
                     # A failed exchange can leave either version in place.
                     # Settle a known version and preserve evidence on ambiguity.

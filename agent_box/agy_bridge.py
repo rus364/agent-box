@@ -14,7 +14,7 @@ import sys
 import time
 
 from . import agy, agy_settings, browser, browser_client, host_k3s, notify, paths, personal_browser, pidfd
-from .errors import AgentBoxError, SharedFileConflict
+from .errors import AgentBoxError
 
 LOCK = ".agent-box-agy.lock"
 CLIENT = Path(browser_client.__file__).read_text(encoding="utf-8")
@@ -191,6 +191,16 @@ def _display(message, folder, directory):
     return str(message).replace(str(_registry(folder).parent), str(directory))
 
 
+def _finish_registration(folder):
+    from .runtime import retry_shared_change, warn
+    pinned = _registry(folder).parent
+    try:
+        # A sibling can join during the wait. Recheck idleness under the folder lock each time.
+        retry_shared_change(_retire, folder, pinned=pinned)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        warn(f"Antigravity browser cleanup pending: {_display(exc, folder, os.readlink(pinned))}")
+
+
 def cleanup(root, *, report=None, retry=False):
     from .runtime import retry_shared_change
 
@@ -213,13 +223,10 @@ def cleanup(root, *, report=None, retry=False):
         agy_settings._check_directory(root, path)
         if not os.path.samestat(os.fstat(folder), directory.lstat()):
             raise ValueError("the configuration directory changed")
-        try:
-            return _retire(folder)
-        except SharedFileConflict as exc:
-            raise SharedFileConflict(_display(exc, folder, directory)) from exc
+        return _retire(folder)
 
     try:
-        lines = retry_shared_change(retire, retry=retry)
+        lines = retry_shared_change(retire, retry=retry, pinned=_registry(folder).parent)
         if report is not None:
             report.extend(_display(line, folder, directory) for line in lines)
     except (AgentBoxError, OSError, ValueError) as exc:
@@ -319,7 +326,7 @@ def watch():
     finally:
         os.close(lock)
         try:
-            _retire(folder)
+            _finish_registration(folder)
         finally:
             os.close(folder)
 
@@ -349,6 +356,8 @@ def _start_observer(folder, lock, browsers):
 
 @contextmanager
 def _registration(root, browsers):
+    from .agent_profiles import warn_preserved_edits
+    from .runtime import retry_shared_change
     if not _usable_interpreter(sys.executable):
         raise ValueError("cannot relaunch the agent-box Python interpreter")
     directory = paths.agy_config_dir(root)
@@ -366,11 +375,13 @@ def _registration(root, browsers):
         with _session_lock(folder, create=True) as lock:
             fcntl.flock(folder, fcntl.LOCK_EX)
             verify(lock)
+            warn_preserved_edits(folder, directory)
             retiring = idle(lock)
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
                 try:
-                    report = _reconcile(_registry(folder), browsers, retiring)
+                    path = _registry(folder)
+                    report = retry_shared_change(_reconcile, path, browsers, retiring, pinned=path.parent)
                 except (AgentBoxError, OSError, ValueError) as exc:
                     raise AgentBoxError(_display(exc, folder, directory)) from exc
                 observer = _start_observer(folder, lock, browsers)
@@ -385,8 +396,7 @@ def _registration(root, browsers):
                     observer.kill()
                     observer.wait()
                 fcntl.flock(lock, fcntl.LOCK_UN)
-                with suppress(AgentBoxError, OSError, ValueError):
-                    _retire(folder)
+                _finish_registration(folder)
     finally:
         os.close(folder)
 
