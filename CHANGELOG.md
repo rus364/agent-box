@@ -1,5 +1,29 @@
 # Release notes
 
+## 0.6.7
+
+- **Set speed per Codex subagent.** In new workflow sessions, a native Codex
+  subagent can run Fast while the coordinator runs at standard speed, or vice
+  versa. If the spawn tool lacks `service_tier`, the coordinator retries with
+  a managed launch.
+- **Choose speed for any workflow model, provider or named API.** The menu,
+  session pins and `--model` accept `inherit` (the default), `standard` (turn
+  Fast off) and `fast` (request Fast). Changing models keeps your speed choice.
+- Codex and Claude Code can request either speed through named APIs. Claude
+  Code needs a managed launch for explicit speed. Freehand supports both
+  speeds with OpenAI Responses and named OpenAI Chat endpoints. The CLI and
+  endpoint determine availability and cost.
+- MiniMax Code, Antigravity CLI and Freehand's Anthropic API route can only
+  run with `inherit`. For other speeds, agent-box reports the unsupported
+  setting at launch.
+  [Models and routing](docs/integrations/workflow.md#models-and-routing)
+- **Freehand 0.2.0.** For managed Freehand roles on the host, install
+  `freehand-ai==0.2.0`. If you enabled Freehand in the workspace image,
+  rebuild it with `agent-box build` or let the next new box do it automatically.
+- No configuration reset is needed. Current sessions keep running. When you
+  finish, reopen host sessions and run `agent-box stop` before relaunching
+  existing workspace boxes.
+
 ## 0.6.6
 
 - **Use Fast with new Codex and Claude models.** You can now save Fast for
