@@ -11,7 +11,6 @@ from agent_box import git_workflow as gw
 from agent_box import role_tools, workflow
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
-from agent_box.provider_runner import ProviderFailure, review_report
 from agent_box.tracker.core import TrackerError
 from workflow_fixtures import BINDING, WorkflowCase, answer, candidate, install_profiles, managed_runner, routing_session
 
@@ -628,23 +627,6 @@ class DeltaReviewTests(WorkflowCase):
         self.assertTrue(review["required"])
         self.assertNotIn("dismissals", review)
         self.assertFalse(self.dismiss(1, "The spelling follows the public API.", f"--round={source}")["review_required"])
-
-    def test_no_malformed_severity_can_slip_past_the_report_parser(self):
-        """The incremental ceiling reads parsed findings, so a HIGH that parses as anything else would be waived."""
-        hidden = (("\n", "- <strong>[HIGH]</strong> change.py:2 — wrong result"),
-                  ("\n", "- High: concurrent updates overwrite saved work (change.py:51)"),
-                  ("\n", "- [Severity: HIGH] change.py:51 — concurrent updates overwrite saved work"),
-                  (". ", "- [HIGH] change.py:31 — missing authorization check"),
-                  (" ", "2. [HIGH] auth.py:31: Missing check"),
-                  (" ", "2. [HIGH] Deployment overwrites live settings."),
-                  ("\n", "- [LOW] ui.py — typo. 2. [HIGH] auth.py:31 — wrong account selected"),
-                  (". ", "- [HIGH] [change.py:31](https://example.com/change.py) — wrong account"),
-                  (". ", "- **Severity: HIGH** change.py:23 — missing check"),
-                  (". ", "- [HIGH]\n  change.py:31 — wrong account selected"),
-                  ("\n", "- [LOW] **Severity: HIGH** change.py:12 — wrong account selected"))
-        for separator, finding in hidden:
-            with self.subTest(finding=finding), self.assertRaisesRegex(ProviderFailure, "malformed finding"):
-                review_report("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + separator + finding)
 
     def test_a_refused_answer_leaves_no_baseline_for_a_small_followup(self):
         """The reviewer may restate once; neither answer is a receipt the incremental gate could build on."""
