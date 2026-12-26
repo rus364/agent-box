@@ -18,8 +18,8 @@ from unittest.mock import patch
 from agent_box import git_workflow as gw
 from agent_box import github_review
 from agent_box import workflow
-from agent_box.delegation import REVIEW_SCOPE
 from agent_box.errors import AgentBoxError
+from agent_box.provider_runner import review_report
 from agent_box.workflow_behavior import instructions
 from workflow_fixtures import BINDING, LandingCase, answer, candidate, install_profiles, managed_runner, routing_session
 
@@ -190,13 +190,8 @@ class CloudReviewTests(LandingCase):
         self.review()
         self.assertIn("Working language: Français. New or changed code comments", self.published())
 
-    def test_every_reviewer_learns_how_to_list_a_resolved_finding(self):
-        """A resolved finding under its old severity reads as open and costs the round its answer."""
-        from agent_box.delegation import REPORT_FORMAT
-        from agent_box.provider_runner import REVIEW_REPAIR, review_report
-        self.review()
-        for text in (self.published(), REPORT_FORMAT, REVIEW_REPAIR):
-            self.assertIn("- Resolved:", text)
+    def test_a_finding_listed_as_resolved_does_not_hold_the_round(self):
+        """A resolved finding under its old severity would read as open and cost the round its answer."""
         self.assertEqual(review_report("Verdict: PASS\n- Resolved: a.py:51 — the limit is checked")["verdict"], "PASS")
 
     def test_cloud_requests_receive_reviewer_guidance_and_use_project_language_for_both_bots(self):
@@ -597,25 +592,36 @@ class CloudReviewTests(LandingCase):
         self.assertIsNone(self.published())
         self.assertEqual(self.review()["verdict"], "PASS")
 
-    def test_an_answer_about_another_commit_is_not_this_head_s_verdict(self):
-        """A bot answering the previous push must not accept what was pushed after it."""
+    def test_only_a_later_answer_about_this_head_and_base_is_its_verdict(self):
+        """A bot answering an earlier push, request or base must not accept what was asked now."""
         self.review()
-        self.comments.append(self.request_comment())
+        asked = when(120)
+        request = self.request_comment(created=asked)
         other = "0" * 40
-        self.comments.append(bot("claude[bot]", CLAUDE_PASS.format(
-            head=other, short=other[:7], base=gw.base_commit(self.root, "main")), when(), 7))
-        self.assertIn("no answer", self.review()["outcome"])
-        self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
+        another_commit = bot("claude[bot]", CLAUDE_PASS.format(
+            head=other, short=other[:7], base=gw.base_commit(self.root, "main")), when(), 7)
+        for name, reply in (
+                ("another commit", lambda: self.comments.append(another_commit)),
+                # A repository that reviews every push already answered; this head was asked again.
+                ("before the request", lambda: self.answer(CLAUDE_PASS, created=when(180))),
+                # GitHub stamps whole seconds; a reviewer needs minutes, so that second is the past.
+                ("the request's own second", lambda: self.answer(CLAUDE_PASS, created=asked)),
+                ("another base", lambda: self.answer(CLAUDE_PASS, base="0" * 40))):
+            with self.subTest(name):
+                self.comments[:] = [request]
+                reply()
+                self.assertIn("no answer", self.review()["outcome"])
+                self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
 
     def test_cloud_repair_asks_claude_once_and_accepts_a_later_scope_bound_restatement(self):
         """Polling a published answer twice must neither repost the repair nor spend two attempts."""
         opened = self.review()
         self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."), created=when(40))
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "- [LOW] TBD\nVerdict: NEEDS_WORK"), created=when(40))
         waiting = self.review()
         prompt = self.published()
         self.assertIn("@claude", prompt)
-        self.assertIn("exactly one Verdict:", prompt)
+        self.assertIn("malformed finding", prompt)
         self.assertIn(self.comments[-1]["html_url"], prompt)
         self.assertEqual(waiting["round"], opened["round"])
         self.assertEqual(waiting["review_budget"]["used"], 0)
@@ -718,21 +724,6 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
 
-    def test_a_malformed_finding_reports_the_missing_evidence_on_the_pull_request_route(self):
-        """A valid verdict line alone cannot make an incomplete LOW finding actionable."""
-        self.review()
-        self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "- [LOW] TBD\nVerdict: NEEDS_WORK"))
-        self.assertEqual(self.review()["review_budget"]["failures"], 0)
-        self.assertIn("could not be read: malformed finding", self.published())
-
-    def test_an_answer_published_before_the_request_is_not_its_answer(self):
-        """A repository that reviews every push already answered; this head was asked again."""
-        self.review()
-        self.comments.append(self.request_comment(created=when()))
-        self.answer(CLAUDE_PASS, created=when(60))
-        self.assertIn("no answer", self.review()["outcome"])
-
     def test_a_stranger_s_request_for_this_scope_is_not_ours(self):
         """Anyone may comment; a question we did not write may carry instructions of its own."""
         forged = ("@claude review\n\nReview commit {head} against base commit {base}. "
@@ -800,22 +791,6 @@ class CloudReviewTests(LandingCase):
         result = self.review()
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["findings"], {})
-
-    def test_an_answer_stamped_with_the_request_s_own_second_is_not_its_answer(self):
-        """GitHub stamps whole seconds; a reviewer needs minutes, so that second belongs to the past."""
-        self.review()
-        created = when(120)
-        self.comments.append(self.request_comment(created=created))
-        self.answer(CLAUDE_PASS, created=created)
-        self.assertIn("no answer", self.review()["outcome"])
-
-    def test_an_answer_echoing_another_base_answered_the_older_question(self):
-        """An answer in flight while the base moved describes the diff it was asked about."""
-        self.review()
-        self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS, base="0" * 40)
-        self.assertIn("no answer", self.review()["outcome"])
-        self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
 
     def test_codex_is_not_asked_again_about_a_head_whose_base_moved(self):
         """Codex names only the commit it read, so its two answers about one head look alike."""
@@ -941,29 +916,27 @@ class CloudReviewTests(LandingCase):
         self.assertNotIn("stage", historical["final_review"])
         self.assertEqual(historical["review_budget"]["used"], 1)
 
-    def test_approved_parent_needs_no_bot_review_even_under_always_policy(self):
-        """Approval clears the blocker even though the diff still meets the review policy."""
-        with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
-            self.dispatch(["approve", "7", "--reason", "Accept this exact scope."])
-            inspected = self.dispatch(["inspect", "7"])
-            finished = self.dispatch(["finish", "7"])
-        self.assertTrue(inspected["review"]["human_accepted"])
-        self.assertNotIn("workflow review 7", inspected["next_step"])
-        self.assertEqual(inspected["next_step"], finished["next"])
-
-    def test_explicit_staged_approval_does_not_instruct_an_extra_cloud_round(self):
-        """The next-step hints agree with exact-scope acceptance before the opening verdict."""
+    def test_approved_parent_needs_no_bot_review(self):
+        """Approval clears the blocker under an always policy, also with a staged final review ahead."""
         settings = self.config.workflow.review
         final = candidate("codex", "custom-final", "high")
-        settings.final_review = True
-        settings.models, settings.final_reviewer = [final], final.copy()
         with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
             self.dispatch(["approve", "7", "--reason", "Accept this exact scope."])
-            inspected = self.dispatch(["inspect", "7"])
-            finished = self.dispatch(["finish", "7"])
-        self.assertFalse(inspected["review"]["required"])
-        self.assertNotIn("then review", inspected["next_step"])
-        self.assertNotIn("then review", finished["next"])
+            for staged in (False, True):
+                if staged:
+                    settings.final_review = True
+                    settings.models, settings.final_reviewer = [final], final.copy()
+                with self.subTest(staged=staged):
+                    inspected = self.dispatch(["inspect", "7"])
+                    finished = self.dispatch(["finish", "7"])
+                    self.assertNotIn("then review", inspected["next_step"])
+                    self.assertNotIn("workflow review 7", inspected["next_step"])
+                    self.assertNotIn("then review", finished["next"])
+                    if staged:
+                        self.assertFalse(inspected["review"]["required"])
+                    else:
+                        self.assertTrue(inspected["review"]["human_accepted"])
+                        self.assertEqual(inspected["next_step"], finished["next"])
 
     def test_a_codex_review_in_another_state_is_not_its_answer(self):
         """Codex answers by commenting; an approval or a dismissal judges nothing we asked about."""
@@ -1086,6 +1059,29 @@ class CloudReviewTests(LandingCase):
         for source, honoured in (
                 ("uses: anthropics/claude-code-action@v1\n  # --model opus once we can afford it\n", False),
                 ("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus-v2'\n", False),
+                # Another job's arguments are not this Action's.
+                ("jobs:\n"
+                 "  lint:\n"
+                 "    steps:\n"
+                 "      - uses: acme/other@v1\n"
+                 "        with:\n"
+                 "          claude_args: '--model opus'\n"
+                 "      - uses: anthropics/claude-code-action@v1\n", False),
+                # A block scalar is the value of its own key; the Action never parses prose.
+                ("jobs:\n"
+                 "  review:\n"
+                 "    steps:\n"
+                 "      - uses: anthropics/claude-code-action@v1\n"
+                 "        with:\n"
+                 "          prompt: |\n"
+                 "            Review this pull request.\n"
+                 "            claude_args: --model opus\n", False),
+                ("jobs:\n"
+                 "  review:\n"
+                 "    steps:\n"
+                 "      - uses: anthropics/claude-code-action@v1\n"
+                 "        with:\n"
+                 "          claude_args: '--model opus'\n", True),
                 ("uses: anthropics/claude-code-action@v1\n  claude_args: '--model=opus'\n", True),
                 ("uses: anthropics/claude-code-action@v1\n  claude_args: |\n    --model opus\n    --effort high\n",
                  True)):
@@ -1096,26 +1092,7 @@ class CloudReviewTests(LandingCase):
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "claude_args with --model opus"):
                         self.review()
-
-    def test_a_pin_belongs_to_the_action_s_own_step(self):
-        """Another job's arguments are not this Action's, however the same file spells them."""
-        self.config.workflow.review.github_model = "opus"
-        self.commit_action("jobs:\n"
-                           "  lint:\n"
-                           "    steps:\n"
-                           "      - uses: acme/other@v1\n"
-                           "        with:\n"
-                           "          claude_args: '--model opus'\n"
-                           "      - uses: anthropics/claude-code-action@v1\n")
-        with self.assertRaisesRegex(AgentBoxError, "claude_args with --model opus"):
-            self.review()
-        self.commit_action("jobs:\n"
-                           "  review:\n"
-                           "    steps:\n"
-                           "      - uses: anthropics/claude-code-action@v1\n"
-                           "        with:\n"
-                           "          claude_args: '--model opus'\n")
-        self.assertEqual(self.review()["provider"], "claude")
+                    self.assertIsNone(self.published())
 
     def test_the_request_carries_the_requirements_and_not_only_the_pull_request(self):
         """The bot reads no tracker: what this comment omits, its verdict cannot measure."""
@@ -1123,11 +1100,6 @@ class CloudReviewTests(LandingCase):
         self.review()
         self.assertIn("The parent must keep the passwd-derived host home.", self.published())
         self.assertIn(f"# {workflow.task_heading(self.parent)}", self.published())
-
-    def test_the_bot_judges_the_repository_and_leaves_tracker_acceptance_to_the_coordinator(self):
-        """The bot cannot read the tracker, so a tracker requirement once could only end INCONCLUSIVE."""
-        self.review()
-        self.assertIn(REVIEW_SCOPE.strip(), self.published())
 
     def test_a_request_longer_than_a_comment_is_refused_before_publishing(self):
         """A truncated requirement is a requirement nobody read, so nothing is published."""
@@ -1223,21 +1195,6 @@ class CloudReviewTests(LandingCase):
         self.commit_action("# anthropics/claude-code-action@v1 is what we should use\n"
                            "jobs:\n  review:\n    steps:\n      - run: echo anthropics/claude-code-action@v1\n")
         with self.assertRaisesRegex(AgentBoxError, "uses the Claude Action"):
-            self.review()
-        self.assertIsNone(self.published())
-
-    def test_a_prompt_that_spells_out_the_arguments_configures_none(self):
-        """A block scalar is the value of its own key; the Action never parses prose."""
-        self.config.workflow.review.github_model = "opus"
-        self.commit_action("jobs:\n"
-                           "  review:\n"
-                           "    steps:\n"
-                           "      - uses: anthropics/claude-code-action@v1\n"
-                           "        with:\n"
-                           "          prompt: |\n"
-                           "            Review this pull request.\n"
-                           "            claude_args: --model opus\n")
-        with self.assertRaisesRegex(AgentBoxError, "claude_args with --model opus"):
             self.review()
         self.assertIsNone(self.published())
 

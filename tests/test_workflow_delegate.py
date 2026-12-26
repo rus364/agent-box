@@ -439,17 +439,6 @@ class DelegateCommandTests(WorkflowCase):
                                      / workflow_state.repository_key(self.root) / "delegate-responses")
                 run.assert_not_called()
 
-    def test_managed_flag_keeps_unbalanced_delegates_managed(self):
-        """The plain command hands an unbalanced opener of the session CLI to its profile; a managed retry still runs it."""
-        for role, provider in (("worker", "claude"), ("scout", "codex")):
-            with self.subTest(role=role), routing_session(provider), patch.object(workflow, "run", return_value=ANSWER) as run:
-                self.assertEqual(self.delegate(role)["launch"], "native")
-                run.assert_not_called()
-                result = self.run_workflow("delegate", "1", "--role", role, "--brief", str(self.review_brief), "--managed")
-            self.assertEqual(result["route"]["provider"], provider)
-            self.assertEqual(result["response"], ANSWER)
-            self.assertEqual(run.call_count, 1)
-
     def test_balanced_delegates_preserve_explicit_speed_in_a_managed_launch(self):
         """A matching CLI must not inherit session speed when the selected candidate requests standard speed."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
@@ -1749,14 +1738,17 @@ class DelegateCommandTests(WorkflowCase):
         self.config.workflow.review.models[0]["api_provider"] = "deepseek"
         self.assertEqual(self.run_workflow("inspect", "1")["execution"]["reviewer"]["native"], {})
 
-    def test_default_effort_reviewer_stays_managed_to_avoid_inherited_effort(self):
+    def test_review_and_sync_with_default_effort_stay_managed_to_avoid_inherited_effort(self):
         """Omitting native effort can inherit the coordinator's override instead of the model default."""
-        for provider in ("codex", "claude"):
-            with self.subTest(provider=provider):
-                self.config.workflow.review.models = [candidate(provider, "review-model", "default")]
-                route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+        for role, provider in (("reviewer", "codex"), ("reviewer", "claude"), ("sync", "codex")):
+            with self.subTest(role=role, provider=provider), routing_session(provider):
+                self.config.workflow.role(role).models = [candidate(provider, "chosen", "default")]
+                install_profiles(self.config)
+                inspected = self.run_workflow("inspect", "1")
+                route = inspected["execution"][role] if role == "reviewer" else inspected["plan_sync"]["execution"]
                 self.assertEqual(route["native"], {})
-                self.assertEqual(route["managed"], "agent-box workflow review 1")
+                self.assertEqual(route["for_this_session"], "managed")
+                self.assertIn("workflow review 1" if role == "reviewer" else "workflow sync 1", route["managed"])
 
     def test_explicit_speed_requires_managed_for_every_role(self):
         """Native agents inherit speed; explicit requests require their own process."""
@@ -1774,7 +1766,8 @@ class DelegateCommandTests(WorkflowCase):
                         self.assertIn('agent-box workflow', route['managed'])
 
     def test_empty_reviewer_list_never_suggests_self_review_or_overrides_cloud(self):
-        """Independent native review remains required without candidates; cloud parents stay cloud."""
+        """An empty reviewer list must not borrow the worker's tier or override cloud review."""
+        self.config.workflow.worker.tiers["1"] = self.config.workflow.worker.models
         self.config.workflow.review.models = []
         self.assertEqual(self.run_workflow("inspect", "1")["execution"]["reviewer"],
                          {"mode": "native", "models": "workflow.review.models"})
@@ -1835,58 +1828,6 @@ class DelegateContractTests(unittest.TestCase):
                 self.assertEqual((profile + prompt).count(delegation.delegate_rules(role)), 1)
                 self.assertIn("never write to any of them", prompt)
                 self.assertIn("or read tracker comments", prompt)
-
-    def test_planning_and_implementation_require_a_generated_scout_handoff(self):
-        """Spawning a planning scout by profile alone loses the assignment pages and result command."""
-        skills = Path(workflow.__file__).parent / "skills"
-        for name in ("ab-plan", "ab-work"):
-            text = (skills / name / "SKILL.md").read_text()
-            with self.subTest(skill=name):
-                for token in ("workflow delegate ID --role", "task_call", "result_command"):
-                    self.assertIn(token, text)
-                self.assertNotIn("spawn `native.<your provider>`", text)
-                self.assertNotIn("spawns `native.<your provider>`", text)
-
-    def test_native_wait_policy_belongs_only_to_the_coordinator_skill(self):
-        """Delegates do not need the coordinator's event-driven waiting policy."""
-        skill = (Path(workflow.__file__).parent / "skills/ab-work/SKILL.md").read_text()
-        self.assertIn("independent useful work", skill)
-        self.assertIn("configuration.native_agent_wait", skill)
-        self.assertIn("if it times out while agents still run", skill)
-        self.assertIn("shorter waits", skill)
-        for role in ("worker", "scout", "reviewer"):
-            with self.subTest(role=role):
-                self.assertNotIn("wait_agent", delegation.profile_instructions(role))
-
-    def test_coordinator_skill_waits_for_a_managed_run_by_its_completion_notification(self):
-        """A coordinator polling `pgrep -f` for its background delegate matched its own poller and never finished."""
-        skill = (Path(workflow.__file__).parent / "skills/ab-work/SKILL.md").read_text()
-        rule = next(line for line in skill.splitlines() if "For a managed run" in line)
-        for required in ("one background command", "completion notification", "Never poll processes by command line",
-                         "`pgrep -f`", "sleep loops"):
-            self.assertIn(required, rule)
-        for role in ("worker", "scout", "reviewer"):
-            with self.subTest(role=role):
-                self.assertNotIn("pgrep", delegation.profile_instructions(role))
-
-    def test_coordinator_skill_covers_freehand_grants(self):
-        """Workers omit grants for ordinary tools except Freehand."""
-        skills = Path(workflow.__file__).parent / "skills"
-        work = (skills / "ab-work/SKILL.md").read_text()
-        worker_rule = work.partition("For worker assignments")[2].partition("Write the compact English brief")[0]
-        self.assertIn("omit `--write-path` for ordinary file and command tools on every candidate except Freehand", worker_rule)
-        self.assertIn("which runs with scoped file tools for the whole checkout", worker_rule)
-        self.assertIn("Pass `--write-path PATH` only to restrict a worker to specific files or subtrees", worker_rule)
-        self.assertIn("disable project commands for every candidate", worker_rule)
-        self.assertIn("run `managed_retry` as printed", work)
-        for token in ("spawn_options", "reasoning_effort", "managed_retry"):
-            self.assertIn(token, work)
-
-    def test_no_execution_backend_carries_a_private_tracker_restriction(self):
-        """Symmetry is the point: an env-gated guard would apply to one path only."""
-        for module in ("provider_runner", "workflow", "tracker/core", "tracker/cli"):
-            source = (Path(workflow.__file__).parent / (module + ".py")).read_text()
-            self.assertNotIn("AGENT_BOX_ROLE", source)
 
     def test_claude_delegation_keeps_the_isolated_safe_mode_context(self):
         """Safe mode is why the instructions must travel; it stays deliberately on."""

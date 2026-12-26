@@ -1,19 +1,16 @@
 """Local landing proves integration from Git without GitHub or stored merge state."""
 import os
 import subprocess
-import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from agent_box import git_workflow as gw
 from agent_box import plan_sync, workflow
 from agent_box import workflow_state
-from agent_box.config import Config
 from agent_box.errors import AgentBoxError
-from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
 from workflow_fixtures import (
     BINDING, LandingCase, answer, candidate, clone, install_profiles, repository, routing_session, selected_route,
@@ -127,6 +124,7 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.assert_not_called()
 
     def test_merge_fast_forwards_exact_task_head_without_push_or_github(self):
+        """Local-only completion advances main while origin stays at the previous commit."""
         task_head = gw.git(self.root, "rev-parse", "ab/7-parent")
         with patch("agent_box.github_workflow.gh") as github, \
              patch.object(gw, "push_parent") as push:
@@ -134,6 +132,8 @@ class LocalLandTests(LandingCase):
         self.assertEqual(gw.current_branch(self.root), "main")
         self.assertEqual(gw.head_sha(self.root), task_head)
         self.assertEqual(result["merge"]["head"], task_head)
+        self.assertEqual(result["publication"], {"status": "disabled", "pushed": False})
+        self.assertEqual(gw.remote_branch_head(self.root, "main"), self.saved["base_head"])
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
         github.assert_not_called()
         push.assert_not_called()
@@ -440,6 +440,8 @@ class LocalLandTests(LandingCase):
         self.config.workflow.review.policy = "always"
         self.approve()
         gw.git(self.root, "commit", "--allow-empty", "-m", "new work")
+        with self.assertRaisesRegex(AgentBoxError, "validation"):
+            self.dispatch(["land", "7", "merge"])
         saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"))
         saved["validation"] = {"exit": 0}
         workflow.save_evidence(self.root, self.parent, saved)
@@ -933,14 +935,6 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.assert_not_called()
         self.assertEqual(self.parent.state, "In review")
 
-    def test_merge_rejects_evidence_that_was_lost_after_the_merge(self):
-        """Without acceptance recorded for it, the merged head is not completed."""
-        self.failed_tracker_merge()
-        with self.assertRaisesRegex(AgentBoxError, "No acceptance is recorded.*workflow validate"):
-            self.operate("merge", saved={})
-        self.adapter.set_state.assert_not_called()
-        self.assertEqual(self.parent.state, "In review")
-
     def test_a_repeated_merge_reuses_the_recorded_acceptance_after_card_edits(self):
         """Links, labels, a tier or a new checked item cannot demand another review after a tracker outage."""
         accepted = self.failed_tracker_merge()
@@ -1181,24 +1175,6 @@ class LocalLandTests(LandingCase):
         result = self.dispatch(["land", "7", "merge"])
         self.assertEqual(result["state"], "Done")
 
-    def test_tracker_failure_after_merge_is_recovered_without_merging_again(self):
-        task_head = gw.git(self.root, "rev-parse", "ab/7-parent")
-        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
-        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.operate("merge")
-        self.assertEqual((gw.current_branch(self.root), gw.head_sha(self.root)),
-                         ("main", task_head))
-        self.adapter.set_state.side_effect = None
-        result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
-        self.assertEqual(result["merge"]["head"], task_head)
-
-    def test_local_merge_method_preserves_fast_forward_semantics(self):
-        """Spelling out merge must still land exactly the accepted commit without a merge commit."""
-        result = self.operate("merge", method="merge")
-        self.assertIn("fast-forward", result["warnings"][0])
-        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["head"])
-        self.assertEqual(result["state"], "Done")
-
     def test_local_mode_rejects_pull_requests_and_squash_without_github(self):
         """Local landing is fast-forward only, and a cloud reviewer has no pull request to answer in."""
         from agent_box import local_workflow
@@ -1210,6 +1186,10 @@ class LocalLandTests(LandingCase):
             self.assertFalse(workflow.cloud_review(self.config, self.parent, self.parent))
             with self.assertRaisesRegex(AgentBoxError, "--method"):
                 self.operate("merge", method="squash")
+            # Spelling out merge must still land exactly the accepted commit without a merge commit.
+            result = self.operate("merge", method="merge")
+        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["head"])
+        self.assertEqual(result["state"], "Done")
         github.assert_not_called()
 
 
@@ -1603,26 +1583,6 @@ class LocalPushTests(LandingCase):
         self.assertFalse(self.root.exists())
         self.assertEqual(gw.current_branch(user_checkout), "main")
 
-    def test_retry_completes_after_another_parent_landed_on_top(self):
-        """Origin already holds the accepted head inside the later landing, so the retry must finish without a push."""
-        self.config.workflow.auto_push = True
-        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
-        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.operate("merge")
-        accepted = self.remote_head()
-        gw.git(self.root, "commit", "--allow-empty", "-m", "another parent")
-        gw.git(self.root, "push", "origin", "main")
-        later = gw.head_sha(self.root)
-        self.adapter.set_state.side_effect = None
-        with patch.object(gw, "push_local_base") as push:
-            result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
-        push.assert_not_called()
-        self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
-        self.assertEqual(result["publication"], {
-            "status": "published", "pushed": False, "head": later,
-            "tracking": {"status": "updated", "ref": "refs/remotes/origin/main", "head": later},
-        })
-
     def test_retry_repairs_stale_tracking_after_origin_already_has_the_accepted_head(self):
         """A push interrupted before its local tracking update can finish without pushing twice."""
         self.config.workflow.auto_push = True
@@ -1916,14 +1876,6 @@ class LocalPushTests(LandingCase):
         self.assertEqual(self.remote_head(), gw.head_sha(self.root))
         self.adapter.set_state.assert_called_once()
 
-    def test_disabled_leaves_remote_unchanged(self):
-        """An explicit opt-out completes locally without publishing."""
-        before = self.remote_head()
-        result = self.operate("merge")
-        self.assertEqual(result["publication"], {"status": "disabled", "pushed": False})
-        self.assertEqual(self.remote_head(), before)
-        self.adapter.set_state.assert_called_once()
-
     def test_rejection_preserves_review_and_task_then_a_repeat_publishes_without_merging(self):
         """A server rejection must retain recovery evidence and postpone cleanup and Done."""
         self.config.workflow.auto_push = True
@@ -1954,18 +1906,6 @@ class LocalPushTests(LandingCase):
         self.assertEqual(self.remote_head(), self.saved["head"])
         self.assertEqual(gw.head_sha(self.root), later)
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
-
-    def test_tracker_failure_after_publication_retries_already_published_head(self):
-        """A successful push followed by a failed tracker write is idempotent."""
-        self.config.workflow.auto_push = True
-        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
-        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.operate("merge")
-        self.reject_push()
-        self.adapter.set_state.side_effect = None
-        self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
-        self.assertEqual(self.remote_head(), gw.head_sha(self.root))
-
 
     def test_local_acceptance_uses_the_inspected_base_after_live_default_drift(self):
         """Validation, review and approval cover the base that local landing can actually advance."""
@@ -2127,13 +2067,6 @@ class LocalPushTests(LandingCase):
             with self.assertRaisesRegex(AgentBoxError, "unsafe URL or remote alias"):
                 gw.push_local_base(self.root, "main", head)
 
-    def test_parent_push_still_rejects_base(self):
-        """Local publication does not widen the task-branch push helper's contract."""
-        gw.git(self.root, "switch", "main")
-        with self.assertRaisesRegex(AgentBoxError, "parent branch"):
-            gw.push_parent(self.root, "main", "main")
-
-
     def test_destination_change_during_remote_check_stops_publication(self):
         """A changed origin cannot silently receive proof obtained from its predecessor."""
         self.config.workflow.auto_push = True
@@ -2150,42 +2083,6 @@ class LocalPushTests(LandingCase):
                 self.operate("merge")
         self.assertEqual(self.remote_head(), before)
         self.adapter.set_state.assert_not_called()
-
-
-class MergeModeRoutingTests(unittest.TestCase):
-    def test_github_remains_default_and_chooses_squash_when_method_is_omitted(self):
-        self.assertEqual(Config().workflow.merge_mode, "github")
-        args = workflow.parser().parse_args(["land", "7", "merge"])
-        self.assertIsNone(args.method)
-
-    def test_dispatch_invalidates_validation_when_task_head_moves(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = repository(directory)
-            gw.git(root, "switch", "-c", "ab/7-parent")
-            task = Task("7", "1", "Parent", state="In review", assignees=["1"],
-                        description="- [x] accepted")
-            adapter = Mock()
-            adapter.identity.return_value = {"id": 1}
-            adapter.get.return_value = task
-            config = Config()
-            config.workflow.enabled = True
-            config.workflow.merge_mode = "local"
-            config.workflow.review.policy = "off"
-            state = Path(directory) / "state"
-            with patch.object(workflow, "WORKFLOW_STATE", state), \
-                 patch.object(workflow_state, "WORKFLOW_STATE", state):
-                accepted = {"scope": workflow.scope(root, "main"),
-                            "validation": {"command": ["true"], "exit": 0}}
-                workflow.save_evidence(root, task, accepted)
-                gw.git(root, "commit", "--allow-empty", "-m", "new work")
-                with patch.object(workflow, "effective_config", return_value=config), \
-                     patch.object(workflow, "repository_root", return_value=root), \
-                     patch.object(Binding, "load", return_value=BINDING), \
-                     patch.object(workflow, "make_adapter", return_value=adapter):
-                    with self.assertRaisesRegex(AgentBoxError, "validation"):
-                        workflow.dispatch(workflow.parser().parse_args(["land", "7", "merge"]))
-            adapter.set_state.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from ..config import effective_config, session_check_note
 from .. import migrations
 from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
-from ..repo_binding import (BINDING_FILE, Binding, NoWorktree, commit_setup, repository_root, server_identity,
+from ..repo_binding import (BINDING_FILE, Binding, NoWorktree, commit_setup, one_command, repository_root, server_identity,
                             write_binding, write_setup)
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
@@ -421,6 +421,7 @@ def select_project(config, provider, reference, recursive, *, adapter=None):
     return adapter, binding
 
 
+@one_command()
 def dispatch(args):
     if "AGENT_BOX_SYNC_PARENT" in os.environ:
         if (args.adoption or args.provider or args.command not in {"get", "comments", "search", "comment", "update"}
@@ -800,6 +801,7 @@ def dispatch(args):
     raise TrackerError("Unsupported tracker operation")
 
 
+@one_command()
 def main(argv):
     args = None
     try:

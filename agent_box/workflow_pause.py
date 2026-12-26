@@ -5,8 +5,8 @@ import subprocess
 
 from . import git_workflow as gw
 from .errors import AgentBoxError
+from .repo_binding import common_git_dir
 from .tracker.core import blocking_reasons, root_task
-from .repo_binding import git_dir
 from .workflow_state import managed_storage_key, work_lock_holder
 
 
@@ -124,7 +124,7 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False, a
     for path, branch in worktrees.items():
         if path == root or not (branch or "").startswith(prefixes):
             continue
-        common = git_dir(root, common=True) if gw.is_managed_worktree(main, path, branch) else None
+        common = common_git_dir(root) if gw.is_managed_worktree(main, path, branch) else None
         try:
             holder = work_lock_holder(path, common)
         except (AgentBoxError, OSError) as exc:

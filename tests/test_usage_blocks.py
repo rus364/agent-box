@@ -67,7 +67,7 @@ class UsageBlockTests(unittest.TestCase):
     def test_interrupt_exits_with_a_stalled_provider_and_releases_refresh_locks(self):
         """The interpreter must not join a stalled reader or abandon Claude's credential locks."""
         script = """
-import os, signal, threading
+import os, signal, threading, time
 from pathlib import Path
 from agent_box import cli, usage, usage_auth
 
@@ -84,6 +84,8 @@ def snapshot(provider, **options):
         path = Path("credentials.json")
         return usage_auth.refresh(path, usage_auth.credentials(path)["claudeAiOauth"], request)
     refreshing.wait()
+    # A signal that arrives just before the main thread blocks would not wake it.
+    time.sleep(0.2)
     os.kill(os.getpid(), signal.SIGINT)
     stalled.wait()
 

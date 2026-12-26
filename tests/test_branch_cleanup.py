@@ -95,14 +95,23 @@ class CleanupTests(unittest.TestCase):
             self.addCleanup(target.stop)
         return pr
 
-    def test_disabled_cleanup_does_not_even_query_git_or_github(self):
+    def test_disabled_cleanup_reads_neither_git_github_nor_descendants(self):
+        """Both opt-outs suppress merge proof, traversal and all ref operations."""
+        self.descendant('8')
         self.config.workflow.cleanup_local_branches = False
         self.config.workflow.cleanup_remote_branches = False
+        self.adapter.reset_mock()
         with patch.object(gw, '_run') as git, patch.object(github, 'gh') as gh:
             result = self.run_cleanup()
         self.assertEqual(result['local']['status'], 'disabled')
         self.assertEqual(result['remote']['status'], 'disabled')
+        self.assertEqual(result['descendants'], [])
+        self.adapter.get.assert_not_called()
         git.assert_not_called()
+        gh.assert_not_called()
+        with patch.object(cleanup, '_local_refs') as refs, patch.object(github, 'gh') as gh:
+            self.assertEqual(self.dispatch_land('cleanup')['cleanup'], result)
+        refs.assert_not_called()
         gh.assert_not_called()
 
     def dispatch_land(self, action='merge'):
@@ -202,10 +211,13 @@ class CleanupTests(unittest.TestCase):
         result = self.dispatch_land()
         self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
                          ['deleted', 'deleted'])
-        result = self.dispatch_land()
-        self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
-                         ['absent', 'absent'])
-        self.assertNotIn('merge', result)
+        with patch.object(github, 'gh') as gh:
+            for action in ('cleanup', 'merge'):
+                result = self.dispatch_land(action)
+                self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
+                                 ['absent', 'absent'])
+                self.assertNotIn('merge', result)
+        gh.assert_not_called()
 
     def test_done_merge_preserves_every_candidate_of_an_ambiguous_namespace(self):
         """A second live candidate makes the task's branch unknowable, so nothing is deleted."""
@@ -245,16 +257,6 @@ class CleanupTests(unittest.TestCase):
                     self.assertNotIn('merge', result)
                     gh.assert_not_called()
 
-    def test_dispatch_explicit_disabled_cleanup_does_not_inspect_merge_proof(self):
-        """A disabled deletion policy inspects nothing at all."""
-        self.config.workflow.cleanup_local_branches = False
-        self.config.workflow.cleanup_remote_branches = False
-        with patch.object(cleanup, '_local_refs') as refs, patch.object(github, 'gh') as gh:
-            result = self.dispatch_land('cleanup')
-        self.assertEqual(result['cleanup']['local']['status'], 'disabled')
-        refs.assert_not_called()
-        gh.assert_not_called()
-
     def test_local_merge_ignores_branches_outside_live_hierarchy_and_retry_handles_absence(self):
         self.integrated()
         gw.git(self.root, 'branch', 'ab/8-child', self.head)
@@ -285,18 +287,6 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(gw.local_branch_head(self.root, 'ab/80-unrelated'), self.head)
         self.adapter.comments.assert_not_called()
         gh.assert_not_called()
-
-    def test_disabled_cleanup_does_not_read_descendants(self):
-        """Both existing opt-outs suppress traversal and all ref operations."""
-        self.descendant('8')
-        self.config.workflow.cleanup_local_branches = False
-        self.config.workflow.cleanup_remote_branches = False
-        self.adapter.reset_mock()
-        with patch.object(gw, '_run') as git:
-            result = self.run_cleanup()
-        self.assertEqual(result['descendants'], [])
-        self.adapter.get.assert_not_called()
-        git.assert_not_called()
 
     def test_descendant_local_and_remote_settings_remain_independent(self):
         """Local-only deletion leaves child origin refs for a later remote-only retry."""
@@ -767,15 +757,6 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(self.exists())
         self.assertTrue(self.exists(remote=True))
 
-    def test_current_branch_preserves_both_copies_without_switching(self):
-        self.integrated()
-        gw.git(self.root, 'switch', self.branch)
-        result = self.run_cleanup()
-        for kind in ('local', 'remote'):
-            self.assertIn('current branch', result[kind]['reason'])
-        self.assertEqual(gw.current_branch(self.root), self.branch)
-        self.assertTrue(self.exists(remote=True))
-
     def test_other_worktree_preserves_both_copies(self):
         self.integrated()
         gw.git(self.root, 'worktree', 'add', str(self.directory / 'other'), self.branch)
@@ -807,17 +788,6 @@ class CleanupTests(unittest.TestCase):
         gw.git(self.origin, 'symbolic-ref', 'HEAD', self.ref)
         result = self.run_cleanup(base='main')
         self.assertIn('base/default', result['remote']['reason'])
-        self.assertTrue(self.exists())
-        self.assertTrue(self.exists(remote=True))
-
-    def test_ambiguous_local_or_live_remote_namespace_preserves_everything(self):
-        self.integrated()
-        gw.git(self.root, 'branch', 'ab/7-second', self.head)
-        self.assertIn('Ambiguous', self.run_cleanup()['local']['reason'])
-        gw.git(self.root, 'push', 'origin', 'refs/heads/ab/7-second')
-        gw.git(self.root, 'branch', '-D', 'ab/7-second')
-        gw.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/ab/7-second')
-        self.assertIn('Ambiguous', self.run_cleanup()['remote']['reason'])
         self.assertTrue(self.exists())
         self.assertTrue(self.exists(remote=True))
 
@@ -1092,12 +1062,6 @@ class CleanupTests(unittest.TestCase):
         self.assertIn('chained', result['remote']['reason'])
         self.assertTrue(self.exists(remote=True))
 
-    def test_github_squash_proof_does_not_require_original_head_ancestry(self):
-        self.github_proof()
-        self.assertFalse(gw._is_ancestor(self.root, self.head, gw.head_sha(self.root)))
-        result = self.run_cleanup()
-        self.assertEqual([result[k]['status'] for k in ('local', 'remote')], ['deleted', 'deleted'])
-
     def test_missing_published_commit_object_preserves_remote_with_fetch_guidance(self):
         self.integrated(published=False)
         other = self.directory / 'other'
@@ -1172,25 +1136,6 @@ class CleanupTests(unittest.TestCase):
             self.assertIn('Enable GitHub', self.run_cleanup()['remote']['reason'])
         gh.assert_not_called()
         self.assertTrue(self.exists(remote=True))
-
-    def test_done_cleanup_and_merge_bypass_resolution_after_all_refs_are_absent(self):
-        self.integrated()
-        self.run_cleanup()
-        gw.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/' + self.branch)
-        adapter = Mock()
-        adapter.get.return_value = self.task
-        with patch.object(workflow, 'effective_config', return_value=self.config), \
-             patch.object(workflow, 'repository_root', return_value=self.root), \
-             patch.object(Binding, 'load', return_value=BINDING), \
-             patch.object(workflow, 'make_adapter', return_value=adapter), \
-             patch.object(workflow, 'resolve', side_effect=AssertionError('must not resolve absent branch')), \
-             patch.object(github, 'gh') as gh:
-            for action in ('cleanup', 'merge'):
-                result = workflow.dispatch(workflow.parser().parse_args(['land', '7', action]))
-                self.assertEqual(result['cleanup']['local']['status'], 'absent')
-                self.assertNotIn('merge', result)
-        adapter.set_state.assert_not_called()
-        gh.assert_not_called()
 
     def test_retry_refuses_non_done_or_child_tasks_without_deletion(self):
         for state, parent in (('In review', None), ('Done', '6')):

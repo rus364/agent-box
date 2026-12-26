@@ -47,7 +47,7 @@ from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
                               format_limit, preflight, require_sync_coordinator, review_report, run, save_last_answer, save_private)
-from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
+from .repo_binding import Binding, command_root, common_git_dir, one_command, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
@@ -2197,7 +2197,7 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
         if location_id is None and not gw.is_managed_worktree(main, path, branch):
             continue
         if common is None:
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
         # Titles are mutable and some tracker IDs are lossy in a Git ref.
         match = re.match(r"ab/(\d+)-", branch or "")
         if provider == "jira":
@@ -3883,7 +3883,7 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                 del paths[branch]
             # _start holds the family task and budget locks. Reserve each
             # destination before Git creates or changes its checkout.
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
             for path in sorted(set(paths.values())):
                 key = managed_checkout_key(path, common)
                 operation = "resume" if resume else "begin"
@@ -5953,7 +5953,8 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "review-dismiss", "sync", "review", "
 
 def dispatch(args):
     # From the first provider probe on, a stop must prevent the paid launch, a summary scout included.
-    with cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext():
+    stoppable = cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext()
+    with stoppable, one_command():
         try:
             result = _dispatch(args)
         except _TaskAlias as alias:
@@ -5992,7 +5993,11 @@ def _dispatch(args, *, resolved_binding=None):
                          or args.command == "land" and args.action in ("merge", "cleanup"))
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
-    config = effective_config(project_root=root if root is not None else command_root())
+    if root is None:
+        # Outside a checkout the switches below answer first; the lookup after them names the reason.
+        with contextlib.suppress(AgentBoxError):
+            root = repository_root()
+    config = effective_config(project_root=root)
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()
@@ -6128,7 +6133,7 @@ def _task_command(args, root, binding, config, adapter, task):
     else:
         fingerprint = scope(root, base)
     # Refuse an unsupported evidence record before running validation or opening a round.
-    evidence(root, task, fingerprint, base)
+    read_evidence(root, task)
     if args.command == "validate":
         command = args.arguments
         if not command:
@@ -6206,6 +6211,7 @@ def _task_command(args, root, binding, config, adapter, task):
     raise AgentBoxError("Unknown workflow command")
 
 
+@one_command()
 def main(argv):
     try:
         args = parser().parse_args(argv)
