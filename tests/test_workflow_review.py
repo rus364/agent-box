@@ -545,11 +545,11 @@ class ReviewWorkflowTests(WorkflowCase):
             descriptor = json.loads((self.delegation_input(opened).parent / "descriptor.json").read_text())
             self.assertEqual(descriptor["native"], {"provider": "codex", "model": "selected", "effort": "high",
                                                    "profile": "ab-reviewer",
-                                                   "managed": "agent-box workflow review 1 --managed"})
+                                                   "managed": "agent-box workflow review 1 --managed --retry-model codex:selected:high"})
             self.assertIn(opened["input"]["path"], opened["message"])
             self.assertTrue(opened["result_command"].endswith("--provider codex --model selected --effort high"))
             with self.assertRaisesRegex(AgentBoxError, "expects profile ab-reviewer on codex selected.*"
-                                                       "agent-box workflow review 1 --managed$"):
+                                                       "agent-box workflow review 1 --managed --retry-model codex:selected:high$"):
                 self.native_result()
             accepted = self.run_workflow("review", "1", "--result", str(self.report),
                                          "--provider", "codex", "--model", "selected", "--effort", "high")
@@ -619,6 +619,26 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
         self.assertFalse(self.delegation_input(opened).parent.exists())
         self.assertEqual(run.call_count, 1)
+
+    def test_managed_retry_keeps_the_balanced_reviewer_without_a_user_choice(self):
+        """The pre-spawn retry reuses the Fast reviewer. Only a started review skips to its backup."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1, "claude": 1})
+        self.config.workflow.review.models = [dict(candidate("codex", "selected", "high"), speed="fast"),
+                                              dict(candidate("claude", "backup", "high"), speed="standard")]
+        install_profiles(self.config)
+        with (routing_session("codex"), patch.object(workflow, "balance_vendor", wraps=workflow.balance_vendor) as turn,
+              patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer()))):
+            opened = self.run_workflow("review", "1")
+            self.assertEqual(opened["spawn_options"], {"service_tier": "priority"})
+            result = self.run_workflow(*shlex.split(opened["managed_retry"])[2:])
+            self.assertEqual((result["route"]["model"], result["route"]["speed"]), ("selected", "fast"))
+            self.assertNotIn("model_choice", result)
+            self.assertEqual(turn.call_count, 1)
+            self.assertEqual(self.run_workflow("review", "1")["route"]["model"], "backup")
+            opened = self.run_workflow("review", "1")
+            result = self.run_workflow(*shlex.split(opened["fallback_command"])[2:])
+            self.assertEqual((result["route"]["model"], result["route"]["speed"]), ("backup", "standard"))
+            self.assertEqual(turn.call_count, 3)
 
     def test_unavailable_native_reviewer_moves_directly_to_the_remaining_managed_list(self):
         """The failed native pick already consumed a balance turn and cannot run again as its own fallback."""
@@ -735,7 +755,7 @@ class ReviewWorkflowTests(WorkflowCase):
             opened = self.native_round(*LUNA_SPAWN_FLAGS, "--brief", str(self.review_brief))
             self.assertEqual(opened["profile"], "ab-reviewer-project")
             retry = shlex.split(opened["managed_retry"])
-            self.assertEqual(retry[-3:], ["--brief", str(self.review_brief), "--managed"])
+            self.assertEqual(retry[-5:], ["--brief", str(self.review_brief), "--managed", "--retry-model", "codex:gpt-6-luna:max"])
             result = self.run_workflow(*retry[2:])
             self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("gpt-6-luna", "max"))
             self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
@@ -936,7 +956,8 @@ class ReviewWorkflowTests(WorkflowCase):
             with self.subTest(flags=flags):
                 with self.assertRaisesRegex(AgentBoxError, "expects profile ab-reviewer on claude m effort high.*"
                                                            "submit its answer to this round, or run "
-                                                           "agent-box workflow review 1 --author codex --managed$"):
+                                                           "agent-box workflow review 1 --author codex --managed "
+                                                           "--retry-model claude:m:high$"):
                     self.run_workflow("review", "1", "--result", str(self.report), *flags)
         self.assertEqual(self.budget()["used"], 0)
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"]["round"], opened["round"])
@@ -957,7 +978,8 @@ class ReviewWorkflowTests(WorkflowCase):
                 descriptor = json.loads(self.delegation_input(opened).with_name("descriptor.json").read_text())
                 self.assertEqual(retry, descriptor["native"]["managed"])
                 self.assertEqual(shlex.split(retry), ["agent-box", "workflow", "review", "1",
-                                                      "--author", "codex", "--brief", str(brief), "--managed"])
+                                                      "--author", "codex", "--brief", str(brief), "--managed",
+                                                      "--retry-model", "claude:m:high"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
     def test_managed_only_review_sessions_can_reconcile_but_cannot_supply_a_native_verdict(self):
@@ -2722,6 +2744,8 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(first["final_review"]["stage"], "final")
             opened = self.run_workflow("review", "1")
             self.assertEqual((opened["launch"], opened["route"]["model"]), ("native", self.final["model"]))
+            self.assertEqual(shlex.split(opened["managed_retry"]), ["agent-box", "workflow", "review", "1", "--managed"])
+            self.assertNotIn("fallback_command", opened)
             result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
                                        "--model", self.final["model"], "--effort", "high", f"--round={opened['round']}")
             self.assertEqual(result["final_review"]["stage"], "complete")

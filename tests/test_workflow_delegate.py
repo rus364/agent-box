@@ -436,6 +436,55 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["weighted", "first"])
                 self.assertEqual((fallback["route"]["model"], fallback["response"]), ("first", ANSWER))
 
+    def test_managed_retry_keeps_the_native_delegate_speed_and_turn(self):
+        """Retry a later pick even if the original opener can run again. The next launch still gets its turn."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "codex": 1})
+        for role in ("worker", "scout"):
+            models = [dict(candidate("claude", "first", "high"), speed="standard"),
+                      dict(candidate("codex", "second:fast", "xhigh"), speed="fast")]
+            self.config.workflow.role(role).models = models
+            install_profiles(self.config)
+            with (self.subTest(role=role), routing_session("codex"),
+                  patch.object(workflow, "balance_vendor", wraps=workflow.balance_vendor) as turn,
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
+                self.assertEqual(self.delegate(role)["route"]["provider"], "claude")
+                opened = self.delegate(role)
+                self.assertEqual(opened["spawn_options"], {"service_tier": "priority"})
+                retry = shlex.split(opened["managed_retry"])[2:]
+                result = self.run_workflow(*retry)
+                self.assertEqual(tuple(result["route"][key] for key in ("model", "effort", "speed")),
+                                 ("second:fast", "xhigh", "fast"))
+                self.assertEqual([spec["model"] for spec in run.call_args.args[0]["fallbacks"]], ["first"])
+                self.assertEqual(turn.call_count, 2)
+                self.assertEqual(self.delegate(role)["route"]["provider"], "claude")
+
+    def test_managed_retry_rechecks_the_configured_delegate_and_reserve(self):
+        """A retry cannot override a new reserve exclusion or silently change a configured speed."""
+        models = [dict(candidate("codex", "second", "high"), speed="fast"), candidate("claude", "backup", "high")]
+        self.config.workflow.scout.models = models
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run", return_value=ANSWER) as run:
+            retry = shlex.split(self.delegate("scout")["managed_retry"])[2:]
+            exhausted = {"windows": [{"remaining": 5, "reset_at": 4102444800, "models": ["second"]}]}
+            with patch.object(workflow, "usage_snapshot", return_value=exhausted):
+                self.assertEqual(self.run_workflow(*retry)["route"]["model"], "backup")
+            models[0]["speed"] = "standard"
+            with self.assertRaisesRegex(AgentBoxError, "workflow.scout.models"):
+                self.run_workflow(*retry)
+            run.assert_called_once()
+
+    def test_managed_retry_cannot_replace_a_pin_or_mix_launch_modes(self):
+        """Only the original configured list can supply a retry, and it must run managed."""
+        with routing_session("codex"), patch.object(workflow, "run") as run:
+            retry = shlex.split(self.delegate("scout")["managed_retry"])[2:]
+            for args in ([arg for arg in retry if arg != "--managed"], [*retry, "--model", "claude:override"]):
+                with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "--retry-model requires --managed"):
+                    self.run_workflow(*args)
+            self.config.workflow.pins["scout"] = [candidate("codex", "scout-model", "high")]
+            with self.assertRaisesRegex(AgentBoxError, "configured candidate list"):
+                self.run_workflow(*retry)
+            run.assert_not_called()
+
     def test_native_handoff_archives_its_unchanged_reply_without_rerunning_the_delegate(self):
         """Both native roles must reach the same checkout archive as managed and fallback runs."""
         for role, provider in (("worker", "claude"), ("scout", "codex")):

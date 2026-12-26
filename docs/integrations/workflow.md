@@ -396,7 +396,12 @@ unpinned one with explicit effort. A handoff gives `message` and
 `message` in fresh context (Codex `fork_turns="none"`). Pass every field of
 `spawn_options` as a tool argument, including `service_tier` when supplied. If the tool lacks an
 argument or spawning fails before work starts, use the printed `managed_retry`
-if available. Picks also run managed for Claude Code plan sync, undetected or
+if available. For configured lists, its `--managed --retry-model SPEC` keeps
+the selected model, effort and speed without spending another balancing turn.
+The candidate must still be in the list. CLI availability, usage reserve and
+ordered fallbacks still apply. A plain `--managed` makes a new selection.
+
+Picks also run managed for Claude Code plan sync, undetected or
 `ext` sessions, Claude sessions with nonempty `CLAUDE_CODE_EFFORT_LEVEL` or
 `CLAUDE_CODE_SUBAGENT_MODEL`, sessions in `--safe-mode`, and missing, edited or
 stale profiles. For a configured native route outside a detected session pass

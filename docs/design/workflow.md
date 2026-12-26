@@ -98,9 +98,10 @@ changes preserve the registration.
   effort, speed and built-in API, on a profile matching its ownership
   digest and current rendering. The list position is ignored, since a running
   session keeps the list it started with. Configured handoffs provide
-  `managed_retry`. A reviewer's `fallback_command` checks the pending scope
-  without consuming a balancing turn. Empty-list reviews have no candidate
-  to retry as a managed CLI.
+  `managed_retry`. Its `--retry-model` moves the exact configured candidate
+  first before CLI and reserve checks. A started reviewer's `fallback_command`
+  checks the pending scope and skips that candidate. Neither spends another
+  balancing turn. Empty-list reviews have no candidate to retry as a managed CLI.
 - With workflow enabled, interactive `agent-box codex` launches (also `--host`)
   derive capacity from `scout.limit`: V1 gets that many subagent threads and V2
   one more for the coordinator, as launch overrides only (`~/.codex/config.toml`
@@ -398,10 +399,14 @@ These are local fixtures; token savings need matched reviewer runs.
   Codex itself checks the selected model and tier.
 - Managed Codex sets `service_tier` and `features.fast_mode`. For named APIs,
   include priority only for the selected Fast model in the temporary catalog.
-  Otherwise Codex filters the field out of the outgoing request.
+  Otherwise Codex filters the field out of the outgoing request. Keep all
+  `-c` options together before `exec`, including worker timeout hooks, because
+  exec-level overrides can discard global settings.
 - Claude Code's Agent tool has no speed argument. Managed launches merge
-  `fastMode` into the single `--settings` object.
-- Freehand 0.1.6 reads `service_tier` for OpenAI Responses. Chat needs
+  `fastMode` into the single `--settings` object. For named APIs, preflight
+  checks Fast after clearing ambient cloud selectors and applying connection
+  and model overrides. Check the launch environment again before execution.
+- Freehand reads `service_tier` for OpenAI Responses. Chat needs
   `provider: openai-chat` and `request_extra.service_tier` in the private profile.
   Freehand's Anthropic adapter, MiniMax Code 0.9.2 and Antigravity 1.6.4
   lack a corresponding control. Reject explicit speed for that launch.

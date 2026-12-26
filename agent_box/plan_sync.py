@@ -327,6 +327,13 @@ def prepare_report(root, config, result, *, reconciliation=False):
         target["report_delivery"] = {"text": text, "summary": summary}
 
 
+def _managed_command(task_id, event, model=None, route=None):
+    from .workflow import managed_retry
+    command = shlex.join(["agent-box", "workflow", "sync", task_id, *(["--event", event] if event != "manual" else []),
+                          *(["--model", model] if model is not None else []), "--managed", "--output", "reference"])
+    return managed_retry(command, route["models"], route) if route and route.get("model") else command
+
+
 def describe(root, task, scope, config):
     from .workflow import execution
     saved = last_result(root, task, scope)
@@ -356,9 +363,9 @@ def describe(root, task, scope, config):
                                "the recorded writes. If you finished the work yourself, record it with "
                                f"agent-box workflow sync {task.id} --reconcile FILE")
     elif prior.get("status") == "NATIVE":
+        retry = _managed_command(task.id, event, prior.get("model_choice"), prior.get("route"))
         result["next_step"] = (f"Record the native sync agent's answer with agent-box workflow sync {task.id} --result FILE. "
-                               "If it did not start or stopped without an answer, run "
-                               f"{rerun} --managed")
+                               f"If it did not start or stopped without an answer, run {retry}")
     return result
 
 
@@ -620,7 +627,7 @@ def tracker_scope(root, binding, adapter):
 
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
-        reconcile_file=None, provider=None, model=None):
+        reconcile_file=None, provider=None, model=None, retry_model=None):
     if model is not None and (result_file is not None or reconcile_file is not None):
         raise AgentBoxError("--model starts a sync with that model and cannot be combined with --result or --reconcile")
     operation = ("plan sync reconcile" if reconcile_file is not None else
@@ -628,11 +635,11 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     with task_lock(root, task.id, operation) as sync_fds:
         return _run(root, binding, adapter, config, adapter.get(task.id), event, sync_fds, native=native,
                     managed=managed, result_file=result_file, reconcile_file=reconcile_file, provider=provider,
-                    model=model)
+                    model=model, retry_model=retry_model)
 
 
 def _run(root, binding, adapter, config, task, event, sync_fds, *, native, managed, result_file,
-         reconcile_file, provider, model=None):
+         reconcile_file, provider, model=None, retry_model=None):
     from . import workflow
 
     settings = config.workflow.sync
@@ -724,8 +731,6 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
-    managed_command = shlex.join(["agent-box", "workflow", "sync", task.id, *(["--event", event] if event != "manual" else []),
-                                  *(["--model", model] if model is not None else []), "--managed", "--output", "reference"])
     # Only task lock holders write pending records, so this check stays valid.
     prior = _saved_result(root, task, scope)
     previous_writes, previous_run, recovery, stopped = [], None, None, None
@@ -737,9 +742,10 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                                 f"tasks, then run agent-box workflow sync {task.id} --reconcile FILE")
         if prior["status"] == "NATIVE" and not managed:
             # Nothing shows whether a session subagent still runs, so only the caller can say that it does not.
+            retry = _managed_command(task.id, prior.get("event", event), prior.get("model_choice"), prior.get("route"))
             raise AgentBoxError("The native sync agent of this task may still be writing. Record its answer with "
                                 f"agent-box workflow sync {task.id} --result FILE. If it did not start or stopped without "
-                                f"an answer, run {managed_command}")
+                                f"an answer, run {retry}")
         # The task lock proves that an earlier managed run and its children ended.
         if isinstance(recovery := prior.get("recovery"), dict):
             from .provider_runner import recovered_sync_report
@@ -761,6 +767,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
     route, skipped = None, []
     if model is not None:
+        managed_command = _managed_command(task.id, event, model)
         if native and provider:
             workflow.native_session_provider(provider)
         try:
@@ -780,12 +787,18 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         workflow.native_provider(route, provider)
         selected = models[0]
         workflow.require_native_reserve(config.workflow, route, selected)
+        route = {**route, **selected}
     else:
-        selected = workflow.candidates(config, "sync", tier)
-        if not managed:
+        from .provider_runner import named_claude_fast
+        selected = workflow.candidates(config, "sync", tier, retry_model=retry_model)
+        # An endpoint can disable Fast even when the CLI is installed. Check before replacing a receipt.
+        check = named_claude_fast(selected)
+        if not managed or check:
             startable, route, skipped = workflow.startable_route(
-                selected, lambda candidate: workflow.launch_native_route(
-                    config, "sync", tier, task.id, candidate, event=event), check=False)
+                selected, lambda candidate: None if managed else workflow.launch_native_route(
+                    config, "sync", tier, task.id, candidate, event=event), check=check)
+            if startable is None and check:
+                raise workflow.NoSyncProvider("No available plan sync provider", skipped)
             selected = startable or selected
     result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
               "backend": "native" if route else "managed",
@@ -847,7 +860,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                 **({"spawn_options": options, "instructions": workflow.SPAWN_INSTRUCTIONS} if options else {}),
                 "message": bootstrap("sync", artifact), "input": artifact,
                 "result_command": f"agent-box workflow sync {task.id} --result FILE",
-                "managed_retry": managed_command}
+                "managed_retry": _managed_command(task.id, event, model, route)}
 
     def checkpoint(evidence):
         # Save write IDs before parsing, then the redacted answer before

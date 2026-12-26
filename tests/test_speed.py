@@ -66,6 +66,13 @@ class SpeedTests(unittest.TestCase):
              self.assertRaisesRegex(provider_runner.ProviderFailure, 'BEDROCK'):
             provider_runner.check_settings(route)
 
+    def test_claude_vertex_allows_explicit_fast_in_noninteractive_roles(self):
+        """Vertex supports Fast in print mode, so entitlement belongs to the provider."""
+        spec = model_entry(dict(provider='claude', model='claude-opus-5-6', effort='high', speed='fast'))
+        with patch.dict(os.environ, {'CLAUDE_CODE_USE_VERTEX': '1'}, clear=True):
+            cmd = provider_runner.build_command(spec, 'scout', Path('/tmp'), None)
+        self.assertTrue(json.loads(cmd[cmd.index('--settings') + 1])['fastMode'])
+
     def test_invalid_speed_is_rejected_before_launch(self):
         """A malformed speed must not silently disable Fast."""
         for value in ('true', True, False, 1, None, [], {}, ''):

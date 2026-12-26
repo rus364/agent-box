@@ -333,6 +333,23 @@ def catalog(models):
     } for i, (model, spec) in enumerate(models.items())]}
 
 
+def model_environment(endpoint, model, original, *, managed):
+    """Resolve the same connection and model overrides for preflight and execution."""
+    settings = model_settings(endpoint.models, model, endpoint.fallback)
+    custom_env = {**endpoint.env, **settings['env']}
+    if original.get(AGENT_PROXY_ACTIVE) == "1":
+        for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
+            custom_env.pop(key, None)
+    if managed:
+        # Claude reapplies --settings env to helpers after the process starts.
+        from .provider_runner import managed_environment
+        custom_env = managed_environment(custom_env)
+        # Keep the coordinator's CLI and helper lookup, including in
+        # Claude's settings file which can override the process environment.
+        custom_env = {k: v for k, v in custom_env.items() if k != "PATH" and not k.startswith("GIT_")}
+    return settings, custom_env
+
+
 def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False,
             private_names=None, speed="inherit"):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
@@ -373,19 +390,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if call.effort:
             flags.extend(['--effort', call.effort])
         return [command[0], *flags, *freehand.resume_arguments(call, name=name, route=endpoint)], env
-    settings = model_settings(endpoint.models, model, endpoint.fallback)
+    settings, custom_env = model_environment(endpoint, model, original, managed=managed)
     default_effort = model_default_effort(endpoint, settings, cli, model)
-    custom_env = {**endpoint.env, **settings['env']}
-    if original.get(AGENT_PROXY_ACTIVE) == "1":
-        for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
-            custom_env.pop(key, None)
-    if managed:
-        # Claude reapplies --settings env to helpers after the process starts.
-        from .provider_runner import managed_environment
-        custom_env = managed_environment(custom_env)
-        # Keep the coordinator's CLI and helper lookup, including in
-        # Claude's settings file which can override the process environment.
-        custom_env = {k: v for k, v in custom_env.items() if k != "PATH" and not k.startswith("GIT_")}
     if private_names is not None:
         # Only explicit endpoint/model settings can carry custom credentials.
         private_names.update(custom_env)

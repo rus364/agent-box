@@ -2647,13 +2647,20 @@ def available_providers():
 
 
 def model_spec(candidate):
-    """Format a candidate for reuse with --model, preserving literal model suffixes."""
+    """Format a candidate for reuse on the command line, preserving literal model suffixes."""
     api = f"@{candidate['api_provider']}" if candidate.get("api_provider") else ""
     effort = candidate.get("effort") or "default"
     suffix = f":{effort}" if effort != "default" or ":" in candidate["model"] else ""
     if (speed := candidate.get("speed", "inherit")) != "inherit":
         suffix += f":{speed}"
     return f"{candidate['provider']}{api}:{candidate['model']}{suffix}"
+
+
+def managed_retry(command, source, candidate):
+    """Only a configured list could select a different opener on a second launch."""
+    if source.startswith("--") or source == "workflow.review.final_reviewer":
+        return command
+    return command + " --retry-model " + shlex.quote(model_spec(candidate))
 
 
 def review_retry_flags(args):
@@ -2852,7 +2859,7 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
 
 
 def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None, model_source=None,
-               model_choice=False):
+               model_choice=False, retry_model=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     if model_source is not None:
         _, models = model_source
@@ -2867,7 +2874,7 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailab
     available = available_providers()
     try:
         result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
-                        model_source=model_source, available=available,
+                        model_source=model_source, available=available, retry_model=retry_model,
                         **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
                         **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}),
                         **({"model_choice": True} if model_choice else {}))
@@ -4095,6 +4102,10 @@ def parser():
         cmd = sub.add_parser(name, **({"help": description, "description": description} if description else {}))
         cmd.add_argument("task", help="Visible number, exact title, task URL or canonical ID" if name == "inspect"
                          else "Canonical task ID returned by tracker get/resolve")
+        if name in ("delegate", "review", "sync"):
+            cmd.add_argument("--retry-model", metavar=SPEC, type=lambda spec: parse_spec("--retry-model", spec)[0],
+                             help="With --managed, retry the native handoff's configured candidate without another "
+                                  "balancing turn. Usage reserve and configured fallbacks still apply.")
         if name == "review-result":
             cmd.add_argument("--round", help="Saved round identifier; defaults to the last received result")
             cmd.add_argument("--reconcile", action="store_true", help="Apply the saved result to its original scope. "
@@ -5121,7 +5132,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         selected = models[0]
         require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
-        selected = candidates(config, args.role, tier)
+        selected = candidates(config, args.role, tier, retry_model=args.retry_model)
         route = None
         if not (args.managed or writes):
             startable, route, skipped = startable_route(
@@ -5160,7 +5171,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         artifact = text_delivery.publish(prompt, config, issuer=issuer)
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
-                   "managed_retry": managed, "message": bootstrap(args.role, artifact),
+                   "managed_retry": managed_retry(managed, route["models"], selected), "message": bootstrap(args.role, artifact),
                    "result_command": "agent-box workflow delegate-result",
                    **({"failures": skipped} if skipped else {})}
         if options := native_spawn_options(selected, handoff["profile"]):
@@ -5364,7 +5375,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         return {**expected, "profile": profile}
 
     def open_native(route, expected, unpinned_profile=None, *, prepared=None):
-        managed_retry = retry_route(route)["managed"] + " --managed" if expected else None
+        if expected:
+            managed_command = retry_route(route)["managed"] + " --managed"
+            retry = managed_retry(managed_command, route["models"], expected)
         # Launch-time selection already holds the execution lock.
         with lock(root, "review", task=task.id) if args.native else contextlib.nullcontext():
             if prepared is None:
@@ -5380,7 +5393,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 if prepared is None:
                     round_evidence()  # As in the managed path, after a possible brief summary.
                 if expected:
-                    descriptor["native"] = {**expected, "managed": managed_retry}
+                    descriptor["native"] = {**expected, "managed": retry}
                 bind_delegation_input(root, descriptor, prompt, local_evidence=True,
                                       expected_manifest_sha256=manifest_sha256)
                 from .text_delivery import publish
@@ -5408,8 +5421,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 **({"final_review": final} if final else {}),
                 "message": bootstrap("reviewer", artifact), "input": artifact,
                 **({"profile": profile} if profile else {}),
-                **({"managed_retry": managed_retry} if expected else {}),
-                **({"fallback_command": f"{managed_retry} --round={round_id}"} if fallback else {}),
+                **({"managed_retry": retry} if expected else {}),
+                **({"fallback_command": f"{managed_command} --round={round_id}"} if fallback else {}),
                 **({"spawn_options": spawn_options} if spawn_options else {}),
                 "instructions": "Start a new read-only reviewer in fresh context without the parent's history"
                                 + (f" on profile {profile}" if profile else "")
@@ -5504,6 +5517,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     require_review_budget(task, read_review_budget(root, binding, task, limit))
     selection = ({"final_reviewer": chosen, "model_choice": True} if chosen is not None else
                  {"final_reviewer": final_reviewer} if final_reviewer else {})
+    if args.retry_model is not None:
+        selection["retry_model"] = args.retry_model
     if args.round is not None:
         unavailable = next((model for model in models if same_reviewer(model, native)), None)
         if not unavailable:
@@ -5972,6 +5987,9 @@ def dispatch(args):
 
 
 def _dispatch(args, *, resolved_binding=None):
+    if getattr(args, "retry_model", None) is not None:
+        if not args.managed or args.model is not None or getattr(args, "round", None) is not None:
+            raise AgentBoxError("--retry-model requires --managed without --model or --round")
     if args.command == "sync":
         require_sync_coordinator()
     if args.command == "behavior":
@@ -6084,7 +6102,7 @@ def _task_command(args, root, binding, config, adapter, task):
         from .plan_sync import run as sync
         return sync(root, binding, adapter, config, task, args.event,
                     native=args.native, managed=args.managed, result_file=args.result, reconcile_file=args.reconcile,
-                    provider=args.provider, model=args.model)
+                    provider=args.provider, model=args.model, retry_model=args.retry_model)
     if args.command == "review" and args.result is not None:
         if args.whole_diff:
             raise AgentBoxError("--whole-diff selects the review scope at launch, not with --result")

@@ -1371,8 +1371,12 @@ def check_settings(route):
         check_claude_fast(builtin_environment(os.environ))
 
 
+def named_claude_fast(route):
+    return bool(route.get("api_provider") and route["provider"] == "claude" and route.get("speed") == "fast")
+
+
 def check_claude_fast(environment):
-    blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_FOUNDRY",
                                 "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
     if blocked:
         raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported", stage="preflight")
@@ -1410,8 +1414,10 @@ def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
 
 def preflight(route):
     """Check local launch facts without guessing live model or account availability."""
+    from .external_launch import builtin_environment
     from .repo_binding import command_root
     check_settings(route)
+    env = builtin_environment(os.environ)
     if route.get("api_provider"):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
@@ -1419,10 +1425,14 @@ def preflight(route):
         try:
             check_route(config, route)
             check_model_effort(config, route)
+            if named_claude_fast(route):
+                from .external_launch import auth_name, connection, model_environment
+                _, endpoint = connection(config, route["api_provider"], "claude")
+                _, overrides = model_environment(endpoint, route["model"], env, managed=True)
+                # Named launches clear ambient cloud selectors before applying the model's settings.
+                check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), 'unsupported', stage='preflight') from None
-    from .external_launch import builtin_environment
-    env = builtin_environment(os.environ)
     if route["provider"] == "agy":
         from . import agy
         from .agy_launch import role_environment
@@ -2213,6 +2223,17 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
                     env["MCP_TOOL_TIMEOUT"] = str(role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000)
+            if codex_notice:
+                # Add the hook before external launch consolidates all -c options in one scope.
+                hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
+                # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.
+                # If Codex changes its hash rule, this hook simply stays silent.
+                command[-1:-1] = [
+                    "-c", 'hooks.PostToolUse=[{hooks=[{type="command",command='
+                    + toml_string(hook_command) + '}]}]',
+                    "-c", 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash='
+                    + toml_string(codex_hook_trust_hash(hook_command)) + '}}',
+                ]
             if private_profile:
                 # An editable worker may rewrite its own parser during this run.
                 if mini:
@@ -2234,18 +2255,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names,
                                        speed=route.get("speed", "inherit"))
-                if route["provider"] == "claude" and route.get("speed") == "fast":
+                if named_claude_fast(route):
                     check_claude_fast(env)
-            if codex_notice:
-                hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
-                # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.
-                # If Codex changes its hash rule, this hook simply stays silent.
-                command[-1:-1] = [
-                    "-c", 'hooks.PostToolUse=[{hooks=[{type="command",command='
-                    + toml_string(hook_command) + '}]}]',
-                    "-c", 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash='
-                    + toml_string(codex_hook_trust_hash(hook_command)) + '}}',
-                ]
             if not private_profile:
                 env = managed_environment(env)
             if not (freehand or (antigravity and scoped)):

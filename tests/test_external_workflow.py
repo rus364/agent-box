@@ -237,6 +237,20 @@ class ExternalRoutingTests(unittest.TestCase):
                 provider_runner.check_settings({'provider': 'claude', 'model': 'claude-opus-5',
                                                 'effort': 'high', 'speed': 'fast'})
 
+    def test_named_claude_fast_rechecks_the_prepared_environment_before_launch(self):
+        """A successful preflight cannot authorize Fast if the launch environment now disables it."""
+        route = dict(candidate('claude'), speed='fast')
+        with (tempfile.TemporaryDirectory() as tmp, patch('agent_box.config.effective_config', return_value=external_config()),
+              patch.object(provider_runner, 'WORKFLOW_STATE', Path(tmp) / 'state'),
+              patch.object(provider_runner.shutil, 'which', return_value='/bin/claude'),
+              patch.dict(os.environ, {'CLAUDE_CODE_USE_VERTEX': '1'})):
+            provider_runner.preflight(route)
+            with (patch.dict(os.environ, {'CLAUDE_CODE_DISABLE_FAST_MODE': '1'}),
+                  patch.object(provider_runner.subprocess, 'Popen') as process,
+                  self.assertRaisesRegex(provider_runner.ProviderFailure, 'CLAUDE_CODE_DISABLE_FAST_MODE')):
+                provider_runner.run(route, 'worker', Path(tmp), 'work')
+            process.assert_not_called()
+
     def test_external_speed_reaches_only_the_selected_model_and_keeps_connection_settings(self):
         """Codex filters unadvertised tiers. Claude must receive a single merged settings file."""
         config = external_config()
@@ -259,6 +273,27 @@ class ExternalRoutingTests(unittest.TestCase):
                             for entry in entries:
                                 tiers = [t['id'] for t in entry.get('service_tiers', [])]
                                 self.assertEqual('priority' in tiers, speed == 'fast' and entry['slug'] == route['model'])
+
+    def test_named_codex_worker_keeps_speed_and_trusted_hooks_in_one_config_scope(self):
+        """Exec-local overrides can discard the global connection and speed settings at process creation."""
+        def launch(command, **kwargs):
+            before, after = command[:command.index('exec')], command[command.index('exec') + 1:]
+            self.assertNotIn('-c', after)
+            self.assertNotIn('--dangerously-bypass-hook-trust', command)
+            values = [before[i + 1] for i, arg in enumerate(before) if arg == '-c']
+            for option in ('model_provider="agent_box_external"', 'service_tier="fast"', 'features.fast_mode=true',
+                           'model_reasoning_effort="high"', 'hooks.PostToolUse=', 'hooks.state='):
+                self.assertTrue(any(value.startswith(option) for value in values), option)
+            workflow_fixtures.codex_reply(kwargs['stdout'], 'Done')
+            return Mock(returncode=0, pid=None)
+
+        with (tempfile.TemporaryDirectory() as tmp, patch('agent_box.config.effective_config', return_value=external_config()),
+              patch.object(provider_runner, 'WORKFLOW_STATE', Path(tmp) / 'state'),
+              patch.object(provider_runner.subprocess, 'Popen', side_effect=launch)):
+            for writes in ([], ['change.py']):
+                with self.subTest(writes=writes):
+                    route = dict(candidate(), speed='fast', assignment={'writes': writes})
+                    self.assertEqual(provider_runner.run(route, 'worker', Path(tmp), 'work'), 'Done')
 
     def test_owned_native_profiles_are_removed_for_external_candidates(self):
         """Applying a configured API must not leave an owned profile pointing at a built-in endpoint."""

@@ -46,7 +46,7 @@ COORDINATOR_MODELS = (
     "Append `:fast` or `:standard` for any provider, e.g. `--model codex:gpt-6.3-astra:xhigh:fast`. "
     "Omit speed to inherit. A speed-only change keeps the chosen model and effort. "
     "Pass every native spawn_options field, including service_tier, in fresh context. If the tool lacks a field, "
-    "use managed_retry before any work starts. Report unsupported speed without dropping it. "
+    "use managed_retry as printed before any work starts to keep the selection. Report unsupported speed without dropping it. "
     "Add `--final` to a review when it should also be the final reviewer. Never edit configuration for this.\n"
 )
 
