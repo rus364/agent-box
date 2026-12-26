@@ -1131,11 +1131,7 @@ def prepare_container_lifetime_state(
         links.prepare(runtime_state.root.name)
     else:
         # The name can be reused before the old broker's liveness check.
-        # A directory this user cannot reach holds none of our brokers.
-        try:
-            links.stop(runtime_state.root.name)
-        except OSError as exc:
-            warn(f"could not stop the previous link broker: {exc}")
+        links.stop(runtime_state.root.name)
     if config.tracker.enabled or config.workflow.enabled:
         if workflow_seed is not None:
             workflow_seed.mkdir(mode=0o700, parents=True, exist_ok=True)

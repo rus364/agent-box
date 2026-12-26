@@ -513,6 +513,9 @@ def _kill(broker: int, path: Path) -> None:
 
 
 def stop(workspace_id: str) -> None:
+    with suppress(FileNotFoundError):
+        if LINKS_RUNTIME_DIR.lstat().st_uid != os.getuid():
+            return  # Another user's directory in /tmp holds none of our brokers.
     path = endpoint(workspace_id)
     broker = None
     try:

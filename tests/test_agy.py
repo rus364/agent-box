@@ -352,6 +352,9 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             replacement = self.plan_launch(["agy", "login"]).args[0]
         self.assertEqual((replacement.recovery_config_hash, runtime.herdr.shared_policy(replacement)),
                          (spec.recovery_config_hash, shared))
+        # The owner can also have replaced the box by hand with the same access.
+        del replacement.creation_config._missing_snapshots
+        self.assertEqual(runtime.herdr.shared_policy(replacement), shared)
 
     def test_state_always_mounted_and_old_box_rejected(self):
         """Every new box mounts workspace state and an old box gives stop and relaunch commands."""

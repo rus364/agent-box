@@ -737,7 +737,12 @@ def box_creation_policy(spec):
 
 
 def shared_policy(spec):
-    return policy_digest(box_creation_policy(spec))
+    return access_digest(box_creation_policy(spec))
+
+
+def access_digest(creation_policy):
+    # The access itself decides. Why some of it is off does not matter to a session that resumes.
+    return policy_digest({key: value for key, value in creation_policy.items() if key != "missing_snapshots"})
 
 
 def validate_shape(spec):
@@ -1880,7 +1885,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
                       "policy": policy(runtime.launch_config(options)),
                       "effective_policy": effective_policy, "container": container,
-                      "admitted_access": admitted_access(effective), "shared_policy": policy_digest(creation_policy) if spec else None,
+                      "admitted_access": admitted_access(effective), "shared_policy": access_digest(creation_policy) if spec else None,
                       "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
