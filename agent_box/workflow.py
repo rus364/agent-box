@@ -4711,7 +4711,7 @@ def _check_workspace_mcode_login(config, mcode_state_root):
 
 
 def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None,
-                               warnings=None):
+                               warnings=None, speed_environment=None):
     """Return only blockers for routing. Include advisories in the optional display warnings.
 
     Reuses ``provider_runner.check_settings`` and local login checks without
@@ -4737,7 +4737,8 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
         provider = spec.get("provider")
         reason = fix = None
         try:
-            advisory = check_settings(spec) or check_external_speed(config, spec)
+            advisory = (check_settings(spec, environment=speed_environment)
+                        or check_external_speed(config, spec, environment=speed_environment))
             if provider == "freehand" and spec.get("api_provider") and spec.get("speed", "inherit") != "inherit":
                 api = config.agents.external_apis.get(spec["api_provider"])
                 if api and api.enabled:
@@ -4826,10 +4827,11 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
     return issues
 
 
-def candidate_warnings(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
+def candidate_warnings(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None,
+                       speed_environment=None):
     warnings = []
     candidate_preflight_issues(config, agy_login_status=agy_login_status, agy_state_root=agy_state_root,
-                               mcode_state_root=mcode_state_root, warnings=warnings)
+                               mcode_state_root=mcode_state_root, warnings=warnings, speed_environment=speed_environment)
     return warnings
 
 

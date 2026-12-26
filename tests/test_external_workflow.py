@@ -10,6 +10,7 @@ from unittest.mock import patch, Mock
 from agent_box import agent_profiles, agy, external_launch, provider_runner, routing, workflow, workflow_state
 from agent_box.config import BalanceConfig
 from agent_box.errors import AgentBoxError
+from agent_box.external_config import parse_connections
 from test_external_config import agy_config, external_config
 import workflow_fixtures
 
@@ -239,7 +240,7 @@ class ExternalRoutingTests(unittest.TestCase):
                 self.assertIn('Bedrock', provider_runner.check_settings(route)['warnings'][0])
 
     def test_named_claude_fast_uses_the_effective_transport_in_inspection_and_execution(self):
-        """A named launch clears ambient selectors before applying the model's final settings."""
+        """A named launch clears ambient selectors in both the process and Claude settings."""
         config = external_config()
         config.workflow.enabled = True
         route = dict(candidate('claude'), speed='fast')
@@ -249,30 +250,29 @@ class ExternalRoutingTests(unittest.TestCase):
 
         def launch(command, **kwargs):
             settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())
-            self.assertEqual(settings.get('fastMode'), None if unsupported else True)
-            self.assertEqual(settings['env'][selector], kwargs['env'][selector])
+            self.assertIs(settings['fastMode'], True)
+            self.assertEqual(settings['env'][selector], '')
+            self.assertEqual(kwargs['env'][selector], '')
             self.assertEqual(settings['env']['ANTHROPIC_BASE_URL'], endpoint.url)
             self.assertEqual(settings['env']['ANTHROPIC_MODEL'], route['model'])
             self.assertEqual(settings['env']['CLAUDE_CODE_EFFORT_LEVEL'], 'high')
             kwargs['stdout'].write(json.dumps({'result': 'Done'}))
             return Mock(returncode=0, pid=None)
 
-        for connection, model, unsupported in [({}, {}, False), ({selector: '1'}, {}, True),
-                                               ({selector: '1'}, {selector: '0'}, False)]:
-            endpoint.env = connection
-            endpoint.models['external-small']['env'] = model
-            with (self.subTest(connection=connection, model=model), tempfile.TemporaryDirectory() as tmp,
-                  patch.dict(os.environ, {selector: '1'}, clear=True),
-                  patch('agent_box.config.effective_config', return_value=config),
-                  patch.object(provider_runner.subprocess, 'Popen', side_effect=launch)):
-                warnings = workflow.candidate_warnings(config)
-                self.assertEqual(bool(warnings), unsupported)
-                result = workflow.execute(config.workflow, dict(route, fallbacks=[]), 'scout', Path(tmp), 'read')
-                self.assertEqual(result['route']['speed'], 'inherit' if unsupported else 'fast')
-                if unsupported:
-                    self.assertIn(result['diagnostics']['warnings'][0], warnings[0])
-                    self.assertEqual(result['route']['requested_speed'], 'fast')
-                self.assertNotIn('private-api-key', json.dumps(result))
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {selector: '1'}, clear=True),
+              patch('agent_box.config.effective_config', return_value=config),
+              patch.object(provider_runner.subprocess, 'Popen', side_effect=launch)):
+            self.assertEqual(workflow.candidate_warnings(config), [])
+            result = workflow.execute(config.workflow, dict(route, fallbacks=[]), 'scout', Path(tmp), 'read')
+            self.assertEqual(result['route']['speed'], 'fast')
+            self.assertNotIn('private-api-key', json.dumps(result))
+
+    def test_named_claude_connection_and_model_cannot_restore_a_cloud_selector(self):
+        """Only the launcher can select the transport for a named API."""
+        settings = {'claude': {'env': {'CLAUDE_CODE_USE_ANTHROPIC_AWS': '1'}}}
+        for api in (settings, {'models': {'external-small': settings}}):
+            with self.subTest(scope=next(iter(api))), self.assertRaisesRegex(AgentBoxError, 'launcher-owned variable'):
+                parse_connections({'deepseek': api})
 
     def test_named_fast_warnings_use_only_the_supplied_connection_and_selected_model(self):
         """Inspection has no connection key and must resolve Fast overrides without a CLI probe."""

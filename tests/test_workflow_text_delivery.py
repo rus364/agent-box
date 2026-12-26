@@ -1288,12 +1288,20 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(summary["provider_tool_issues"][0], {"category": "permission_denied", "tool": "grep"})
 
         self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
-        scout_answer = ""
-        with patch.object(workflow, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()) as stdout:
-            self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
-            error = json.loads(stdout.getvalue())["report_delivery_error"]
-            self.assertRegex(error, "Antigravity.*fast.*default speed")
-            self.assertNotIn("private source", error)
+        for scout_answer in ("private summary\nSync: ERROR", ""):
+            with (self.subTest(valid=bool(scout_answer)), patch.object(workflow, "run", side_effect=run),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                self.assertNotIn("private", stdout.getvalue())
+                error = json.loads(stdout.getvalue())
+                if scout_answer:
+                    self.assertNotIn("report_delivery_error", error)
+                    self.assertEqual(error["summary"]["route"]["speed"], "inherit")
+                    warning, = error["summary"]["warnings"]
+                else:
+                    self.assertNotIn("summary", error)
+                    warning = error["report_delivery_error"]
+                self.assertRegex(warning, "Antigravity.*fast.*default speed")
 
         self.config.workflow.scout.models = []
         with patch.object(workflow, "run", side_effect=run) as launch:

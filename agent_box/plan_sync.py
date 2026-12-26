@@ -912,6 +912,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             else:
                 finish_delivery(root, task, scope, config, result)
             details = exc.details
+            if delivery := result.get("report_delivery"):
+                details = {**(details or {}), "summary": delivery["summary"]}
             if error := result.get("report_delivery_error"):
                 details = {**(details or {}), "report_delivery_error": error}
             raise workflow.NoSyncProvider(exc.message, result.get("failures", []), details=details) from None
