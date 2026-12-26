@@ -2887,7 +2887,7 @@ class TelegramControlTests(unittest.TestCase):
             "os.write(1,b'\\x1b[1A\\r'+ '❯ '.encode()+draft+b'\\r\\n'+ '────'.encode())\n"
             "data += os.read(0,1)\n"
             "open(sys.argv[1],'wb').write(data)\n"
-            "os.write(1,'\\x1b[2J\\x1b[HRECEIVED\\r\\n────\\r\\n❯ \\r\\n────'.encode()); time.sleep(30)\n"
+            "os.write(1,'\\x1b[2J\\x1b[HRECEIVED\\r\\n────\\r\\n❯ \\r\\n────'.encode()); time.sleep(120)\n"
         )
         for desktop in (False, True):
             with self.subTest(desktop=desktop), TemporaryDirectory() as tmp:

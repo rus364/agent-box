@@ -3340,14 +3340,16 @@ class HerdrTests(unittest.TestCase):
         runtime.host_k3s.save(state, {"box": {"k3s": {"enabled": False}}, "runtime": "test", "project": str(self.root),
                                       "owners": {token: {"process": runtime.host_k3s.identity(), "pending": True}}})
         env = os.environ | {runtime.host_k3s.ENV: json.dumps([str(state), token])}
+        # Only SIGTERM succeeds. On failure the recorder's context closes the pipe to release the child.
         with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
                                "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
                                "from pathlib import Path; from agent_box import paths; from agent_box.host_k3s import run; "
                                "import os, sys; paths.HOST_LOCK_ROOT = Path(sys.argv[1]); "
                                "raise SystemExit(run(sys.argv[2:], dict(os.environ)))", str(paths.HOST_LOCK_ROOT),
-                               sys.executable, "-c", "import signal, sys, time; "
-                               "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); time.sleep(10)"],
-                              env=env, stdout=subprocess.PIPE) as recorder:
+                               sys.executable, "-c", "import signal, sys; "
+                               "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); "
+                               "sys.stdin.read(); sys.exit(1)"],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as recorder:
             self.assertTrue(select.select([recorder.stdout], [], [], 5)[0])
             self.assertEqual(recorder.stdout.readline(), b"ready\n")
             with status.open("rb") as result:

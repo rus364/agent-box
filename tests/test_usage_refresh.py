@@ -287,7 +287,9 @@ class UsageRefreshTests(unittest.TestCase):
             def do_GET(self):
                 requests.append((self.command, self.path, self.headers.get("Authorization")))
                 started.set()
-                self.send_error(401 if release.wait(timeout=8) else 504)
+                # A slow callback must still exercise the 401 path, even when it takes several seconds.
+                release.wait()
+                self.send_error(401)
 
             def do_POST(self):
                 requests.append((self.command, self.path, self.headers.get("Authorization")))

@@ -523,7 +523,8 @@ from pathlib import Path
 previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = os.fork()
 if child == 0:
-    time.sleep(60)
+    # Outlive startup and reaping even if the launcher alone receives SIGTERM.
+    time.sleep(300)
 else:
     signal.signal(signal.SIGTERM, previous)
     Path(os.environ['CODEX_HOME'], 'pids').write_text(f'{os.getpid()} {child}\\n')
@@ -531,7 +532,7 @@ else:
     os.waitpid(child, 0)
 """)
             executable.chmod(0o700)
-            other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+            other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], start_new_session=True)
             self.addCleanup(other.wait)
             self.addCleanup(other.kill)
 
@@ -718,7 +719,7 @@ if 'app-server' in args:
     else:
         if os.environ.get('RC_TEST_STUBBORN'):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])
+            child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
             event('descendant', child=child.pid)
         path = args[args.index('--listen') + 1].removeprefix('unix://')
         event('server', path=path)
@@ -1643,7 +1644,7 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_timeout_stops_server_group_without_touching_another_session(self):
         """Killing only an npm-style parent leaves the real server holding the box."""
-        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], start_new_session=True)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
         process = self.launch(RC_TEST_STUBBORN='1')

@@ -165,13 +165,14 @@ class Stopping(unittest.TestCase):
     def test_a(self): self._outcome.result.stop()
     def test_b(self): pass
 '''
-        unstable = '''import os
+        unstable = '''from pathlib import Path
 import unittest
 class Unstable(unittest.TestCase):
     def test_a(self): pass
-    def test_b(self): pass
-for number in range(os.getpid() % 997):
-    setattr(Unstable, f"test_extra_{number}", Unstable.test_a)
+    try:
+        (Path(__file__).parents[1] / "discovered").touch(exist_ok=False)
+    except FileExistsError:
+        def test_b(self): pass
 '''
         status, output = self.run_modules({"test_stopping.py": stopping})
         self.assertEqual(status, 1, output)

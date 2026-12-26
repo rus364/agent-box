@@ -332,11 +332,11 @@ raise SystemExit(result)
                                    preexec_fn=clipboard._child_terminal)
         try:
             yield process, master, slave
-        finally:
-            clipboard._stop(process)
             if not terminal_closes:
                 self.assertEqual(termios.tcgetattr(slave), attributes)
                 self.assertEqual(fcntl.fcntl(slave, fcntl.F_GETFL), flags)
+        finally:
+            clipboard._stop(process)
             if process.stderr is not None:
                 process.stderr.close()
             os.close(slave)
@@ -422,32 +422,31 @@ raise SystemExit(7)
             self.assertIn(b"(35, 111)", result)
             self.assertEqual(process.wait(timeout=30), 7, process.stderr.read().decode())
 
-    def test_external_termination_reaps_only_its_child_and_restores_terminal(self):
-        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(30)"
-        with self.proxy(child) as (process, master, _slave):
+    @contextmanager
+    def waiting_child(self, **options):
+        # Outlive both the readiness and exit waits so only proxy cleanup can pass.
+        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(120)"
+        with self.proxy(child, **options) as (process, master, _slave):
             output = self.receive(master, b":END")
             pid = int(output.split(b"READY:")[1].split(b":END")[0])
-            os.kill(process.pid, signal.SIGTERM)
-            self.assertEqual(process.wait(timeout=30), 143, process.stderr.read().decode())
+            yield process, master
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    def test_external_termination_reaps_only_its_child_and_restores_terminal(self):
+        with self.waiting_child() as (process, _master):
+            process.terminate()
+            self.assertEqual(process.wait(timeout=30), 143, process.stderr.read().decode())
 
     def test_closed_terminal_reaps_child_without_termios_traceback(self):
         """A disappearing outer PTY cannot prevent cleanup of our exec client."""
-        child = "import os,time; os.write(1, ('READY:'+str(os.getpid())+':END').encode()); time.sleep(30)"
-        with self.proxy(child, terminal_closes=True) as (process, master, _slave):
-            output = self.receive(master, b":END")
-            pid = int(output.split(b"READY:")[1].split(b":END")[0])
+        with self.waiting_child(terminal_closes=True) as (process, master):
             os.close(master)
             self.assertEqual(process.wait(timeout=30), 129, process.stderr.read().decode())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
 
     def test_input_eof_closes_exec_instead_of_spinning_on_readability(self):
         """A readable fd returning zero bytes is terminal loss, not more input to poll."""
-        child = "import os,time; os.write(1, b'READY'); time.sleep(30)"
-        with self.proxy(child, input_eof=True) as (process, master, _slave):
-            self.receive(master, b"READY")
+        with self.waiting_child(input_eof=True) as (process, master):
             os.write(master, b"x")
             self.assertEqual(process.wait(timeout=30), 129, process.stderr.read().decode())
 
