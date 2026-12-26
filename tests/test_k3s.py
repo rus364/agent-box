@@ -147,8 +147,9 @@ class SidecarTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", self.root.parent / "locks"))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root.parent / "private"))
         self.podman = FakePodman()
-        nested_podman.host_info.cache_clear()
-        self.addCleanup(nested_podman.host_info.cache_clear)
+        for query in (nested_podman.host_info, k3s._host_info):
+            query.cache_clear()
+            self.addCleanup(query.cache_clear)
         patcher = mock.patch.object(k3s.subprocess, "run", side_effect=lambda *a, **k: self.podman(*a, **k))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -465,7 +466,14 @@ class EnsureTests(SidecarTestCase):
         for _ in range(3):
             k3s.check_host()
         self.assertEqual(sum(call[0] == "info" for call in self.podman.calls), 1)
+        host = json.dumps({"host": {"cgroupVersion": "v2", "cgroupControllers": self.podman.controllers}})
         nested_podman.host_info.cache_clear()
+        k3s._host_info.cache_clear()
+        replies = [CompletedProcess([], -9, "", ""), CompletedProcess([], 0, host, "")]
+        with mock.patch.object(k3s.subprocess, "run", side_effect=replies):
+            for _ in range(2):  # A failure that has passed costs one more query, not one per check.
+                k3s.check_host()
+        k3s._host_info.cache_clear()
         with (mock.patch.object(k3s.subprocess, "run", return_value=CompletedProcess([], -9, "", "")),
               self.assertRaisesRegex(AgentBoxError, "k3s: podman info --format=json failed: exit -9")):
             k3s.check_host()
