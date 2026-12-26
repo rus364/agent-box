@@ -931,7 +931,9 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             "Rerun the same command to continue from the recorded writes, or check the affected tasks yourself and run "
             f"agent-box workflow sync {task.id} --reconcile FILE."
         )
-        if result.get("failures"):
-            raise workflow.ProviderFailures(message, result["failures"]) from None
+        # A malformed report after a write can come from a completed attempt with no failure entry.
+        details = {"warnings": result["warnings"]} if result.get("warnings") else None
+        if result.get("failures") or details:
+            raise workflow.ProviderFailures(message, result.get("failures", []), details=details) from None
         raise AgentBoxError(message) from None
     return checked_result(result, config)

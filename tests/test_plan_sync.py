@@ -1972,6 +1972,38 @@ sys.exit(fixture["exit_code"])
         self.assertRegex(result["warnings"][0], "Bedrock.*fast.*default speed")
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
 
+    def test_sync_report_error_keeps_the_writers_speed_warning_after_confirmed_writes(self):
+        """The recovery response must describe the actual writer even if an earlier candidate failed."""
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text="Changed", revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text="Verified"))]
+
+        def check(route):
+            if route["model"] == "unavailable":
+                raise ProviderFailure("Signed out", "authentication", stage="preflight")
+            provider_runner.check_settings(route)
+
+        for skipped in (False, True):
+            base = Path(self.directory.name) / f"sync-{skipped}"
+            stdout = io.StringIO()
+            with (self.subTest(skipped=skipped), self.claude_sync_fixture(base, calls, "Missing outcome") as launches,
+                  patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"}),
+                  patch.object(workflow, "preflight", side_effect=check), contextlib.redirect_stdout(stdout)):
+                models = self.config.workflow.sync.models
+                models[0]["speed"] = "fast"
+                if skipped:
+                    models.insert(0, candidate("claude", "unavailable", "high"))
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(saved["confirmed_updates"], [{"task": "1", "comment": "73"}])
+                self.assertEqual(len(launches), 1)
+                payload = json.loads(stdout.getvalue())
+                self.assertIn("--reconcile FILE", payload["error"])
+                self.assertEqual(payload["warnings"], saved["warnings"])
+                self.assertRegex(payload["warnings"][0], "Bedrock.*fast.*default speed")
+                self.assertEqual(len(payload["failures"]), int(skipped))
+
     def test_managed_claude_fixture_delivers_long_text_on_stdin(self):
         """Managed sync preserves a long description and journal entry byte for byte."""
         header = "# Example\r\n\r\n> $(exit 1) \x60date\x60 EOF & < > ' \"\r\n"
