@@ -125,6 +125,24 @@ class NativeScoutTests(WorkflowCase):
         agent_profiles.sync_mcode(self.home, None)
         self.assertEqual(self.profile.read_text(), "personal")
 
+    def test_a_harmless_save_during_retirement_does_not_leave_the_temporary_role(self):
+        """The last observer has no caller that could ask for another attempt."""
+        lstat, pending = Path.lstat, [self.profile]
+
+        def save(path, *args, **kwargs):
+            observed = lstat(path, *args, **kwargs)
+            if pending and path.name == self.profile.name and path.resolve() == self.profile:
+                pending.clear()
+                copy = self.profile.with_suffix(".save")
+                copy.write_bytes(self.profile.read_bytes())
+                copy.replace(self.profile)
+            return observed
+
+        with patch.object(Path, "lstat", save), patch("time.sleep"):
+            agent_profiles.sync_mcode(self.home, None)
+        self.assertFalse(pending)
+        self.assertFalse(self.profile.exists())
+
     def test_last_observer_of_a_moved_role_retires_it_while_account_hooks_stay_live(self):
         """A sibling joining after the move cannot clean the old directory on account exit."""
         for holders in (1, 2):

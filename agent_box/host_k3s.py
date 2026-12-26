@@ -20,7 +20,7 @@ import time
 import uuid
 
 from . import k3s, migrations, pidfd, runtime_bundle
-from .atomicio import atomic_write_json
+from .atomicio import atomic_write_json, read_owned_path
 from .config import Config
 from .errors import AgentBoxError, LaunchRaced
 from .paths import PACKAGE_ROOT, host_admission_lock
@@ -73,7 +73,7 @@ def load(root):
     path = root / FILE
     try:
         try:
-            contents = path.read_bytes()
+            contents = read_owned_path(path)
         except FileNotFoundError:
             return None
         data = SCHEMA.prepare(json.loads(contents))

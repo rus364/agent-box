@@ -42,6 +42,20 @@ def read_owned_file(directory, name):
         return data
 
 
+def read_owned_path(path):
+    """A box can replace its own state files. A link or a FIFO must not hold up the host."""
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        data = read_owned_file(directory, path.name)
+    except ValueError:
+        raise ValueError(f"unsafe or changing file {path}") from None
+    finally:
+        os.close(directory)
+    if data is None:
+        raise FileNotFoundError(path)
+    return data
+
+
 def write_owned_file(dir_fd, name, data, mode=0o600):
     """Atomically write a file strictly inside an already-opened directory fd."""
     tmp_name = f".agent-box.tmp.{secrets.token_hex(8)}"

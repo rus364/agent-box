@@ -390,14 +390,14 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
             from .mcode_bridge import profile_idle
             if not check or profile_idle(home):
                 try:
-                    reconcile_file(path, content, messages, temporary=True, check=check)
+                    _settle_file(path, content, messages, messages.append, temporary=True, check=check)
                 finally:
                     # A failed write can already have published the prepared
                     # marker. Retire through the pinned path before closing it.
                     if content is not None and not _still_named(nested):
                         location = Path(os.readlink(directory))
                         messages.append(f"MiniMax: scout directory moved to {location}. Retry with a stable directory.")
-                        reconcile_file(path, None, messages, temporary=True)
+                        _settle_file(path, None, messages, messages.append, temporary=True)
         except (AgentBoxError, OSError) as exc:
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
         else:
@@ -424,6 +424,12 @@ def guard_removal(directory, name, is_directory, *, provider_home, named_credent
                      or directory.name == "agents" and name == profile_name("scout") and not is_directory))
     if protected:
         raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
+
+
+def _settle_file(path, content, messages, report, **options):
+    """Each attempt rereads ownership, which recognizes an interrupted publication."""
+    retried(lambda: reconcile_file(path, content, messages, **options), SharedFileConflict, report,
+            delays=FILE_RACE_DELAYS)
 
 
 def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
@@ -466,9 +472,8 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
         report = []
         for name, content in profiles.items():
             try:
-                # Each attempt rereads ownership, which recognizes an interrupted publication.
-                retried(lambda: reconcile_file(pinned / name, content, report), SharedFileConflict,
-                        lambda line: warn(line.replace(str(pinned), str(directory))), delays=FILE_RACE_DELAYS)
+                _settle_file(pinned / name, content, report,
+                             lambda line: warn(line.replace(str(pinned), str(directory))))
             except (AgentBoxError, OSError) as exc:
                 conflicts.append(str(exc).replace(str(pinned), str(directory)))
         messages.extend(line.replace(str(pinned), str(directory)) for line in report)

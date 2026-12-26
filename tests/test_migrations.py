@@ -276,6 +276,23 @@ class MigrationTests(unittest.TestCase):
                     read()
                 self.assertEqual(self.path.read_bytes(), original)
 
+    def test_a_box_cannot_block_host_cleanup_with_a_special_state_file(self):
+        """The box writes this directory. Opening a FIFO would hold the workspace lock through stop and attach."""
+        from agent_box import host_k3s, runtime
+        for name, read, refused in (("box-current.json", lambda: runtime.last_box_config(
+                                         SimpleNamespace(root=self.root), config.Config()), False),
+                                    (host_k3s.FILE, lambda: host_k3s.load(self.root), True)):
+            path = self.root / name
+            for replace in (os.mkfifo, lambda path: path.symlink_to("/dev/zero")):
+                replace(path)
+                with self.subTest(name=name):
+                    if refused:
+                        with self.assertRaisesRegex(AgentBoxError, "cannot read host cluster ownership"):
+                            read()
+                    else:
+                        self.assertIsNone(read())
+                path.unlink()
+
     def test_future_workspace_policy_and_skill_markers_cannot_authorize_cleanup(self):
         """Unknown ownership/persistence semantics must retain both skill and volume data."""
         from agent_box import runtime
