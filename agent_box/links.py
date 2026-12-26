@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .atomicio import atomic_write_json, read_json
+from .browser_client import peer_pid
 from .paths import LINKS_RUNTIME_DIR
 
 SOCKET_ENV = "AGENT_BOX_LINKS_SOCKET"
@@ -501,12 +502,24 @@ def prepare(workspace_id: str) -> None:
     stop(workspace_id)
 
 
+def _kill(broker: int, path: Path) -> None:
+    """End a broker stuck in a request, along with its callback routes. The box can also bind this socket path."""
+    try:
+        if os.fsencode(path) in Path(f"/proc/{broker}/cmdline").read_bytes().split(b"\0"):
+            os.kill(broker, signal.SIGKILL)
+            path.unlink(missing_ok=True)
+    except (FileNotFoundError, ProcessLookupError):
+        path.unlink(missing_ok=True)
+
+
 def stop(workspace_id: str) -> None:
     path = endpoint(workspace_id)
+    broker = None
     try:
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(1)
             connection.connect(str(path))
+            broker = peer_pid(connection)
             connection.sendall(b'{"stop":true}\n')
             _receive(connection)
     except (ConnectionRefusedError, FileNotFoundError):
@@ -518,6 +531,8 @@ def stop(workspace_id: str) -> None:
     deadline = time.monotonic() + 6
     while path.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
+    if broker and path.exists():
+        _kill(broker, path)
     if path.exists():
         raise ValueError("host link broker did not stop; retry after its pending requests finish")
     process = _children.pop(workspace_id, None)

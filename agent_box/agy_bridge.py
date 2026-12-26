@@ -1,6 +1,7 @@
 
 """Keep Antigravity's shared MCP registrations scoped to a provider PID."""
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 import fcntl
 import hashlib
 import json
@@ -90,7 +91,7 @@ def _read_registry(path, *, settle):
         raise ValueError(f"Invalid mcpServers in {path}: expected named objects")
     ownership = agy_settings._ownership(pending_registration(path), path, original,
                                         validate=_server_definitions, empty={}, settle=settle,
-                                        present=data.get("mcpServers", {}))
+                                        unchanged=partial(_unchanged, data.get("mcpServers", {})))
     return data, original, info, ownership
 
 

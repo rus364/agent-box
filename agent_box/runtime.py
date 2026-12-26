@@ -1131,7 +1131,7 @@ def prepare_container_lifetime_state(
         links.prepare(runtime_state.root.name)
     else:
         # The name can be reused before the old broker's liveness check.
-        # A busy one has already lost its settings and serves no link of this box.
+        # One that cannot be ended has lost its settings and serves no link of this box.
         try:
             links.stop(runtime_state.root.name)
         except (OSError, ValueError) as exc:

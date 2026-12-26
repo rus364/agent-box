@@ -196,11 +196,12 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
 
     def test_a_save_right_after_the_exchange_does_not_block_this_or_later_launches(self):
-        """A file with none of the proposed entries leaves nothing to compare by hand."""
+        """A file without exact copies of the proposed entries leaves nothing to compare by hand."""
         self.registry.parent.mkdir()
         self.registry.write_text("{}")
         exchange = atomicio._rename_shared_file
-        edits = ['{"editor":true}']
+        own = {self.personal: {"command": "mine"}}
+        edits = [json.dumps({"editor": True, "mcpServers": own})]
 
         def save(source, target, **kwargs):
             exchange(source, target, **kwargs)
@@ -211,12 +212,12 @@ class AgyBridgeTests(unittest.TestCase):
 
         with (mock.patch.object(atomicio, "_rename_shared_file", save), mock.patch("time.sleep"),
               contextlib.redirect_stderr(io.StringIO()), mock.patch.object(agy_bridge, "_start_observer"),
-              agy_bridge._registration(self.root, {self.isolated: ["fixture"]})):
+              agy_bridge._registration(self.root, {self.isolated: ["fixture"], self.personal: ["fixture"]})):
             self.assertFalse(edits)
             data = json.loads(self.registry.read_bytes())
             self.assertTrue(data["editor"])
             self.assertIn(self.isolated, data["mcpServers"])
-        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": own})
         self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
 
     def test_editor_winning_exclusive_creation_keeps_its_identical_browser(self):

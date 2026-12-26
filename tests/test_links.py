@@ -397,25 +397,38 @@ class LinkPolicyTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "another user"):
                 links.prepare("ws")
 
-    def test_a_broker_that_stays_busy_opens_nothing_for_a_later_box(self):
-        """An extra bind such as /tmp can expose the old socket to a box launched without forwarding."""
-        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(tmp)),
-              socket.socket(socket.AF_UNIX) as busy):
+    def test_a_stuck_broker_is_ended_with_its_settings_and_callback_routes(self):
+        """Its routes follow the box name, and an extra bind such as /tmp can expose its socket to the next box."""
+        stuck = ("import socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\n"
+                 "s.listen()\nprint(flush=True)\ntime.sleep(60)")
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(tmp))):
             links.prepare("ws")
-            context = {"desktop": True}
-            links.context_file("ws").write_text(json.dumps(context))
-            busy.bind(str(links.endpoint("ws")))
-            busy.listen()
-            with (mock.patch.object(links.time, "monotonic", side_effect=[0, 0, 7]), mock.patch.object(links.time, "sleep"),
+            links.context_file("ws").write_text('{"desktop": true}')
+            with subprocess.Popen([sys.executable, "-c", stuck, str(links.endpoint("ws"))], stdout=subprocess.PIPE) as broker:
+                self.addCleanup(broker.kill)
+                broker.stdout.readline()
+                with (mock.patch.object(links.time, "monotonic", side_effect=[0, 7]),
+                      mock.patch.object(links, "_receive", side_effect=TimeoutError)):
+                    links.stop("ws")
+                self.assertEqual(broker.wait(timeout=5), -links.signal.SIGKILL)
+            self.assertFalse(links.endpoint("ws").exists())
+            self.assertFalse(links.context_file("ws").exists())
+
+    def test_a_socket_held_by_another_program_is_reported_and_left_running(self):
+        """The box can bind its mounted socket path. A process that only holds it is not our broker."""
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(tmp)),
+              socket.socket(socket.AF_UNIX) as other):
+            links.prepare("ws")
+            links.context_file("ws").write_text('{"desktop": true}')
+            other.bind(str(links.endpoint("ws")))
+            other.listen()
+            with (mock.patch.object(links.time, "monotonic", side_effect=[0, 7]),
                   mock.patch.object(links, "_receive", side_effect=TimeoutError),
+                  mock.patch.object(links.os, "kill") as kill,
                   self.assertRaisesRegex(ValueError, "did not stop")):
                 links.stop("ws")
-            broker = links.Broker("box", context, True, links.context_file("ws"))
-            with (mock.patch.object(links.subprocess, "Popen") as opened,
-                  mock.patch.object(links.shutil, "which", return_value="/usr/bin/xdg-open"),
-                  self.assertRaises(FileNotFoundError)):
-                broker.handle({"url": "https://example.invalid"})
-            opened.assert_not_called()
+            kill.assert_not_called()
+            self.assertFalse(links.context_file("ws").exists())
 
     def test_reused_broker_refreshes_remote_hints_without_reenabling_the_server_browser(self):
         """A local/SSH shared box must protect remote sessions even after another local join."""

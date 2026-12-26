@@ -269,14 +269,13 @@ def _published_ownership(path, added, pending, contents, validate=_string_list):
 
 
 def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True, provider="Antigravity",
-               present=None):
-    """``present`` holds the entries of a file whose edits can be told apart from an interrupted update."""
+               unchanged=None):
+    """``unchanged`` finds exact copies of proposed entries, for a file whose edits it can tell apart."""
     added, pending, original, info = _read_ownership(path, validate, empty, provider=provider)
     if pending is not None:
         recorded, added = added, _published_ownership(path, added, pending, contents, validate)
-        if added is None and present is not None:
-            proposed = validate(pending["added"], path, "pending.added")
-            if not any(name in present and name not in recorded for name in proposed):
+        if added is None and unchanged is not None:
+            if not unchanged(validate(pending["added"], path, "pending.added")).keys() - recorded.keys():
                 # The saved file has nothing this update could have added.
                 added = recorded
         if added is None:
