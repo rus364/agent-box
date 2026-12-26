@@ -465,6 +465,10 @@ class EnsureTests(SidecarTestCase):
         for _ in range(3):
             k3s.check_host()
         self.assertEqual(sum(call[0] == "info" for call in self.podman.calls), 1)
+        nested_podman.host_info.cache_clear()
+        with (mock.patch.object(k3s.subprocess, "run", return_value=CompletedProcess([], -9, "", "")),
+              self.assertRaisesRegex(AgentBoxError, "k3s: podman info --format=json failed: exit -9")):
+            k3s.check_host()
 
     def test_waiting_is_bounded_and_the_failure_shows_the_sidecar_log(self):
         self.podman.ready = False
