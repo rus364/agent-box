@@ -23,7 +23,6 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, replace
-from functools import cache
 from pathlib import Path
 
 from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_writes
@@ -219,18 +218,13 @@ def _running(container: dict | None) -> bool:
     return bool(container) and container.get("State", {}).get("Status") == "running"
 
 
-@cache
-def _host_info() -> dict:
-    try:
-        return nested_podman.host_info()
-    except (OSError, ValueError):
-        # Ask directly, so a refusal names Podman's own failure.
-        return json.loads(_checked("info", "--format=json") or "{}").get("host", {})
-
-
 def check_host() -> None:
     """Refuse before creating anything on a host whose cgroups cannot hold a kubelet."""
-    info = _host_info()
+    try:
+        info = nested_podman.host_info()
+    except (OSError, ValueError) as exc:
+        detail = str(exc).removeprefix("Nested Podman: ").rstrip(": ")
+        raise AgentBoxError(f"k3s: {detail}. Check podman info") from exc
     if info.get("cgroupVersion") != "v2":
         raise AgentBoxError("k3s needs cgroup v2; this host's Podman reports "
                             f"{info.get('cgroupVersion') or 'an unknown version'}")
