@@ -263,8 +263,9 @@ class TransportTests(unittest.TestCase):
             for status in (401, 403, 404, 408, 409, 412, 422, 429, 500, 502, 503, 504):
                 with self.subTest(method=method, status=status):
                     bodies = [io.BytesIO(b'{"detail":"fixture-secret failed","code":123}') for _ in range(3)]
-                    opener = Mock(side_effect=[urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
-                                               for body in bodies])
+                    # Unused HTTPError instances can emit a ResourceWarning into a later CLI diagnostic.
+                    opener = Mock(side_effect=(urllib.error.HTTPError('https://example.invalid', status, 'failed', {}, body)
+                                               for body in bodies))
                     client = VikunjaClient('https://example.invalid', 'fixture-secret', opener=opener)
                     with self.assertRaises(APIError) as caught:
                         client.request(method, '/tasks')

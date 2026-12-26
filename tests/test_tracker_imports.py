@@ -939,17 +939,24 @@ class ScopedImportTests(unittest.TestCase):
         service.projects += [{'id': 2, 'title': 'Root — staging', 'parent_project_id': 0}]
         service.tasks.append({'id': 10, 'project_id': 1, 'title': 'Task', 'description': 'Backup',
                               'priority': 4, 'done': False, 'labels': [], 'related_tasks': {}})
-        plan = vikunja.Plan((vikunja.PlanTask.from_row(row(project='Root')),), Path('plan.csv'), 'scoped')
+        first = vikunja.PlanTask.from_row(row(project='Root'))
+        second = vikunja.PlanTask.from_row(row("B", "M01-01", title="Second"))
+        plan = vikunja.Plan((first, second), Path('plan.csv'), 'scoped')
         with tempfile.TemporaryDirectory() as tmp:
             original = json.loads(json.dumps(service.tasks[0]))
             importer = vikunja.Importer(service, plan, Path(tmp), project='2')
             result = importer.apply()
-            # One tree resolves the target and plans the import; without relations nothing is reread.
-            self.assertEqual(service.project_reads, 1)
-            self.assertEqual(result['tasks_created'], 1)
+            # Creating the child changes the scope before the relation check. A resume can reuse it.
+            self.assertEqual(service.project_reads, 2)
+            self.assertEqual(result['tasks_created'], 2)
+            self.assertEqual(result['relations_created'], 1)
             self.assertEqual(service.tasks[0], original)
             self.assertEqual(service.tasks[1]['project_id'], 2)
             self.assertEqual(service.projects[1]['title'], 'Root — staging')
+            service.project_reads = 0
+            resumed = vikunja.Importer(service, plan, Path(tmp), project='2').apply()
+            self.assertEqual(resumed['relations_reused'], 1)
+            self.assertEqual(service.project_reads, 1)
             other = vikunja.Importer(service, plan, Path(tmp), project='1')
             self.assertNotEqual(other.state.path, importer.state.path)
             self.assertEqual(other.state.data['tasks'], {})

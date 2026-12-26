@@ -4,9 +4,9 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
-                   after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_batch,
-                   write_preflight)
+from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TaskRead, TrackerError, STATES,
+                   after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, task_lookup,
+                   write_batch, write_preflight)
 from . import vikunja_api as api
 
 
@@ -338,7 +338,11 @@ class VikunjaAdapter:
         return self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks")
 
     def get(self, task_id):
-        return self.normalize(self._raw_task(task_id))
+        return self.read_task(task_id).task
+
+    def read_task(self, task_id):
+        raw = self._raw_task(task_id)
+        return TaskRead(self.normalize(raw), raw)
 
     def context_neighbor(self, task_id):
         try:
@@ -643,11 +647,14 @@ class VikunjaAdapter:
             raise TrackerError("Create returned no valid task ID. Search by title with --include-done "
                                "before repeating the write", "unknown-outcome")
         with after_write(f"Created Vikunja task {ident}. Do not create it again. Check its parent and state."):
-            task = self.get(str(ident))
+            created = self.read_task(str(ident))
+            task = created.task
             if task.project != str(project):
                 raise TrackerError("New task is outside the selected project", "conflict")
             if parent:
-                task = self.relate(task.id, "parent", parent_task.id)
+                # Only the parent's previous check predates the creation.
+                peer = self.writable(parent_task.id, expanded=True)
+                task = self._relate_checked(created, "parent", TaskRead(self.normalize(peer), peer), False)
             return self.set_state(task, "Backlog")
 
     def comments(self, task_id):
@@ -675,7 +682,15 @@ class VikunjaAdapter:
         def get(ident):
             return self.normalize(endpoints[ident]) if ident in endpoints else self.get(ident)
 
-        return self._relate(raw, kind, other, remove, get=get)
+        return self._relate(raw, kind, other, remove, get=get).task
+
+    def _relate_checked(self, source, kind, target, remove):
+        # Read scope also resolves names and padded IDs. Only a canonical binding
+        # is known to give the same write scope without further validation.
+        if not self.binding or not re.fullmatch(r"[1-9][0-9]*", str(self.binding.project)):
+            self.require_project(target.task.project)
+        get = task_lookup(self.get, (source.task, target.task))
+        return self._relate(source.raw, kind, target.task.id, remove, get=get).task
 
     def _relate(self, raw, kind, other, remove=False, *, get):
         from .vikunja_relations import contains
@@ -686,7 +701,7 @@ class VikunjaAdapter:
             raise TrackerError("Invalid relation")
         relation = mapping[kind]
         if contains(raw, relation, other) == (not remove):
-            return get(task_id)
+            return TaskRead(get(task_id), raw)
         if not remove and kind in ("parent", "child", "blocks", "blocked-by"):
             origin, target = (other, task_id) if kind in ("child", "blocks") else (task_id, other)
             parent_link = kind in ("parent", "child")
@@ -713,7 +728,7 @@ class VikunjaAdapter:
         raw = self._raw_task(task_id)
         if contains(raw, relation, other) != (not remove):
             raise TrackerError("Relation change was not confirmed", "conflict")
-        return self.normalize(raw)
+        return TaskRead(self.normalize(raw), raw)
 
     def set_tier(self, task_id, tier):
         if tier not in (1, 2, 3):

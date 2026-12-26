@@ -207,7 +207,10 @@ class StagingTests(unittest.TestCase):
     def test_intentional_inverse_relation_removal_can_cut_over_without_touching_source(self):
         """An evidenced correction must not be mistaken for an incomplete native copy."""
         first, second = self.cloned_endpoints()
+        self.client.reads.clear()
         self.staging_relation(second, 'blocked-by', first, True)
+        reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+        self.assertEqual(reads, [f"/tasks/{second}", f"/tasks/{first}", f"/tasks/{second}"])
         self.assertEqual(json.loads(self.receipt.read_text())['clone']['relation_removals'],
                          [[str(first), 'blocks', str(second)]])
         preview = adoption.cutover(self.root, self.receipt)
@@ -353,12 +356,22 @@ class StagingTests(unittest.TestCase):
         self.client.tasks[3] = self.client.tasks.pop(7)
         self.client.tasks[3]['id'] = 3
         self.client.tasks[5]['related_tasks']['blocked'] = [{'id': 3}]
-        report = self.clone()
+        post = self.client.post
+
+        def write(path, body):
+            if path.endswith('/relations') and body['other_task_id'] == 3:
+                self.client.reads.clear()
+            return post(path, body)
+
+        with patch.object(self.client, 'post', side_effect=write):
+            report = self.clone()
         row, = report['external_relations']
         self.assertEqual((row['task'], row['other'], row['kind'], row['status']),
                          ('5', '3', 'blocked', 'preserved'))
         self.assertFalse(any(path.startswith('/tasks/3/') for path, _ in self.client.writes))
         self.assertIn({'id': int(row['staging'])}, self.client.tasks[3]['related_tasks']['blocking'])
+        # The expanded confirmation already shows whether the external blocker was copied.
+        self.assertEqual(sum(path.split('?')[0] == f"/tasks/{row['staging']}" for path in self.client.reads), 1)
 
     def test_existing_unsafe_relations_keep_their_policy_and_type_specific_explanation(self):
         """Presence proves an edge exists, never that its external impact was approved."""

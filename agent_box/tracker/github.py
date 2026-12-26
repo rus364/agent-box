@@ -8,7 +8,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TaskRead, TrackerError,
                    after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from . import github_api as api
 
@@ -336,7 +336,9 @@ class GitHubAdapter:
                                                 "or owner/name#number; run tracker resolve for user references")
         return match[1], int(match[2])
 
-    task_key = issue_ref
+    def task_key(self, task_id):
+        repository, number = self.issue_ref(task_id)
+        return repository.casefold(), number
 
     def evidence_task(self, raw):
         return Task(self.task_id((raw["repository"], raw["number"])), "", raw["title"],
@@ -397,8 +399,11 @@ class GitHubAdapter:
         return "Unknown", f"Status {value['name']!r} maps to no lifecycle state"
 
     def get(self, task_id):
-        repository, number = self.issue_ref(task_id)
-        return self.normalize(api.issue(self.client, repository, number))
+        return self.read_task(task_id).task
+
+    def read_task(self, task_id):
+        raw = api.issue(self.client, *self.issue_ref(task_id))
+        return TaskRead(self.normalize(raw), raw)
 
     def context_neighbor(self, task_id):
         return self.context_root(task_id, describe_original=True)
@@ -775,8 +780,8 @@ class GitHubAdapter:
         return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text), **hints}
 
     def related_to(self, task_id, kind, other):
-        raw = api.issue(self.client, *self.issue_ref(task_id))
-        return self._related(self.normalize(raw), kind, other, raw)
+        task, raw = self.read_task(task_id)
+        return self._related(task, kind, other, raw)
 
     def _related(self, task, kind, other, raw, target=None):
         if kind == "parent":
@@ -801,18 +806,27 @@ class GitHubAdapter:
         task, _ = self._relate(task_id, kind, other, remove)
         return task
 
-    def _relate(self, task_id, kind, other, remove):
+    def _relate_checked(self, source, kind, target, remove):
+        task, _ = self._relate(source.task.id, kind, target.task.id, remove, endpoints=(source, target))
+        return task
+
+    def _relate(self, task_id, kind, other, remove, *, endpoints=None):
         task_id = self.task_id(self.issue_ref(task_id))
         other = self.task_id(self.issue_ref(other))
         if kind not in RELATIONS or task_id == other:
             raise TrackerError("Invalid relation")
-        raw, item, bound = self.writable(task_id)
-        other_raw, _, _ = self.writable(other)
+        if endpoints is None:
+            raw, item, bound = self.writable(task_id)
+            other_raw, _, _ = self.writable(other)
+            task, target_task = self.normalize(raw, bound), self.normalize(other_raw, bound)
+        else:
+            (task, raw), (target_task, other_raw) = endpoints
+            bound = self.bound_project()
+            item = next(item for item in raw["items"] if item["project"] == bound["node"])
         # A duplicate closes the issue, so its Done column is resolved before any
         # write, and a rerun after a broken board finishes moving the card.
         done = self.option_name(bound, "Done") if kind == "duplicate" and not remove else None
         done_choice = self.choice(bound, "Status", done) if done else None
-        task, target_task = self.normalize(raw, bound), self.normalize(other_raw, bound)
         if self._related(task, kind, other, raw, target_task) == (not remove):
             if done and self.column(raw, bound) != done:
                 self.set_option(bound, item, done_choice)

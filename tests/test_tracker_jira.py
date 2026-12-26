@@ -15,6 +15,7 @@ from agent_box.tracker import cli
 from agent_box.tracker.core import ContextLinks, STATES, TrackerError, claim, ready_tasks, set_checkboxes, task_context
 from agent_box.tracker.jira import JiraAdapter
 from agent_box.tracker.jira_api import JiraClient
+from tracker_fixtures import check_relation_scope
 
 
 def issue(key="TEST-1", state="Ready", **fields):
@@ -264,6 +265,7 @@ class JiraContractTests(unittest.TestCase):
                        lambda: tracker.relate("TEST-1", "blocks", task.id)):
             with self.assertRaises(TrackerError):
                 action()
+        check_relation_scope(self, tracker, "TEST-1", task.id)
         self.assertFalse(fixture.writes)
 
     def test_managed_sync_follows_only_linked_external_issue_urls(self):
@@ -461,7 +463,8 @@ class JiraContractTests(unittest.TestCase):
                     return original(method, path, body, params)
 
                 fixture.request = Mock(side_effect=request)
-                tracker.relate("TEST-1", kind, "TEST-2")
+                with patch.object(cli, "context", return_value=(tracker, tracker.binding, None)):
+                    cli.dispatch(cli.parser().parse_args(["relation", "TEST-1", kind, "TEST-2"]))
                 # Both endpoints are checked again for changes. Only the changed side needs confirmation.
                 issues = [call.args[1] for call in fixture.request.call_args_list if call.args[1].startswith("/issue/")]
                 self.assertEqual(len(issues), 5 if kind == "blocks" else 6)

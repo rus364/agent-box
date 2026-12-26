@@ -134,7 +134,20 @@ class NormalizationTests(unittest.TestCase):
     def test_new_candidate_can_depend_on_marked_task_without_renormalizing_it(self):
         """Candidate filtering must not become a prohibition on legitimate old-task links."""
         before = copy.deepcopy(self.client.tasks[6])
+        read = self.client.get
+
+        def offline(path):
+            if path == "/projects/1/views":
+                raise TrackerError("board offline", "transport", True)
+            return read(path)
+
+        with patch.object(self.client, "get", side_effect=offline), self.assertRaisesRegex(TrackerError, "board offline"):
+            self.run_cli("relation", "5", "blocked-by", "6")
+        self.assertEqual(self.client.writes, [])
+        self.client.reads.clear()
         changed = self.run_cli('relation', '5', 'blocked-by', '6')
+        reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+        self.assertEqual(reads, ["/tasks/5", "/tasks/6", "/tasks/5"])
         self.assertEqual(changed.blockers, ['6'])
         after = self.client.tasks[6]
         self.assertEqual(after['description'], before['description'])

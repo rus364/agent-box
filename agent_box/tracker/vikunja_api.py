@@ -1257,7 +1257,8 @@ class Importer:
         if not edges:
             return report
         # An earlier run can already have linked some of them.
-        tasks = collect_tasks(self.client, project=self.project, recursive=self.project is not None, buckets=False)
+        tasks = collect_tasks(self.client, project=self.project, recursive=self.project is not None, buckets=False,
+                              projects=None if report["projects_created"] else inventory.projects)
         resolved = {**{ref: int(ref) for ref in self.plan.tracker_references()}, **task_ids}
         relations = existing_relation_keys(tasks)
         for base, kind, other in edges:

@@ -126,10 +126,10 @@ def staging_context(path, root):
     return adapter, binding, root
 
 
-def relate(root, path, adapter, task, kind, other, remove=False):
+def record_relation(root, path, task_id, kind, other, remove=False):
     """Persist exact edit intent before the API call so interrupted retries are safe."""
     receipt, _, _ = load(path, root)
-    key = list(relation_key(task.id, kind, other))
+    key = list(relation_key(task_id, kind, other))
     removals = receipt["clone"].setdefault("relation_removals", [])
     if remove and key not in removals:
         removals.append(key)
@@ -137,7 +137,6 @@ def relate(root, path, adapter, task, kind, other, remove=False):
     elif not remove and key in removals:
         removals.remove(key)
         save(path, receipt)
-    return adapter.relate(task.id, kind, other, remove)
 
 
 def freeze_tasks(root, path, staging):

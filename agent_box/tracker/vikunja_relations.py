@@ -79,16 +79,19 @@ def preserve(adapter, relations, apply=False, *, targets=None):
                     reasons = blocking_reasons(proposed, get)
                     reason = "; ".join(item for item in reasons if "cycle" in item or "cannot be verified" in item)
                 if not reason and apply:
+                    confirmed = None
                     try:
                         if kind == "blocked":
                             # The receipt authorizes this staging edge across the normal binding boundary.
-                            adapter._relate(current, "blocked-by", other, get=get)
+                            confirmed = adapter._relate(current, "blocked-by", other, get=get)
                         else:
                             client.post(f"/tasks/{target}/relations",
                                         {"other_task_id": int(other), "relation_kind": kind})
                     except TrackerError as exc:
                         reason = str(exc)
                     invalidate()
+                    if confirmed is not None:
+                        targets[target] = confirmed.raw
                     # A lost POST response may still have committed. Failure to
                     # read staging is fatal, unlike rejection of one relation.
                     if contains(read_task(client, targets, target), kind, other):

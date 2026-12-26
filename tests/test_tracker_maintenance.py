@@ -18,7 +18,7 @@ from agent_box.repo_binding import Binding
 from agent_box.tracker import cli, extensions, vikunja_api
 from agent_box.tracker.core import NORMALIZED_LABEL, TrackerError, checkboxes, checklist_revision
 from agent_box.tracker.vikunja import VikunjaAdapter
-from tracker_fixtures import NativeClient, NormalizationClient, board, task
+from tracker_fixtures import NativeClient, NormalizationClient, board, check_relation_scope, task
 from workflow_fixtures import clone, origin_path, repository
 
 
@@ -292,11 +292,11 @@ class MaintenanceTests(unittest.TestCase):
         self.client.tasks[7]["description"] = "- [ ] erste Prüfung\n"
         self.client.revisions["/tasks/7"] = "rev-1"
         for command in (("check", "7", "1", "--revision", "rev-1"), ("normalized", "7"),
-                        ("tier", "7", "2"), ("claim", "7"),
-                        ("relation", "7", "related", "5"), ("relation", "5", "related", "7")):
+                        ("tier", "7", "2"), ("claim", "7")):
             with self.subTest(command=command[0]):
                 with self.assertRaisesRegex(TrackerError, "outside the repository binding"):
                     self.run_cli(*command)
+        check_relation_scope(self, self.adapter, "5", "7")
         self.assertEqual(self.client.writes, [])
         with self.assertRaisesRegex(TrackerError, "inside the repository binding"):
             self.run_cli("create", "--project", "9", "--title", "Outside", "--description-file", "/dev/null")
@@ -327,11 +327,14 @@ class MaintenanceTests(unittest.TestCase):
             self.adapter.set_state(selected, "Ready")
         self.assertFalse(self.client.writes)
 
-    def test_zero_is_not_a_recursive_project_binding(self):
-        """The parent ID for every root must never grant access to every project."""
+    def test_writes_need_a_positive_vikunja_project_id(self):
+        """Neither the parent ID of every root nor a readable project name authorizes edits."""
         self.binding.project = "0"
         with self.assertRaisesRegex(TrackerError, "binding"):
             extensions.run(self.adapter, ["projects", "delete", "9", "--force"])
+        self.binding.project = "Root"
+        with self.assertRaisesRegex(TrackerError, "positive project ID"):
+            self.run_cli("relation", "5", "related", "6")
         self.assertFalse(self.client.writes)
 
     def test_provider_writes_cannot_bypass_the_binding_or_delete_its_root(self):

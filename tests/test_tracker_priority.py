@@ -31,11 +31,11 @@ class PriorityTests(unittest.TestCase):
 
     def test_create_identifies_the_task_after_initialization_or_tier_failure(self):
         """Even the first failed reread must give the operator a way back to the new task."""
-        for method in ("get", "relate", "set_state", "set_tier"):
+        for method in ("read_task", "_relate_checked", "set_state", "set_tier"):
             client = PriorityClient()
             adapter = VikunjaAdapter(client.url, "token", Binding("vikunja", client.url, "1"), client)
             args = ["create", "--title", "Work", "--description-file", "/dev/null", "--tier", "2"]
-            if method == "relate":
+            if method in ("_relate_checked", "set_state"):
                 args.extend(["--parent", "5"])
             with self.subTest(method=method), patch.object(cli, "context", return_value=(adapter, adapter.binding, None)), \
                     patch.object(adapter, method, side_effect=cli.TrackerError("offline", "transport", True)):
@@ -43,6 +43,9 @@ class PriorityTests(unittest.TestCase):
                     cli.dispatch(cli.parser().parse_args(args))
                 self.assertEqual(caught.exception.category, "transport")
                 self.assertIn(8, client.tasks)
+                if method == "set_state":
+                    # The creation check authorizes the child. Only the new parent link needs confirmation.
+                    self.assertEqual(sum(path.startswith("/tasks/8?") for path in client.reads), 2)
 
     def test_create_without_a_task_id_reports_an_unknown_outcome(self):
         """A malformed success must never direct another write to an arbitrary task."""

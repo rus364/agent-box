@@ -256,7 +256,7 @@ def staging_locked(root, receipt):
     return staging_context(receipt, root)[0]
 
 
-def unintegrated(root, adapter, task):
+def unintegrated(root, get, task):
     """Name the branch whose commits closing this task would abandon, if there is one.
 
     Closing without implementation is meant for work that was never built, so
@@ -265,7 +265,7 @@ def unintegrated(root, adapter, task):
     """
     from .. import git_workflow as gw
     try:
-        parent = root_task(task, adapter.get)
+        parent = root_task(task, get)
         if not gw.has_origin(root):
             # Without a remote no other clone can hold this task's commits, and
             # no base can be derived either, so the question Git can still answer
@@ -605,9 +605,6 @@ def dispatch(args):
         return adapter.comments(args.task)
     if args.command == "normalized" and bool(args.task) == args.done:
         raise TrackerError("Mark the tasks you name, or pass --done for every completed task in scope")
-    if args.command == "relation" and not args.adoption and args.kind != "duplicate":
-        # The adapter reads both tasks fresh and refuses one outside the binding before it writes.
-        return adapter.relate(args.task, args.kind, args.other, args.remove)
     if args.command == "normalized" and args.done:
         if binding is None:
             raise TrackerError("Marking a whole project needs a repository binding; run ab-setup")
@@ -635,9 +632,13 @@ def dispatch(args):
         return result
     elif args.command == "get" and binding is not None and not args.canonical_id:
         tasks = [adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)]
+    elif args.command == "relation":
+        endpoint = task_lookup(adapter.read_task, key=adapter.task_key)
+        source = endpoint(args.task)
+        tasks = [source.task]
     else:
         get = adapter.get
-        if isinstance(args.task, list) or args.command == "relation":
+        if isinstance(args.task, list):
             # A batch can spell the same ID as 1, 001 or a repository-qualified number.
             key = adapter.task_key if hasattr(type(adapter), "task_key") else str
             get = task_lookup(get, key=key)
@@ -653,9 +654,18 @@ def dispatch(args):
             error = SyncScopeError if sync else TrackerError
             raise error(("Adoption can only change staging tasks: " if args.adoption else
                          "Tasks outside the repository binding: ") + ", ".join(outside), "conflict")
-        if args.command == "relation" and get(args.other).project not in scope:
-            raise TrackerError("Adoption relations must stay inside staging" if args.adoption else
-                               "Relations must stay inside the repository binding", "conflict")
+        if args.command == "relation":
+            target = endpoint(args.other)
+            if target.task.project not in scope:
+                raise TrackerError("Adoption relations must stay inside staging" if args.adoption else
+                                   "Relations must stay inside the repository binding", "conflict")
+            if args.adoption:
+                from . import adoption
+                adoption.record_relation(root, args.adoption, task.id, args.kind, args.other, args.remove)
+            elif binding.provider == "github" and args.kind == "duplicate" and not args.remove:
+                if reason := unintegrated(root, lambda ident: endpoint(ident).task, task):
+                    raise TrackerError(reason, "conflict")
+            return adapter._relate_checked(source, args.kind, target, args.remove)
     # Check the same resolved task the write will use. An earlier get could
     # resolve a different reference or miss a state or parent change.
     resolution = {}
@@ -751,7 +761,7 @@ def dispatch(args):
             elif not args.reason:
                 raise TrackerError(f"Use agent-box workflow inspect {found.id} for the next step toward Done, "
                                    "or pass --reason TEXT to close a task that was never implemented")
-            elif reason := unintegrated(root, adapter, found):
+            elif reason := unintegrated(root, get, found):
                 raise TrackerError(reason, "conflict")
         by_id = {found.id: found for found in tasks}
         if args.reason or len(by_id) > 1:
@@ -793,14 +803,6 @@ def dispatch(args):
         return [row.to_dict(full=False) for row in changed]
     if args.command == "tier":
         return adapter.set_tier(task.id, args.tier)
-    if args.command == "relation":
-        if args.adoption:
-            from . import adoption
-            return adoption.relate(root, args.adoption, adapter, task, args.kind, args.other, args.remove)
-        if binding and binding.provider == "github" and args.kind == "duplicate" and not args.remove:
-            if reason := unintegrated(root, adapter, task):
-                raise TrackerError(reason, "conflict")
-        return adapter.relate(task.id, args.kind, args.other, args.remove)
     raise TrackerError("Unsupported tracker operation")
 
 
