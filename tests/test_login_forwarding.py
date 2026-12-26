@@ -761,6 +761,22 @@ class LoginForwardingTests(unittest.TestCase):
                 else:
                     self.assertEqual(warnings, [])
 
+    def test_named_freehand_startup_matches_the_claude_environment_after_key_filtering(self):
+        """The named Freehand process clears provider selectors before launching any roles."""
+        from agent_box import external_launch
+        from test_freehand import named_settings
+
+        settings = named_settings()
+        settings.box.env.set = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_DISABLE_FAST_MODE": "1"}
+        _, launched = external_launch.prepare(
+            ["freehand"], "team-a", "freehand", settings, self.root, settings.box.env.set,
+        )
+        expected = {k: v for k, v in launched.items() if k.startswith("CLAUDE_CODE_")}
+        self.assertEqual(expected, {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"})
+        self.assertEqual(runtime._workspace_speed_environment(settings, "freehand", freehand_connection="team-a"),
+                         expected)
+        self.assertEqual(runtime._workspace_speed_environment(settings, "freehand"), settings.box.env.set)
+
     def test_locked_keyring_reported_once_with_agy_candidate(self):
         """A locked keyring warning is not emitted twice when an agy candidate already reports it."""
         spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)

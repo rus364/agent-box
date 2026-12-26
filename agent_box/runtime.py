@@ -2313,10 +2313,14 @@ def provider_env(config: Config, agent: str) -> list[str]:
     return [f"--env={name}" for name in _provider_env_names(config, agent) if os.environ.get(name)]
 
 
-def _workspace_speed_environment(config, agent):
+def _workspace_speed_environment(config, agent, *, freehand_connection=""):
     """Check only Claude speed flags from this launch's resolved forwarding policy."""
     from .speed import CLAUDE_TRANSPORTS_WITHOUT_FAST
     names = (*CLAUDE_TRANSPORTS_WITHOUT_FAST, "CLAUDE_CODE_DISABLE_FAST_MODE")
+    if freehand_connection:
+        # Named Freehand drops provider selectors without a baseline for nested roles.
+        from .external_launch import auth_name
+        names = tuple(name for name in names if not auth_name(name))
     forwarded = {*_provider_env_names(config, agent), *config.box.env.forward}
     return {name: config.box.env.set.get(name, os.environ.get(name, "")) for name in names
             if name in config.box.env.set or name in forwarded}
@@ -5302,7 +5306,8 @@ def _runtime_main(
                     from . import workflow
                     return workflow.candidate_warnings(
                         config, agy_login_status=agy_status, agy_state_root=agy_root, mcode_state_root=mcode_root,
-                        speed_environment=_workspace_speed_environment(config, agent),
+                        speed_environment=_workspace_speed_environment(
+                            config, agent, freehand_connection=freehand_connection),
                     )
                 launch_args["check_candidates"] = check_candidates
         bundled = BUNDLED_AGENTS.get(agent)
