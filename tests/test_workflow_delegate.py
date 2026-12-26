@@ -350,6 +350,29 @@ class DelegateCommandTests(WorkflowCase):
             self.assertTrue(result["route"]["api_fingerprint"])
             self.assertEqual(run.call_args.args[0]["fallbacks"], [])
 
+    def test_explicit_speed_keeps_the_named_connection_and_effort(self):
+        """A one-launch choice should produce a usable answer on the exact named endpoint."""
+        from test_external_config import agy_config
+
+        self.config.agents.external_apis = agy_config().agents.external_apis
+        self.config.agents.external_apis["lab"].mcode.url = "https://api.example/chat"
+        for role, cli in (("worker", "agy"), ("scout", "mcode")):
+            for speed in ("fast", "standard", "inherit"):
+                with self.subTest(role=role, speed=speed), patch.object(workflow, "run", return_value=ANSWER) as run:
+                    result = self.delegate(role, "--model", f"{cli}@lab:actor:low:{speed}")
+                    run.assert_called_once()
+                    route = result["route"]
+                    self.assertEqual((route["provider"], route["api_provider"], route["model"], route["effort"]),
+                                     (cli, "lab", "actor", "low"))
+                    self.assertEqual(route["speed"], "inherit")
+                    self.assertEqual(result["failures"], [])
+                    if speed == "inherit":
+                        self.assertNotIn("warnings", result)
+                        self.assertNotIn("requested_speed", route)
+                    else:
+                        self.assertEqual(route["requested_speed"], speed)
+                        self.assertRegex(result["warnings"][0], f"{speed}.*default speed")
+
     def test_invalid_one_launch_external_api_is_refused_before_any_model_call(self):
         """Missing credentials, endpoints and unsupported efforts must fail before summarizing or starting work."""
         for provider in ("codex", "claude"):
@@ -654,8 +677,8 @@ class DelegateCommandTests(WorkflowCase):
 
     def test_mcode_and_agy_workers_run_without_grants_in_configured_order(self):
         """A list starting with mcode, agy or freehand runs directly without requiring --write-path."""
-        self.config.workflow.worker.models = [candidate("mcode", "minimax/MiniMax-M3", "default"),
-                                              candidate("agy", "claude-sonnet-5-5-low", "default"),
+        self.config.workflow.worker.models = [dict(candidate("mcode", "minimax/MiniMax-M3", "default"), speed="fast"),
+                                              dict(candidate("agy", "claude-sonnet-5-5-low", "default"), speed="standard"),
                                               candidate("freehand", "role-model", "high")]
         route = self.run_workflow("inspect", "1")["execution"]["worker"]
         self.assertNotIn("--write-path", route["managed"])
@@ -669,6 +692,10 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual(workflow.main(command[2:]), 0, stdout.getvalue())
         result = json.loads(stderr.getvalue())
         self.assertEqual((result["route"]["provider"], stdout.getvalue()), ("agy", ANSWER + "\n"))
+        failure, = result["failures"]
+        self.assertEqual((failure["requested_speed"], failure["speed"]), ("fast", "inherit"))
+        self.assertRegex(failure["warnings"][0], "MiniMax Code.*fast.*default speed")
+        self.assertRegex(result["warnings"][0], "Antigravity.*standard.*default speed")
         self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["mcode", "agy"])
         for call in run.call_args_list:
             self.assertNotIn("assignment", call.args[0])

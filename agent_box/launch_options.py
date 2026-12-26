@@ -20,7 +20,8 @@ from .speed import SPEEDS
 
 SPEC = "PROVIDER[@API]:MODEL[:EFFORT][:SPEED]"
 SPEED_HELP = ("Speed defaults to inherit. Append :fast or :standard to any model, including @API. "
-              "Launch reports unsupported speed controls. For IDs that allow colons, :default preserves a literal suffix. "
+              "Without a speed control, agent-box warns and runs the same model at its default speed. "
+              "For IDs that allow colons, :default preserves a literal suffix. "
               "In chat the coordinator repeats your choice until you change it. Changing speed alone "
               "keeps the model and effort.")
 LITERAL_SUFFIX = "If the suffix is part of the model ID, append :default"

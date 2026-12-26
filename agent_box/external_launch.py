@@ -142,7 +142,8 @@ def route_identity(config, name, cli):
     if cli == 'agy' and (gateway := spec.agy_gateway):
         definition['gateway'] = gateway
     payload = json.dumps([name, cli, definition], sort_keys=True).encode()
-    return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest()}
+    return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest(),
+            **({'transport': endpoint.provider} if cli == 'freehand' else {})}
 
 
 def check_route(config, route, *, environment=None):
@@ -150,24 +151,20 @@ def check_route(config, route, *, environment=None):
     if route.get('api_fingerprint') and route['api_fingerprint'] != identity['api_fingerprint']:
         raise AgentBoxError('External API definition changed after prepare; prepare a new route before execution')
     check_external_speed(config, route, environment=environment)
+    return identity
 
 
 def check_external_speed(config, route, *, environment=None):
     """Inspection and preflight share launch settings even when the snapshot omits the key."""
-    if route.get('speed', 'inherit') == 'inherit' or not valid_name(route.get('api_provider')):
+    if route.get('speed') != 'fast' or not valid_name(route.get('api_provider')):
         return
     spec = config.agents.external_apis.get(route['api_provider'])
     if not spec or not spec.enabled:
         return
-    if route['provider'] == 'freehand':
-        from .speed import launch_error
-        endpoint = freehand.external_route(spec)
-        if error := launch_error('freehand', route['speed'], transport=endpoint.provider):
-            raise AgentBoxError(error)
-    elif route['speed'] == 'fast' and route['provider'] == 'codex':
+    if route['provider'] == 'codex':
         settings = model_settings(spec.codex.models, route['model'], spec.codex.fallback)
         codex_service_tiers(settings['metadata'])
-    elif route['speed'] == 'fast' and route['provider'] == 'claude':
+    elif route['provider'] == 'claude':
         from .provider_runner import check_claude_fast
         env = builtin_environment(os.environ) if environment is None else environment
         _, overrides = model_environment(spec.claude, route['model'], env, managed=True)

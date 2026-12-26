@@ -135,6 +135,22 @@ class InspectTests(unittest.TestCase):
         c.balance.mode = "off"
         self.assertEqual(workflow.execution(self.config, "worker", None, "1")["native"], {"claude": "ab-worker"})
 
+    def test_speed_warning_does_not_skip_a_candidate_or_hide_an_independent_blocker(self):
+        """Only the login blocks this candidate. Inspect should still explain the speed choice."""
+        self.config.workflow.worker.models = [model_entry(dict(provider="mcode", model="minimax/MiniMax-M4",
+                                                               effort="low", speed="standard"))]
+        with patch.object(workflow, "_check_mcode_login") as login:
+            inspected = self.inspect_readonly()
+            self.assertNotIn("skipped_candidates", inspected["execution"]["worker"])
+            warning, = inspected["warnings"]
+            self.assertRegex(warning, "MiniMax Code.*standard.*default speed")
+            self.assertNotIn("cannot run", warning)
+            login.side_effect = AgentBoxError("missing login")
+            blocked = self.inspect_readonly()
+            skipped, = blocked["execution"]["worker"]["skipped_candidates"]
+            self.assertIn("No MiniMax login", skipped["reason"])
+            self.assertIn(warning, blocked["warnings"])
+
     def test_native_profile_inspection_never_reads_usage_or_consumes_a_turn(self):
         """The native reserve is a launch check; inspecting ordered lists must stay static and read-only."""
         for role in ("worker", "scout", "reviewer", "sync"):

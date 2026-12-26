@@ -555,7 +555,8 @@ def help_for(path):
     dotted = ".".join(path)
     if path[0] == "workflow" and path[-1] == "speed":
         return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher provider usage/cost. "
-                "Speed is independent of effort. Launch reports unsupported controls.")
+                "Speed is independent of effort. Without a speed control, agent-box warns and runs the same model "
+                "at its default speed.")
     if dotted in HELP:
         return HELP[dotted]
     rel = external(path)

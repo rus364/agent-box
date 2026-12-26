@@ -365,9 +365,12 @@ stops the launch.
   unsure). Pins, empty lists and cloud review bypass this ordering.
 - **Speed** defaults to `inherit`. Choose `standard` to turn Fast off or `fast`
   to request it. Every model and provider accepts all three choices, including
-  named APIs. Changing the model keeps speed. A CLI without the requested
-  control reports why that candidate cannot start. Use `inherit` to let it
-  choose. The CLI and endpoint determine model support, availability and cost.
+  named APIs. Changing the model keeps speed. If the CLI or adapter lacks a
+  speed control, agent-box warns at launch and runs the same model at its
+  default speed. The endpoint, effort and saved or session choice stay the
+  same. The route shows `requested_speed` and `speed: inherit` in this case.
+  Use `inherit` to accept the default without a warning. The provider determines
+  availability and cost.
 - **Scouts** share `workflow.scout.limit` (1–16, default 3) with automatic
   summaries. Count native and managed scouts until completion. Native handoffs
   only check capacity at issue. To enforce the limit across sessions sharing
@@ -381,8 +384,8 @@ stops the launch.
 | --- | --- |
 | Codex | A native child can run Fast under a standard coordinator or standard under a Fast coordinator. New interactive workflow launches expose `spawn_agent.service_tier`. Managed runs also support speed, including named APIs. |
 | Claude Code | Children inherit the session setting. An explicit speed uses a managed run with `fastMode`, including named APIs. |
-| Freehand | The private role profile passes a tier for ChatGPT and named OpenAI Chat endpoints. The Anthropic API key route requires `inherit` to launch. |
-| MiniMax Code and Antigravity | Neither CLI exposes a speed control for roles. Use `inherit` to launch. Antigravity's Flash and Pro options select models. |
+| Freehand | The private role profile passes a tier for ChatGPT and named OpenAI Chat endpoints. The Anthropic API key route warns and uses its default speed. |
+| MiniMax Code and Antigravity | Both warn and use their default speed. Antigravity's Flash and Pro options select models. |
 
 **Native or managed.** The plain command (`delegate`, `review`, `sync` without
 `--native` or `--managed`) chooses after reserve and balancing, and returns a
@@ -424,7 +427,9 @@ For example, “Use gpt-6.3-astra with xhigh and Fast for reviews” translates 
 `workflow review TASK --model codex:gpt-6.3-astra:xhigh:fast`. The coordinator
 repeats the choice on matching launches until you change it. Asking for standard
 speed keeps that model and effort. “A, then B when A runs out” works too.
-Nothing is saved.
+Chat choices leave the saved configuration alone. If a launch reports a
+speed warning, tell the user which speed was requested and that the CLI used
+its default. Keep the choice for subsequent launches.
 
 | Role | Command |
 | --- | --- |
@@ -461,7 +466,8 @@ picker uses levels from `agy models` (all if unknown). Native aliases are not
 available to managed runs, so use a named `agy@NAME` route with the underlying
 ID. Orchestrator models are refused. For an ID with the effort in its name use
 `default`. Explicit efforts are `none`, `low`, `medium`, `high`, `xhigh`, `max`
-if the model supports them. Use `inherit` speed to launch. `--mode` is unavailable.
+if the model supports them. Explicit speed requests produce a warning and the
+CLI uses its default speed. `--mode` is unavailable.
 
 - **Google sign-in:** `agent-box --host agy login` or `agent-box agy login`.
   The subscription reserve applies to the model's quota pool.

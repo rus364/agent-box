@@ -127,7 +127,7 @@ class SpeedTests(unittest.TestCase):
 
     def test_speed_is_a_launch_choice_even_when_a_transport_cannot_send_it(self):
         """A saved pin must keep speed separate from the model until launch."""
-        for target in ('codex@lab:org/model:high', 'claude@lab:model:low', 'mcode:minimax/MiniMax-M4',
+        for target in ('codex@lab:org/model:high', 'claude@lab:model:low', 'mcode:minimax/MiniMax-M4', 'mcode@lab:model',
                        'freehand:model', 'freehand@lab:model', 'agy:gemini-test', 'agy@lab:gemini-test:high'):
             for speed in ('fast', 'standard'):
                 with self.subTest(target=target, speed=speed):
@@ -137,12 +137,7 @@ class SpeedTests(unittest.TestCase):
                     config = Config()
                     config.workflow.scout.models = [spec]
                     self.assertEqual(config.workflow.validate(), [])
-                    if spec['provider'] in ('mcode', 'agy'):
-                        with self.assertRaisesRegex(provider_runner.ProviderFailure, f'{speed}.*inherit') as exc:
-                            provider_runner.check_settings(spec)
-                        self.assertEqual(exc.exception.stage, 'preflight')
-                    else:
-                        provider_runner.check_settings(spec)
+                    provider_runner.check_settings(spec)
         literal, = launch_options.parse_spec('--model', 'codex@lab:org/model:fast:default')
         self.assertEqual(literal['model'], 'org/model:fast')
 

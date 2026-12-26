@@ -409,7 +409,9 @@ These are local fixtures; token savings need matched reviewer runs.
 - Freehand reads `service_tier` for OpenAI Responses. Chat needs
   `provider: openai-chat` and `request_extra.service_tier` in the private profile.
   Freehand's Anthropic adapter, MiniMax Code 0.9.2 and Antigravity 1.6.4
-  lack a corresponding control. Reject explicit speed for that launch.
+  lack a corresponding control. Keep the requested speed for later launches,
+  warn and run the same candidate with its default. A missing speed control
+  alone must never consume a fallback or switch the Freehand transport.
 - To recheck with a loopback endpoint, return a synthetic native spawn from
   the coordinator's first response. Compare child and parent requests in
   both directions and with the field omitted. On Codex 0.180.0 the Fast

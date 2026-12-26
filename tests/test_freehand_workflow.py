@@ -104,7 +104,7 @@ prompt = sys.stdin.read()
 assert prompt.startswith("Freehand Bash") and "freehand mcp call scope" in prompt and r"\u0027" in prompt
 action = prompt.partition("\nHistory tool. ")[0].splitlines()[-1]
 model = "role-model"
-anthropic = action == "anthropic"
+anthropic = action.startswith("anthropic")
 if issuer:
     from http.client import HTTPConnection
     from urllib.parse import urlencode, urlsplit
@@ -135,7 +135,7 @@ else:
     assert sys.argv[1:] == ["--provider", "anthropic" if anthropic else "openai-chat",
                             "--api-base", "https://messages.invalid/tenant" if anthropic else "https://chat.invalid/tenant/v1",
                             "--api-key-env", variable, "--model", model,
-                            *([] if anthropic else ["--effort", "high"]), "-p", "-", "--json"]
+                            *([] if action == "anthropic" else ["--effort", "high"]), "-p", "-", "--json"]
     secret = os.environ[variable]
     assert secret == "fixture-named-key" and secret not in str(settings) + str(sys.argv)
 print("private activity " + secret, file=sys.stderr)
@@ -372,9 +372,22 @@ class FreehandManagedTests(unittest.TestCase):
             for route in (PLAN, ROUTE):
                 with self.subTest(route=route, speed=speed):
                     self.launch("scout", "read", route=dict(route, speed=speed))
+
+    def test_anthropic_speed_keeps_the_endpoint_effort_and_private_profile(self):
+        """The stand-in checks the entire argv and rejects any tier, provider override or Chat settings."""
         self.settings.agents.external_apis["team-a"].mcode.api_format = "openai-responses"
-        with self.assertRaisesRegex(provider_runner.ProviderFailure, "Freehand Anthropic.*fast.*inherit"):
-            provider_runner.preflight(dict(ROUTE, effort="default", speed="fast"))
+        for speed in ("fast", "standard", "inherit"):
+            with self.subTest(speed=speed):
+                route = dict(ROUTE, speed=speed)
+                provider_runner.preflight(route)
+                diagnostics = {}
+                self.assertEqual(self.launch("scout", "anthropic-high", route=route, diagnostics=diagnostics),
+                                 "complete <redacted credential>")
+                self.assertEqual(route["speed"], speed)
+                if speed == "inherit":
+                    self.assertNotIn("warnings", diagnostics)
+                else:
+                    self.assertRegex(diagnostics["warnings"][0], f"Freehand Anthropic.*{speed}.*default speed")
 
     def test_freehand_speed_warnings_use_the_supplied_transport_without_credentials_or_probes(self):
         """Inspection can flag Anthropic in a rendered snapshot while Chat and the plan remain usable."""
@@ -386,13 +399,15 @@ class FreehandManagedTests(unittest.TestCase):
         settings.workflow.pins["worker"] = [dict(PLAN, speed="fast")]
         with (patch.object(freehand, "keyed_connection") as key, patch.object(workflow, "preflight") as probe,
               patch.object(config, "effective_config") as load):
-            self.assertEqual(workflow.candidate_preflight_issues(settings), [])
+            self.assertEqual(workflow.candidate_warnings(settings), [])
             api.mcode.api_format = "openai-responses"
-            issues = workflow.candidate_preflight_issues(settings)
-            self.assertEqual(len(issues), 2)
-            for item, speed in zip(issues, ("standard", "fast")):
-                self.assertIn(f"freehand@team-a:role-model:high speed={speed}", item["candidate"])
-                self.assertRegex(item["reason"], f"Freehand Anthropic.*{speed}.*inherit")
+            self.assertEqual(workflow.candidate_preflight_issues(settings), [])
+            warnings = workflow.candidate_warnings(settings)
+            self.assertEqual(len(warnings), 2)
+            for warning, speed in zip(warnings, ("standard", "fast")):
+                self.assertIn(f"freehand@team-a:role-model:high speed={speed}", warning)
+                self.assertRegex(warning, f"Freehand Anthropic.*{speed}.*default speed")
+                self.assertNotIn("cannot run", warning)
             key.assert_not_called()
             probe.assert_not_called()
             load.assert_not_called()

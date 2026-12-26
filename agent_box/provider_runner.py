@@ -1362,9 +1362,9 @@ def check_settings(route):
             raise ProviderFailure("Unsupported Antigravity effort", "unsupported")
         if route.get("mode") not in (None, "default"):
             raise ProviderFailure("Managed Antigravity does not support --mode", "unsupported")
-    from .speed import configuration_error, launch_error
+    from .speed import configuration_error
     speed = route.get("speed", "inherit")
-    if error := configuration_error(route) or launch_error(route["provider"], speed):
+    if error := configuration_error(route):
         raise ProviderFailure(error, "unsupported", stage="preflight")
     if route["provider"] == "claude" and speed == "fast" and not route.get("api_provider"):
         from .external_launch import builtin_environment
@@ -2176,11 +2176,18 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
-                    check_route(api_config, route, environment=env)
+                    route = {**route, **check_route(api_config, route, environment=env)}
                     check_model_effort(api_config, route)
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
-                # API setup can hold credentials. Keep it in process-local temporary storage.
+            if private_profile:
+                from .speed import launch_diagnostics
+                if speed := launch_diagnostics(route):
+                    metadata.update(speed)
+                    if diagnostics is not None:
+                        diagnostics.update(speed)
+                    route = dict(route, speed=speed["speed"])
+            # API setup can hold credentials. Keep it in process-local temporary storage.
             if scoped or private_profile or key and route.get("api_provider"):
                 # Do not start a scoped or private-profile CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
@@ -2544,7 +2551,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                 "affected tasks may have been missed."
                             )
                     if warnings:
-                        diagnostics["warnings"] = warnings
+                        diagnostics.setdefault("warnings", []).extend(warnings)
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
                     evidence_error = repair.evidence_error if repair else None
@@ -2665,7 +2672,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         for extra in stream_warnings(metadata, include_tool_issues=False):
                             if extra not in warnings:
                                 warnings.append(extra)
-                        diagnostics["warnings"] = warnings
+                        diagnostics.setdefault("warnings", []).extend(warnings)
                     if on_completed is not None:
                         on_completed(report)
                     return report

@@ -790,7 +790,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         route = {**route, **selected}
     else:
         selected = workflow.candidates(config, "sync", tier, retry_model=retry_model)
-        # An unavailable opener can leave only a fallback whose CLI cannot request its speed.
+        # A later candidate can have invalid Fast settings. Check before replacing a completed receipt.
         check = any(item.get("speed", "inherit") != "inherit" for item in (selected, *selected["fallbacks"]))
         if not managed or check:
             startable, route, skipped = workflow.startable_route(

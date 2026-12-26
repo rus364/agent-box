@@ -200,13 +200,15 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
         self.assertEqual(Path(result["response_path"]).read_text(), report)
 
-    def test_summary_scout_fallback_reports_unsupported_freehand_speed_outside_the_text_budget(self):
-        """The fallback's summary can fill the budget and still explain why the first scout could not run."""
+    def test_summary_scout_retains_speed_diagnostics_outside_the_text_budget(self):
+        """Skip a disabled Fast model and keep the next scout's default-speed warning beside its answer."""
         from test_external_config import external_config
 
         self.config.agents.external_apis = external_config().agents.external_apis
-        self.config.workflow.scout.models.insert(0, dict(candidate("freehand", "external-small", "high"),
-                                                         api_provider="deepseek", speed="fast"))
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.config.workflow.scout.models[:0] = [
+            dict(candidate(cli, "external-small", "high"), api_provider="deepseek", speed="fast")
+            for cli in ("claude", "freehand")]
         report = "x" * 70000
         prefix = f"Scout summary of worker report ({len(report)} source UTF-8 bytes; original retained):\n\n"
         answer = "y" * (self.config.workflow.text_max_bytes - len(prefix))
@@ -214,7 +216,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         def run(route, role, *args, **kwargs):
             if role == "worker":
                 return report
-            if route["provider"] == "freehand":
+            if route["provider"] == "claude":
                 return provider_runner.run(route, role, *args, **kwargs)
             return answer
 
@@ -223,11 +225,13 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             result = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
                                        "--managed", "--output", "inline")
         self.assertEqual(result["response"], prefix + answer)
-        self.assertEqual(result["summary"]["route"]["provider"], "codex")
+        self.assertEqual(result["summary"]["route"]["provider"], "freehand")
+        self.assertEqual(result["summary"]["route"]["speed"], "inherit")
+        self.assertRegex(result["summary"]["warnings"][0], "Freehand Anthropic.*fast.*default speed")
         failure, = result["summary"]["failures"]
         self.assertEqual((failure["provider"], failure["api_provider"], failure["category"], failure["stage"]),
-                         ("freehand", "deepseek", "unsupported", "preflight"))
-        self.assertRegex(failure["reason"], "Freehand Anthropic.*fast.*inherit")
+                         ("claude", "deepseek", "unsupported", "preflight"))
+        self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", failure["reason"])
         self.assertNotIn("private-api-key", json.dumps(failure))
         self.assertNotIn("artifact", failure)
 
@@ -886,19 +890,50 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             run.assert_not_called()
 
     def test_review_notes_keep_scout_fallback_diagnostics_outside_the_reviewer_prompt(self):
-        """Both handoffs and managed results must surface a skipped scout even when the notes fit after fallback."""
+        """A skipped scout's public reason belongs in both handoffs, without its private diagnostic."""
         self.review_brief.write_text("x" * 70000)
-        self.config.workflow.scout.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
-        failure = provider_runner.ProviderFailure("Unavailable", "unsupported", stage="preflight")
-        failure.diagnostic = {"stage": "preflight", "reason": "Unsupported speed", "private": "sensitive"}
+        self.config.workflow.scout.models.insert(0, candidate("agy", "gemini-helium", "high"))
+        failure = provider_runner.ProviderFailure("Unavailable", "authentication", stage="preflight")
+        failure.diagnostic = {"stage": "preflight", "reason": "Login required", "private": "sensitive"}
         for flag in ("--managed", "--native"):
             with self.subTest(flag=flag), patch.object(workflow, "run", side_effect=[failure, "Notes.", answer()]) as run:
                 result = self.run_workflow("review", "1", flag, "--brief", str(self.review_brief))
                 prompt = delivered_bytes(result["input"]).decode() if flag == "--native" else run.call_args.args[3]
                 self.assertIn("Notes.", prompt)
-                self.assertNotIn("Unsupported speed", prompt)
+                self.assertNotIn("Login required", prompt)
                 self.assertEqual(result["assignment_summary"]["failures"], [
-                    {"provider": "agy", "category": "unsupported", "stage": "preflight", "reason": "Unsupported speed"}])
+                    {"provider": "agy", "category": "authentication", "stage": "preflight", "reason": "Login required"}])
+
+    def test_review_notes_keep_scout_speed_warnings_outside_the_reviewer_prompt(self):
+        """Both handoffs and managed results must surface a summary warning even without a fallback."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
+        for flag in ("--managed", "--native"):
+            with self.subTest(flag=flag), patch.object(workflow, "run", side_effect=["Notes.", answer()]) as run:
+                result = self.run_workflow("review", "1", flag, "--brief", str(self.review_brief))
+                prompt = delivered_bytes(result["input"]).decode() if flag == "--native" else run.call_args.args[3]
+                self.assertIn("Notes.", prompt)
+                self.assertNotIn("default speed", prompt)
+                self.assertNotIn("failures", result["assignment_summary"])
+                self.assertRegex(result["assignment_summary"]["warnings"][0], "Antigravity.*fast.*default speed")
+                if flag == "--native":
+                    self.native_result()
+                replay = self.run_workflow("review-result", "1")
+                self.assertEqual(replay["assignment_summary"], result["assignment_summary"])
+
+    def test_failed_launch_keeps_speed_warnings_from_the_scout_and_worker(self):
+        """Even when no answer arrives, preserve separate diagnostics for each provider that ran."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
+        self.config.workflow.worker.models = [dict(candidate("mcode", "minimax/MiniMax-M4", "low"), speed="standard")]
+        failure = provider_runner.ProviderFailure("Unavailable", "quota", stage="initial-rejection")
+        with (patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+              patch.object(workflow, "run", side_effect=["Notes.", failure]),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(workflow.main(["delegate", "1", "--role", "worker", "--brief", str(self.review_brief)]), 2)
+        result = json.loads(stdout.getvalue())
+        self.assertRegex(result["assignment_summary"]["warnings"][0], "Antigravity.*fast.*default speed")
+        self.assertRegex(result["failures"][0]["warnings"][0], "MiniMax Code.*standard.*default speed")
 
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""

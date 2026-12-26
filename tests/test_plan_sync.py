@@ -289,6 +289,10 @@ class PlanSyncTests(WorkflowCase):
                         AgentBoxError, "Codex service_tiers metadata must be a list of objects"):
                     self.run_workflow("sync", "1", *flags)
                 self.assertEqual(path.read_bytes(), prior)
+            with (patch.dict(self.config.workflow.pins, sync=self.config.workflow.sync.models),
+                  self.assertRaisesRegex(workflow.NoSyncProvider, "Codex service_tiers")):
+                self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(path.read_bytes(), prior)
             run.assert_not_called()
             metadata["service_tiers"] = [{"id": "priority", "name": "Custom Fast"}]
             self.assertEqual(self.run_workflow("sync", "1")["status"], "UNCHANGED")
@@ -325,16 +329,10 @@ class PlanSyncTests(WorkflowCase):
 
     def test_named_claude_fast_in_the_sync_list_preserves_the_receipt_or_uses_a_backup(self):
         """A disabled Fast route cannot replace a completed receipt, but the next usable candidate can."""
-        from test_external_config import external_config
-
-        self.config.agents.external_apis = external_config().agents.external_apis
-        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
-        self.config.workflow.sync.models = [dict(candidate("claude", "external-small", "high"),
-                                                 api_provider="deepseek", speed="fast")]
+        self.config.workflow.sync.models = [self.disabled_fast_sync()]
         prior = {"status": "UPDATED", "report": "Prior receipt"}
         plan_sync.save(self.root, self.task, self.sync_scope, prior)
-        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
-              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+        with routing_session("codex"), patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
             for flags in ((), ("--managed",)):
                 with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "CLAUDE_CODE_DISABLE_FAST_MODE"):
                     self.run_workflow("sync", "1", *flags)
@@ -346,38 +344,41 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(result["failures"][0]["category"], "unsupported")
             run.assert_called_once()
 
-    def test_unsupported_sync_speed_preserves_the_receipt_for_configured_models_and_pins(self):
-        """Reject a known speed mismatch before writing RUNNING, including on a forced managed launch."""
+    def test_sync_speed_warning_keeps_the_chosen_writer_and_receipt(self):
+        """A missing speed control must not shift tracker writes to a backup or replace a session choice."""
         from test_external_config import external_config
 
         self.config.agents.external_apis = external_config().agents.external_apis
-        anthropic = dict(candidate("freehand", "external-small", "high"), api_provider="deepseek", speed="fast")
-        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED", "report": "Prior receipt"})
-        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
-        saved = path.read_bytes()
-        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
-              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run,
-              patch.object(plan_sync, "save", wraps=plan_sync.save) as save):
-            for spec, reason in (
-                (dict(candidate("mcode", "minimax/MiniMax-M4", "default"), speed="standard"), "MiniMax Code"),
-                (dict(candidate("agy", "gemini-helium", "high"), speed="fast"), "Antigravity"),
-                (anthropic, "Freehand Anthropic"),
-            ):
-                self.config.workflow.sync.models = [spec]
-                for flags in ((), ("--managed",)):
-                    with self.subTest(provider=spec["provider"], flags=flags), self.assertRaisesRegex(
-                            workflow.NoSyncProvider, f"{reason}.*{spec['speed']}.*inherit"):
-                        self.run_workflow("sync", "1", *flags)
-            self.config.workflow.pins["sync"] = [anthropic]
-            self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
-            with self.assertRaisesRegex(workflow.NoSyncProvider, "Freehand Anthropic"):
-                self.run_workflow("sync", "1", "--managed")
-            run.assert_not_called()
-            save.assert_not_called()
-            self.assertEqual(path.read_bytes(), saved)
+        self.config.workflow.sync.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
+        pin = dict(candidate("freehand", "external-small", "high"), api_provider="deepseek", speed="standard")
+        override = "mcode:minimax/MiniMax-M4:low:fast"
+        for flags, pins, chosen, cli in (
+            ((), {}, "agy:gemini-helium:high:fast", "Antigravity"),
+            (("--managed",), {"sync": [pin]}, "freehand@deepseek:external-small:high:standard", "Freehand Anthropic"),
+            (("--model", override), {"sync": [pin]}, override, "MiniMax Code"),
+        ):
+            with (self.subTest(flags=flags), patch.dict(self.config.workflow.pins, pins),
+                  patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+                  patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+                result = self.run_workflow("sync", "1", *flags)
+                run.assert_called_once()
+                self.assertEqual(workflow.model_spec(result["route"]), chosen)
+                self.assertEqual(result["route"]["speed"], "inherit")
+                self.assertRegex(result["warnings"][0], f"{cli}.*{chosen.split(':')[-1]}.*default speed")
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+        self.assertEqual(pin["speed"], "standard")
+        self.assertEqual(self.config.workflow.sync.models[0]["speed"], "fast")
+
+    def disabled_fast_sync(self):
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.enterContext(patch("agent_box.config.effective_config", return_value=self.config))
+        return dict(candidate("claude", "external-small", "high"), api_provider="deepseek", speed="fast")
 
     def test_sync_speed_on_a_fallback_requires_a_startable_candidate_before_dispatch(self):
-        """A failed inherited opener can leave only an unsupported speed or a later usable backup."""
+        """An unavailable opener can leave only a disabled Fast route or a later usable backup."""
         def check(route):
             if route["model"] == "unavailable":
                 raise ProviderFailure("Signed out", "authentication", stage="preflight")
@@ -385,11 +386,10 @@ class PlanSyncTests(WorkflowCase):
 
         prior = {"status": "UNCHANGED", "report": "Prior receipt"}
         plan_sync.save(self.root, self.task, self.sync_scope, prior)
-        self.config.workflow.sync.models = [candidate("claude", "unavailable", "high"),
-                                            dict(candidate("agy", "gemini-helium", "high"), speed="standard")]
+        self.config.workflow.sync.models = [candidate("claude", "unavailable", "high"), self.disabled_fast_sync()]
         with (patch.object(workflow, "preflight", side_effect=check),
               patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
-            with self.assertRaisesRegex(workflow.NoSyncProvider, "Antigravity.*standard") as failed:
+            with self.assertRaisesRegex(workflow.NoSyncProvider, "CLAUDE_CODE_DISABLE_FAST_MODE") as failed:
                 self.run_workflow("sync", "1", "--managed")
             self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
             run.assert_not_called()
@@ -402,8 +402,7 @@ class PlanSyncTests(WorkflowCase):
 
     def test_sync_speed_failures_reach_cli_and_receipt_when_the_backup_fails(self):
         """A quota rejection permits retry, but an unconfirmed write still requires recovery guidance."""
-        self.config.workflow.sync.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast"),
-                                            candidate("codex", "backup", "high")]
+        self.config.workflow.sync.models = [self.disabled_fast_sync(), candidate("codex", "backup", "high")]
         for stage, status in (("initial-rejection", "REQUIRED"), ("execution", "ERROR")):
             failure = ProviderFailure("private provider text", "quota", stage=stage)
             failure.diagnostic = {"stage": stage, "reason": "quota"}
@@ -419,8 +418,8 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(saved["status"], status)
                 self.assertEqual(payload["failures"], saved["failures"])
                 self.assertEqual([item["category"] for item in payload["failures"]], ["unsupported", "quota"])
-                self.assertRegex(payload["failures"][0]["reason"], "Antigravity.*fast.*inherit")
-                self.assertNotIn("Antigravity", payload["error"])
+                self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", payload["failures"][0]["reason"])
+                self.assertNotIn("CLAUDE_CODE_DISABLE_FAST_MODE", payload["error"])
                 self.assertNotIn("private provider text", stdout.getvalue() + repr(saved))
                 if stage == "execution":
                     self.assertIn("--reconcile FILE", payload["error"])

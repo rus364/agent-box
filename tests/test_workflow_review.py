@@ -2081,18 +2081,24 @@ class ReviewWorkflowTests(WorkflowCase):
     def test_review_speed_refusal_precedes_failed_backup_in_cli_without_spending_budget(self):
         """A skipped reviewer explains the fallback even when the replacement cannot answer."""
         import io
-        self.config.workflow.review.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast"),
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.config.workflow.review.models = [dict(candidate("claude", "external-small", "high"),
+                                                   api_provider="deepseek", speed="fast"),
                                               candidate("codex", "backup", "high")]
         failure = provider_runner.ProviderFailure("private provider text", "quota", stage="initial-rejection")
         failure.diagnostic = {"reason": "quota", "private": "private provider text"}
         stdout = io.StringIO()
-        with (routing_session("claude"), patch.object(workflow, "run", side_effect=failure) as run,
+        with (routing_session("claude"), patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", side_effect=failure) as run,
               patch.object(workflow.sys, "stdout", stdout)):
             self.assertEqual(workflow.main(["review", "1", "--managed"]), 2)
         run.assert_called_once()
         payload = json.loads(stdout.getvalue())
         self.assertEqual([item["category"] for item in payload["failures"]], ["unsupported", "quota"])
-        self.assertRegex(payload["failures"][0]["reason"], "Antigravity.*fast.*inherit")
+        self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", payload["failures"][0]["reason"])
         self.assertNotIn("private provider text", stdout.getvalue())
         self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 0))
 
@@ -3270,6 +3276,26 @@ class FinalReviewTests(WorkflowCase):
             second = self.run_workflow("review", "1", "--managed")
         self.assertEqual(run.call_args.args[0]["model"], "m")
         self.assertNotIn("model_choice", second)
+
+    def test_default_speed_keeps_the_final_reviewer_identity_and_warning_on_replay(self):
+        """A missing control must neither replace the chosen reviewer nor demand another round."""
+        final = dict(candidate("agy", "gemini-helium", "high"), speed="fast")
+        review = self.config.workflow.review
+        review.models = [final, self.final]
+        review.final_reviewer = final.copy()
+        with (routing_session("claude"), patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+              patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run):
+            result = self.run_workflow("review", "1")
+            run.assert_called_once()
+            replay = self.run_workflow("review-result", "1")
+            self.assertEqual(self.run_workflow("review", "1")["warnings"], result["warnings"])
+        self.assertEqual(result["final_review"]["stage"], "complete")
+        self.assertEqual(result["route"]["speed"], "inherit")
+        self.assertEqual(result["route"]["requested_speed"], "fast")
+        self.assertFalse(workflow.same_reviewer(dict(final, speed="inherit"), result["route"]))
+        self.assertRegex(result["warnings"][0], "Antigravity.*fast.*default speed")
+        self.assertEqual(replay["warnings"], result["warnings"])
+        self.assertEqual(replay["route"], result["route"])
 
     def test_native_speed_follows_the_reviewer_through_final_acceptance(self):
         """A Fast verdict must satisfy the chosen Fast round and keep its exact managed retry."""

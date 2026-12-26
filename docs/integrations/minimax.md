@@ -52,8 +52,9 @@ Select a profile with `MINIMAX_PROFILE`. `MINIMAX_DATA_DIR` wins. Checks and
 
 Use `mcode` in worker, scout, reviewer and sync lists, tiers and pins. Built-in
 models are `minimax/MiniMax-M4` and `minimax/MiniMax-M3.1-Flash` (effort default,
-low to max, with thinking) and `minimax/MiniMax-M3` (default effort only). Speed
-must be inherit. [Named connections](external-providers.md#launch) use their own key.
+low to max, with thinking) and `minimax/MiniMax-M3` (default effort only). MiniMax Code
+uses its default speed and warns on explicit speed requests.
+[Named connections](external-providers.md#launch) use their own key.
 
 Requirements: `mcode --version` prints a plain `MAJOR.MINOR.PATCH` of 0.8.8 or
 newer. For a box, run `agent-box build`, stop and relaunch; for the host, update

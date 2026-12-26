@@ -108,6 +108,8 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
                   "usage": output["diagnostics"].get("usage")}
     if output.get("failures"):
         provenance["failures"] = [workflow.diagnostic_path(item) for item in output["failures"]]
+    if warnings := output["diagnostics"].get("warnings"):
+        provenance["warnings"] = warnings
     if issues := tool_issue_fields(output["diagnostics"].get("provider_tool_issues")):
         provenance["provider_tool_issues"] = issues
     if entries := output["diagnostics"].get("tool_diagnostics"):
