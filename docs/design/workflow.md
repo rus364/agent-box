@@ -72,10 +72,9 @@ changes preserve the registration.
 
 ## Roles and delegation
 
-- Native delegation inherits the coordinator's workspace, `.git` and
-  credentials, so both backends share one contract rather than one acquiring
-  private restrictions. Workers and scouts are launched, never tracked:
-  `delegate` archives the Markdown reply without treating it as acceptance.
+- Native agents inherit the coordinator's workspace, `.git` and credentials.
+  Managed tools can restrict access but the role contract is the same.
+  `delegate` archives worker and scout replies without treating them as acceptance.
 - Scoped readers answer a wrong selector, path or missing prerequisite with a
   hint and no reading credit, so a typo does not cost the run. Unauthorized
   tools or commits, damaged evidence, unresolved task reads, unexpected errors
@@ -109,8 +108,8 @@ changes preserve the registration.
 - Managed Claude uses `--safe-mode` for ordinary runs. Scoped runs need the
   supplied MCP server, so they disable built-ins and settings sources instead.
   The handoff includes repository instructions because safe mode disables
-  `CLAUDE.md` discovery. Unreadable or non-UTF-8 text fails
-  and symlinked files are excluded with a stated limitation.
+  `CLAUDE.md` discovery. Unreadable or non-UTF-8 text and symlinked imports
+  fail. Symlinked root instructions are skipped with a warning.
 - Provider errors, including Claude's exit-zero envelopes, are never findings.
 
 ## Concurrency and recovery
@@ -269,14 +268,14 @@ These are local fixtures; token savings need matched reviewer runs.
   data and random choice produces streaks: smooth weighted round-robin with
   integer credits per role and tier in `balance.json` under a global lock.
   Ties follow list order. Credits pause below two eligible vendors and reset
-  when the participating weights change. A launch spends one turn even for
-  native execution. Inspection spends none.
+  when the participating weights change. Only a rotation spends a turn, even
+  for native execution. Inspection spends none.
 - Managed fallback follows the candidate that ran. A read-only failure can
   safely advance, while a verdict ends the round and cancellation ends the
-  launch. Plan sync also uses tracker receipts. A worker that lost its provider
-  hands its edits to the next candidate. A worker timeout stops the list because
-  another full limit rarely finishes an oversized assignment; three unusable
-  runs stop it because the assignment is the likely cause.
+  launch. Plan sync also uses tracker receipts. Provider loss allows a worker
+  to hand edits to a successor. A completed run with edits but no usable answer
+  needs inspection. Stop at the worker time limit or after three rejected
+  answers because the assignment itself may need revision.
 - `other_vendor_first` uses the external API name, else the CLI, as the vendor.
   Authorship is not tracked, so the coordinator names it with `--author`.
 - Native profiles follow CLI and role. Only Codex gets `ab-sync` and scouts
@@ -311,9 +310,9 @@ These are local fixtures; token savings need matched reviewer runs.
   recreate a branch removed on merge; ambiguous PRs stop the command.
 - A merged PR completes only when its merged head equals the branch head, the
   only honest test after squash or rebase.
-- A merge proves integration, not acceptance. Only a person's `APPROVED` on the
-  current head, seen before the merge through the reviews endpoint, counts: an
-  app's approval would let a cloud reviewer accept by pressing a button.
+- To count after merge, a current human `APPROVED` on that head needs the
+  scope recorded by `land … merge` beforehand. Excluding apps keeps cloud
+  reviewers from accepting their own work.
 - Branch protection is never bypassed; merge-queue entry is not completion.
 
 ## Branch cleanup
@@ -330,10 +329,11 @@ These are local fixtures; token savings need matched reviewer runs.
   committed work, while deferring to the host left one behind per subtask.
 - Candidates come from the task namespace, never titles. GitHub proof is one
   exact merged PR (descendant heads must be ancestors of the parent's merged
-  head); local proof is ancestry of the target and the published base. Deletion
-  compares the expected head (`update-ref -d`, `--force-with-lease`) over one
-  unchanged push URL. A tracking ref goes only for the deleted head, its ancestor
-  or a reflog tip, since backups pushed by URL do not advance it.
+  head). Local mode checks ancestry in the local target, plus live proof of
+  publication for remote deletion. Check the expected head with
+  `update-ref -d` locally or `--force-with-lease` at one unchanged push URL.
+  A tracking ref goes only for the deleted head, its ancestor or a reflog tip,
+  since backups pushed by URL do not advance it.
 
 ## Cloud review in the pull request
 

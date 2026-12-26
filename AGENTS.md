@@ -76,11 +76,11 @@ Run `agent-box uninstall` before removing the package.
 
 **agent-box owns its integrations**, never ones the user must assemble first. Settings
 live in `config.json`, skills in `agent_box/skills/`; a container gets a rendered minimal
-artifact, never `config.json`.
+artifact, never the host's saved `config.json`.
 
-**Derived, not stored.** Read back what Git, GitHub or the tracker owns: branches from the
-`ab/<id>-` namespace, base from origin's default, PR by head/base lookup, lifecycle from
-board columns. `.agent-box.json` holds the tracker project and allowed project overrides.
+**Derived, not stored.** Read branches from the `ab/<id>-` namespace, base from
+origin's default or the parent branch, PR by head/base lookup and lifecycle from
+tracker fields. `.agent-box.json` holds the tracker project and allowed project overrides.
 Nothing machine-readable goes into tracker comments, which are a human journal.
 
 **Roles are a contract, not credential isolation.** A worker changes project files from its
@@ -88,9 +88,9 @@ brief and answers in Markdown; reviewers and scouts change nothing; the sync age
 writes tracker descriptions and comments; the coordinator owns Git, lifecycle,
 dependencies and GitHub and decides what to commit. A native subagent inherits the
 coordinator's workspace, `.git` and credentials, so native and managed runs share one
-contract and neither gets private restrictions. Workers and scouts are only launched,
-never tracked: guards that existed only because the contract was wide are deleted, not
-tightened. A review round stays bound to its repository, project, task and scope by a
+contract even when managed tools restrict access. Archive worker and scout answers
+without treating them as acceptance. Remove guards needed only by the former wider
+contract. A review round stays bound to its repository, project, task and scope by a
 plain JSON descriptor, deliberately not unforgeable; a native reviewer's model and
 context are taken on trust.
 

@@ -4081,7 +4081,7 @@ def parser():
                       "reviewer, --result records its answer, --model SPEC runs one round with a user-named model.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
             "review-dismiss": "Record a reason for dismissing one finding of the latest applied NEEDS_WORK round",
-            "review-budget": "Record the user's decision to clear invalid-answer failures or raise the verdict limit",
+            "review-budget": "Clear invalid-answer failures and optionally set the user's total verdict limit",
             "begin": "Start a Backlog or Ready task, or continue your own In progress branch after checking ownership",
             "validate": f"Run {VALIDATE_FORM} in the clean task checkout. A managed checkout first merges a "
                         "diverged parent or local landing base if the preview is clean. The merge stays if tests fail.",
@@ -5878,8 +5878,8 @@ def _review_dismiss(args, root, binding, config, adapter, task):
         finding = findings[args.finding - 1]
         if SEVERITIES.index(finding["severity"]) > SEVERITIES.index(settings.dismiss):
             raise AgentBoxError(f"Finding {args.finding} is {finding['severity']}, above workflow.review.dismiss "
-                                f"{settings.dismiss}. Only the reviewer in another round or the user through "
-                                f"workflow approve {task.id} --reason TEXT can lift it")
+                                f"{settings.dismiss}. Fix it and inspect whether another reviewer round is required, "
+                                f"or record explicit user acceptance with workflow approve {task.id} --reason TEXT")
         tasks = tree(adapter, task)
         binding.require_task_projects(adapter, [parent, task] if task.id != parent.id else tasks)
         entry = {key: finding[key] for key in ("number", "severity", "location")}

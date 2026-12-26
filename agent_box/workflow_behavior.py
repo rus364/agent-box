@@ -40,7 +40,7 @@ DELEGATION_APPROVAL = (
 
 COORDINATOR_MODELS = (
     "A model the user names for a role holds for this session until they change it: pass `--model PROVIDER[@API]:MODEL[:EFFORT]` "
-    "on every matching `workflow delegate`, `review` and `sync`, including an order such as \"A, then B when A "
+    "without `--native` on matching `workflow delegate`, `review` and `sync` launches, including an order such as \"A, then B when A "
     "runs out\". Add `--final` to a review when it should also be the final reviewer. Never edit configuration "
     "for this.\n"
 )

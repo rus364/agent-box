@@ -13,14 +13,13 @@ select one.
 
 1. In `agent-box config`, enable **Tracker**, choose a global provider (or let
    each repository choose in `.agent-box.json`) and fill its server URL and
-   token under **connections**. Credentials stay in the global configuration and
-   reach a session only through its private snapshot.
+   token under **connections**. Credentials are stored in global configuration.
 2. Enable **Workflow** for the workflow skills and repository instructions.
 3. In each repository, ask the agent "set up agent-box here", or run:
 
 ```bash
 agent-box tracker status                           # account, binding, lifecycle columns
-agent-box tracker projects                         # projects the token can see
+agent-box tracker projects                         # list projects
 agent-box tracker setup --project 12               # preview boards and columns
 agent-box tracker setup --project 12 --apply       # save the binding
 ```
@@ -119,21 +118,22 @@ A read is repeated up to twice on a connection error or HTTP 502, 503 or 504. A
 lost write reply is never retried automatically because the write may have applied.
 Errors carry `category` and `retryable`.
 
-- `transport`: the repeats failed too. Check the connection.
+- `transport`: check the connection or service. Retries depend on the failure.
 - `unknown-outcome`: a write may have applied. Reread the task (or
-  `comments ID`) first; after an uncertain `create`, search by title with
-  `--include-done` instead of creating another.
-- `conflict`: what you read changed. Read again, then write.
+  `comments ID`) first. After an uncertain `create`, search by title with
+  `--include-done`. Check GitHub issues too, since the issue may lack a card.
+- `conflict`: reread and resolve the mismatch before writing.
 
-If `create` fails but names the new task, inspect it and finish the missing
-steps (including the tier); do not create it again. A failed batch reports
-`batch.changed`, `unchanged`, `untouched` and `failed`; inspect `failed` first,
-since its comment, assignment or write may have applied.
+Before repeating `state … Done --reason` check state and journal. The comment
+goes first. If a failed `create` names the new task, finish missing steps
+(including the tier) without recreating it. Partial batches report `batch.changed`,
+`untouched`, `failed` and any `unchanged`. Inspect `failed` first.
+Its comment, assignment or write may have applied.
 
 ## Vikunja
 
-**Connection:** server URL and API token. A box reaches a loopback URL through
-`host.containers.internal`.
+**Connection:** server URL and API token. Outside host networking a box reaches
+loopback URLs through `host.containers.internal`.
 
 **Projects and boards.** A binding names a project ID, root only unless set up
 with `--recursive` (rerunning setup keeps the saved scope unless you pass
@@ -170,7 +170,7 @@ no comments). Without a scout route, clarify the mapping yourself.
 their subtrees to another project of the binding (IDs stay, visible numbers
 change). Include the parent. If interrupted, repeat the same command to
 restore the remaining states before another move. `tracker delete-project P`
-deletes only a subproject with no tasks or children.
+deletes only an empty leaf subproject. If deletion fails, retry by ID.
 
 **Product extensions** (`tracker provider vikunja --help`): projects, labels,
 views, buckets, raw fields, bulk updates and CSV or JSON plan imports. Imports,
@@ -180,10 +180,10 @@ Writes need a binding, except creating projects, preparing boards and
 only under a recursively bound parent. `projects delete --force` can delete a
 subproject **with its tasks and children**, never the bound root. Shared
 labels can only be detached with `labels remove LABEL --task ID`.
-Imports create tasks. Check projects, referenced IDs, assignees and manual
-boards before importing rows that name a bucket. Before resuming an interrupted
-import inspect existing tasks: checkpoints are per server, plan and `--project`,
-and older ones without a server are ignored.
+Imports create tasks and reuse checkpointed rows. Check projects, referenced
+IDs, assignees and manual boards for rows naming a bucket. Inspect existing
+tasks before resuming. Checkpoints are per server, plan and `--project`.
+Older ones without a server are ignored.
 
 **Adopting an existing project.** `ab-adopt` normalizes a copy of the tree,
 then at cutover renames the original to `TITLE — backup ID` and binds the
@@ -230,9 +230,9 @@ agent-box tracker get PROJ-123
 - **IDs** are issue keys (`PROJ-123`); `#123` resolves in the bound project.
   URLs must match the site and project. Other projects are readable by key only.
   No recursion.
-- **Lifecycle uses workflow statuses:** every issue type needs the five names,
-  one status ID each; `ready` and `next` refuse until Jira administration fixes
-  missing or ambiguous ones. Other statuses read as `Unknown`. A state change
+- **Lifecycle** needs the five status names on every issue type, with one shared
+  ID per status. Missing or ambiguous statuses block `ready` and `next`.
+  Other statuses read as `Unknown`. A state change
   needs exactly one available transition. Jira permissions, screens and
   validators apply. Configure missing statuses or transitions in Jira.
 - **Creation** uses `Task`, or `Sub-task` with a top-level `--parent` in the
@@ -273,7 +273,8 @@ repository, read from origin. Never recursive.
 - **Relations** are GitHub sub-issues, dependencies, *relates to* and *duplicate
   of* (which checks for unintegrated commits and closes the issue). Removing a
   duplicate link leaves the issue closed. `relation` accepts `owner/repo#N`
-  at either end, including for `--remove`.
+  at either end. Both issues must be on this board in this repository,
+  even for `--remove`.
 - **Priority** is the board field Immediate to Low; tiers and normalization are
   labels (`ab:tier:N`, `ab:normalized`).
 - `move`, `delete-project` and staging adoption do not apply.
@@ -306,6 +307,7 @@ existing one.
 
 ## In the box
 
-The connection is rendered into the session's private snapshot; the box never
-sees `config.json`. Disabling the tracker removes the connection secrets even
-with Workflow on. See the [tracker design notes](../design/tracker.md).
+Sessions share read-only snapshots within a workspace. The host's saved
+`config.json` stays outside the box. Disabling Tracker omits connection
+secrets from new snapshots even with Workflow on.
+See the [tracker design notes](../design/tracker.md).

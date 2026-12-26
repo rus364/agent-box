@@ -12,14 +12,14 @@ Land an accepted task by its configured route without asking. Ask only about a b
 ## Inspect
 
 1. In the task checkout read the parent and run `agent-box workflow inspect PARENT`: it gives the effective merge mode, scope and triggers. Never guess the route from host config inside a box. Run `agent-box workflow land PARENT inspect`. Both inspect and merge can find a unique task checkout elsewhere in the repository.
-2. GitHub: confirm PR identity and head; check CI, threads, comments, mergeability and branch protection. Default-branch drift is advice.
+2. On GitHub confirm PR identity and head. Check CI, threads, comments, mergeability and branch protection. Default-branch drift is advisory unless Final review detects a changed merge base.
 3. Local inspection uses `refs/remotes/origin/HEAD` without Git transport. Before another review record a missing default with `git remote set-head origin BRANCH` after verifying it; restore a missing local base at its verified tip; if `origin/BRANCH` has commits the local base lacks, check live origin, `git fetch origin` and reconcile first; for a missing object, fetch it online or use a complete clone.
 
 ## Review and fix
 
 1. Run every round by ab-review along `review.route`, cloud included.
 2. Verify feedback and answer prior findings in `--brief FILE`. Escalate material disagreements or scope changes before another round. To fix, `agent-box tracker claim PARENT --resume`, fix by ab-work and journal progress in the tracker language. Reviewers only read: you answer and resolve GitHub threads after verifying, in `configuration.engineering_language`.
-3. Commit. Run `agent-box workflow validate PARENT -- COMMAND ARGS` and required local review together unless the local base diverged. In that case validate first as under Merge and inspect the merged head. Return to In review via `agent-box workflow finish PARENT`. For cloud review push via ab-pr first. A person's GitHub APPROVED review observed before merge on the current head can satisfy ordinary review; SKIPPED, app approvals and reactions do not. An active final stage still needs its PASS even below thresholds. `agent-box workflow approve PARENT --reason TEXT` records the user's acceptance.
+3. Commit. Run `agent-box workflow validate PARENT -- COMMAND ARGS` and required local review together unless the local base diverged. In that case validate first as under Merge and inspect the merged head. Return to In review via `agent-box workflow finish PARENT`. For cloud review push via ab-pr first. A current human APPROVED on this head can satisfy ordinary review if `land … merge` records it before merging. SKIPPED, app approvals and reactions never count. An active final stage needs its PASS even below thresholds unless the user accepts via `agent-box workflow approve PARENT --reason TEXT`.
 4. Check backup warnings (`auto_push` may start CI) and the shared local/cloud verdict and failure counts. CI failure, stale review, unaddressed threads, uncertainty, timeout or repeated findings without progress prevent merge. Keep a short iteration summary in the tracker.
 
 ## Merge

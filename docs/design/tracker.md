@@ -5,7 +5,7 @@ is kept, and why.
 
 ## Principles
 
-- **Derived, not stored.** Views, columns, Status options and IDs are read live,
+- **Derived, not stored.** Commands read board metadata live and can reuse it,
   so missing or ambiguous states can stop writes before a card is misplaced. There is no
   per-repository column override and no runtime synonym (`To-Do`, `Doing`,
   `Todo`): a board that does not say what its columns mean is fixed in the
@@ -24,37 +24,36 @@ is kept, and why.
 
 ## References and search
 
-- A visible number, exact title or task URL resolves across the binding. Only a
-  missing-task response counts as absence; duplicates are shown for the user to
-  choose. There is no fallback to description text or global IDs, and URLs
-  outside scope are never redirected to adopted copies.
-- A bare number that is both a canonical ID and another task's visible number is
-  refused. Plan sync also checks IDs outside the binding, since linked tasks can
-  supply evidence, and offers only authorized IDs.
+- `resolve` matches visible numbers, exact titles or task URLs in scope.
+  Only a missing-task response counts as absence. Ambiguity needs a choice.
+  URLs never redirect to adopted copies.
+- Vikunja `get` accepts bare IDs but rejects a number naming two in-scope
+  tasks. Plan sync checks outside IDs too for linked evidence and offers
+  only authorized IDs.
 - Search returns compact open tasks after reading every page. A substring match
   finds candidates, never the user's intended task. `--exclude-label` limits
   agent context, not API traffic.
 
 ## Writes
 
-- **No write retries.** Reads are repeated on connection failures and HTTP 502,
-  503 and 504 within twice the request timeout, never on certificate errors; a
-  lasting failure is `transport`. A lost write reply or invalid success response
-  is `unknown-outcome`, not retryable, and earlier writes of the same command
-  may have applied.
-- **Optimistic checks are not compare-and-swap.** The adapter rereads and
-  compares before editing. The tested Vikunja returns ETags but ignores
-  `If-Match` on PATCH, so the last race stays open.
+- **Only reads get transport retries.** Reuse a live HTTPS connection after a full
+  reply. Retry connection failures and HTTP 502, 503 and 504 while elapsed time
+  is below twice the request timeout, never certificate verification failures.
+  A lost write reply or invalid success response is `unknown-outcome`.
+  Earlier writes may have applied.
+- **Optimistic checks are not compare-and-swap.** Field updates reread and
+  compare. Relations reuse both scope-checked endpoints. Vikunja returned
+  ETags but ignored `If-Match` on PATCH, so the last race stays open.
 - **Checklist revisions** digest the item texts in order, with their wrapped and
   nested lines, so a comment, a title change or a ticked box does not stop
   `check`. The task revision is accepted too.
 - **Claims** reread state, blockers and assignees independently of the readiness
-  search because that snapshot can already be stale. Assign, move and verify under a
-  local lock. Assignment plus column is not a distributed lock. `tracker claim`
-  needs `--resume` for the caller's own In progress or In review task because it
-  cannot see the checkout. `workflow begin` can check locks and continue an
-  existing In progress branch with a warning. No branch and no evidence can
-  mean a fresh tracker claim.
+  search because that snapshot can already be stale. Assign, move and verify
+  under a local lock when writable. Assignment plus column is not a distributed
+  lock. `tracker claim` needs `--resume` for your own In progress or In review
+  task because it cannot see the checkout. `workflow begin` can check locks
+  and continue an existing In progress branch with a warning. No branch
+  and no evidence can mean a fresh tracker claim.
 - **Closing unimplemented work** judges every named task before moving any, and
   asks origin itself for `ab/<id>-` branches because `refs/remotes/*` is only as
   fresh as the last fetch. An unfetched commit asks for a fetch.
@@ -63,20 +62,22 @@ is kept, and why.
 
 - `board init` never infers names: an explicit mapping builds a plan, `--plan`
   applies exactly that plan, and a changed board refuses. Lifecycle columns are
-  ordered first; bucket updates keep title, position and limit; no task moves,
-  merges or deletions happen. Discovery fetches no cards. API contract:
+  ordered first. Bucket updates keep the ID and limit and apply the planned
+  title and position. No card moves, column merges or deletions. Discovery
+  fetches no cards. API contract:
   [v2 OpenAPI](https://try.vikunja.io/api/v2/openapi.json), checked 2026-10-21.
 - **Move** takes whole subtrees, because a parent and its subtasks share a
   project. Vikunja drops a moved card into the default column, so a second write
   restores the state, recorded in workflow state first; a rerun finishes an
   interrupted move and other moves wait.
-- **Delete project.** Vikunja deletes tasks with the project, unconditionally and
-  without undo, so the command archives it (refusing new tasks), checks it is
-  empty, deletes, and unarchives on refusal, under the move lock.
+- **Delete project.** Deletion includes contents without undo. Under the move
+  lock, check the leaf is empty, archive to block additions and recheck.
+  Undo a new archive on pre-delete refusal. After a failed DELETE retry by ID.
 - **Import** links rows to tasks only through a local checkpoint per server and
   target; a matching title proves nothing.
-- Loopback URLs become `host.containers.internal`; a DNS name resolving to the
-  host keeps its URL for TLS and gets a Podman host mapping.
+- Outside host networking, localhost and host IPs become
+  `host.containers.internal`. DNS names resolving to the host keep their URL
+  for TLS and get a Podman host mapping.
 
 ## Vikunja adoption
 
@@ -112,12 +113,13 @@ is kept, and why.
   could only disagree with it.
 - A closed issue is Done whatever its column, since GitHub keeps issue and card
   apart; an open issue in Done reads as `Unknown`.
-- Writing Done moves the card, then closes the issue: a failure between leaves a
-  visible `Unknown` that a rerun finishes, while the other order would leave a
-  closed issue reading as Done in an old column. Board workflows can overwrite a
-  transition seconds later. Retry once on a failed confirmation.
+- Done moves the card before closing the issue so an interruption leaves a
+  visible `Unknown`. Board workflows can undo a transition. The adapter retries
+  a confirmed state mismatch once and propagates transport failures. Before
+  repeating a command, check state and journal. `state … Done --reason` may
+  already have posted the reason.
 - A duplicate is a closing reason, so marking one runs the unintegrated-work
-  check. Option IDs are read per process and never persisted.
+  check. Option IDs stay local to the command.
 
 ## Jira
 

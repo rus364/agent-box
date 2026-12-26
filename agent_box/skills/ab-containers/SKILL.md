@@ -15,7 +15,7 @@ Podman and Skopeo are separate tool groups: check `command -v podman skopeo`, an
 ## Box limits
 
 - Do not rely on `--memory` or `--cpus` for limit tests. No Quadlet, systemd units or privileged workloads, and no Kubernetes in Podman (use the project cluster, `ab-kubernetes`).
-- `-p 8080:8080` publishes to the box; the user's browser also needs a relaunch with `agent-box --publish 8080:8080` (not for an inner `127.0.0.1:` binding). Host networking needs only the inner one.
+- [Publish both layers](https://github.com/rus364/agent-box/blob/main/docs/nested-podman.md#network-and-storage-boundaries) with inner `-p 0.0.0.0:18080:8080` and outer `agent-box --publish 8080:18080` on relaunch. Outer publication cannot reach inner `127.0.0.1`. A box on host networking needs only inner publication.
 - Containers resolve each other by name only on a shared network (`podman network create NET`, then `--network NET`). Reach a box-published port from another container with `--network host`.
 
 ## Build and run

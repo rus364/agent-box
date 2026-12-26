@@ -191,7 +191,7 @@ or an explicit `--model`. Routes come from the task checkout's settings.
   default for a locally landed parent). A merge commit stays even if tests fail.
   Move any ignored files in the way first. For conflicts, an unavailable preview
   or an ordinary checkout, merge the diverged base yourself. Inspect the merged
-  head before review. Validation is the one full run per head; use focused tests
+  head before review. Validate each head and base pair once. Use focused tests
   while fixing. A rerun withdraws the earlier success until it passes. Exit 0
   records success if tracked files, head and base stay unchanged. It lists up to
   ten untracked outputs. Move or remove them before the next clean-tree check.
@@ -314,9 +314,9 @@ is at the reserve or a managed run fails. An empty worker or scout list means
 the coordinator does that work itself; `workflow.worker.delegate` or
 `workflow.scout.delegate` off does the same and keeps the models (inspect shows
 `self` with the reason; parallel tasks, session pins, `--model` and oversized
-text summaries still use them). An empty reviewer list uses a fresh native
-reviewer on Codex or Claude Code; MiniMax, Antigravity and Freehand need a
-managed one. Plan sync needs a candidate.
+text summaries still use them). With no local reviewer configured, use
+`review TASK --native` on Codex or Claude Code. MiniMax, Antigravity and
+Freehand need a managed reviewer. Plan sync needs a candidate.
 
 **Failures.** A failed managed run continues on the next candidate in the same
 launch with the same assignment, grants and evidence. A worker is told which
@@ -389,7 +389,7 @@ argument or spawning fails before work starts, use the printed `managed_retry`
 if available. Picks also run managed for Claude Code plan sync, undetected or
 `ext` sessions, Claude sessions with nonempty `CLAUDE_CODE_EFFORT_LEVEL` or
 `CLAUDE_CODE_SUBAGENT_MODEL`, sessions in `--safe-mode`, and missing, edited or
-stale profiles. Outside a detected session pass
+stale profiles. For a configured native route outside a detected session pass
 `--native --provider codex|claude`; without `--native`, `--provider` is ignored
 except with `review --result`.
 
@@ -419,8 +419,8 @@ It replaces the role's candidates for that launch, overriding pins and tiers,
 skipping balancing, reserve and author ordering, with no fallback, even with an
 empty list. If it cannot run, correct the reported model, effort or API problem.
 `--managed` forces managed execution. Budget, evidence, scope and role limits
-stay. It runs on the session's subagent when an installed profile runs exactly
-it, else managed; `--native` needs a matching session profile. Oversized text
+stay. Omit `--native` to use a matching session profile when available and
+run managed otherwise. Explicit `--native` requires a match. Oversized text
 summaries keep their scout route.
 
 When a round is required, `--model` selects one local reviewer at any stage,
@@ -428,7 +428,7 @@ bypassing a cloud opener. With final review enabled, `stage=final` or `--final`
 makes its PASS complete the review. Otherwise an initial PASS from a different
 reviewer advances to the final one.
 The results record `model_choice` and `chosen_by_user` (and `chosen_reviewer`
-for a final one). A native round has no `fallback_command`. `--model` is refused
+for a final one). A user-named reviewer has no `fallback_command`. `--model` is refused
 with `--round` and `--effort`; with `--result` it names the native reviewer that
 ran. Sync records `chosen_by_user` and refuses `--model` with `--result` or `--reconcile`.
 
@@ -671,9 +671,9 @@ INCONCLUSIVE keeps the configured final reviewer next.
   per task. Two failed rounds with invalid answers (including managed PASS
   or NEEDS_WORK without required reading) also stop review. A verdict resets
   the count. Quota, timeouts, interruptions, unavailability and abandoned
-  rounds change neither. A native reviewer that became unavailable is skipped by
-  the launch's `fallback_command` (a spawn that never started uses
-  `managed_retry`). Only you authorize more:
+  rounds change neither. If native review becomes unavailable, use
+  `fallback_command` when offered (`managed_retry` if spawning failed).
+  Only you authorize more:
   `agent-box workflow review-budget TASK --reason TEXT [--limit TOTAL]`
   clears failures and optionally sets the total ceiling (used plus extra).
 - **Incremental review** (`workflow.review.incremental`, off, or a severity):
@@ -691,8 +691,8 @@ INCONCLUSIVE keeps the configured final reviewer next.
   (`numbered_findings` of the latest NEEDS_WORK). Reasons are journaled, shown
   by inspect and given to the next reviewer. Repeat to replace a reason. A
   dismissal allowed by current policy permits an empty delta. It records no
-  PASS; `always` and the label still require review; HIGH and CRITICAL need
-  another round or your approval.
+  PASS. `always` and the label still require review. HIGH and CRITICAL cannot
+  be dismissed.
 - **Your approval.** `workflow approve TASK --reason TEXT` accepts the current
   head instead of a review. It needs successful validation and carries over a
   proven base move.
@@ -706,9 +706,10 @@ With `workflow.review.github_provider` `codex` or `claude` in GitHub merge mode
 (`auto` and `local` review locally), the parent's review happens in its PR:
 `finish` defers the opening review, `ab-pr` opens the PR, and
 `workflow review PARENT` posts one `@codex review` or `@claude review` comment
-for that head with the task descriptions, brief and dismissal reasons, so
-approval must cover the bot, GitHub and PR readers. Rerun to read the
-answer into the same budget. `github_model` and `github_effort` are refused when
+per scope with task descriptions, brief and dismissal reasons. Approval must
+cover the bot, GitHub and PR readers. Rerun to poll against the same budget.
+After a base change, Codex needs a new head or local review.
+`github_model` and `github_effort` are refused when
 the bot cannot honor them (Codex accepts neither; Claude only what its Action
 already sets). Claude may get one follow-up asking for a readable verdict; a
 failed repair post is retried only if `gh` could not start or GitHub returned
@@ -730,7 +731,7 @@ decisions and merged code. It runs on demand or on events.
 | --- | --- |
 | `policy` | `off` (default), `auto`, `always` |
 | `events` | `plan` (after planning or a decision) and `after` (integration), default; `before` optional |
-| `paths` | For `auto` after-events: run only when changes match (default `docs/**`, `*.md`) |
+| `paths` | `auto` after-events run on matching changes (default `docs/**`, `*.md`) or an unknown change range |
 | `scope` | `project` (default) or `parent` tree |
 | `references` | Maintain `path#heading` reference sections (default on) |
 | `models`, `tiers.N` | Sync candidates (empty by default) |
@@ -743,9 +744,9 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 The coordinator handles requests from `begin`, a subtask's `finish` and landing
 with `ab-sync`. Disabled events skip without blocking. Auto matches both names
 of a rename and skips intact managed workflow block changes alone. A run reads
-HEAD at dispatch, or the requested commit if HEAD lacks it. Instructions and
-imports must exist at that commit. Local edits do not affect the snapshot, so
-other tasks can keep working. A later automatic request queues behind a pending
+HEAD at dispatch, or the requested commit if HEAD lacks it. Instructions come
+from that commit. Missing imports stop the launch. Local edits leave the
+snapshot intact. A later automatic request queues behind a pending
 run of the same task, and a removed task checkout can be synced from another one
 while its recorded commit is available. A run ends `UPDATED`, `UNCHANGED`,
 `BLOCKED` (a decision is needed) or `ERROR`, on one standalone `Sync: STATUS`
@@ -851,9 +852,9 @@ never bypassed. With a GitHub Projects tracker `pr` turns closing keywords into
 `Refs` in new bodies (`body_rewrites`); an existing body needs the owner's edit.
 With GitHub integration and `auto_push`, finishing a subtask requires publishing
 the parent before Done. If that fails keep both branches, fix publication and
-rerun `finish`. A person's APPROVED review of the current head, observed before
-merge, can satisfy ordinary review. App approvals and reactions never count.
-Final review still needs its own acceptance. Base drift is advice.
+rerun `finish`. A current human APPROVED on this head can satisfy ordinary
+review if `land … merge` records it before merging. App approvals and reactions
+never count. With Final review, the validated merge base must also match.
 
 **Local.** `land PARENT merge` fast-forwards the local base to the accepted head
 (`--method merge` only warns; squash and rebase are unavailable), pushes exactly
@@ -962,8 +963,8 @@ unreachable in a box, repeat cleanup on the host.
 
 `enabled`, `delegation_grant`, `reserve_percent`, `balance`, `text_max_bytes`,
 `text_retention_days`, `review.final_review` and `review.final_reviewer` are
-global; the rest can be set in `.agent-box.json`, and `--review`, `--rounds`,
-`--merge` and `--no-push` override for one
+global. The rest can be set in `.agent-box.json`. Use `--review`, `--rounds`,
+`--merge`, `--[no-]tiers` and `--[no-]push` for one
 [session](../usage.md#session-options).
 
 ## Text delivery

@@ -30,4 +30,4 @@ description: Use AWS CLI v2 from agent-box with the forwarded profiles. Use for 
 
 ## EKS
 
-A forwarded kubeconfig using `aws eks get-token` needs the `aws` tool group and its profile forwarded. Forwarded files are read-only. Create a separate config with `aws eks update-kubeconfig --kubeconfig /tmp/NAME --name CLUSTER --profile NAME`. Follow `ab-kubernetes` if installed.
+A forwarded kubeconfig using `aws eks get-token` needs the `aws` tool group and its profile forwarded. Forwarded kubeconfigs are read-only. Create a separate config with `aws eks update-kubeconfig --kubeconfig /tmp/NAME --name CLUSTER --profile NAME`. Follow `ab-kubernetes` if installed.

@@ -12,7 +12,7 @@ Use `agent-box tracker`, never the provider API, for common operations; `--help`
 - `tracker status`: account, binding, lifecycle and `language` (the resolved tracker language).
 - `tracker get REF` takes a visible number (quote `#21`), exact title, URL or canonical ID; `--no-comments` skips the journal (`comments ID`). `--context` adds directly linked tasks, Done included; follow `--context-page` with `context.next_page`; check row errors and `comments_error`. After `discovery_errors` restart at page 1 if missing links matter. Pass the returned `id` to writes and workflow, after checking number, project and title against the user's intent. For an ID collision use `"#N"`, a URL or `get ID --canonical-id`. Narrow with `resolve REF --title` or `--project P`. Ask on ambiguity or no match; never substitute search results.
 - `search QUERY` (one case-insensitive title or description substring per search, includes Unknown; `--include-done` adds finished tasks), `ready` and `next` return summaries. `--exclude-label ab:normalized` omits processed tasks.
-- `workflow inspect REF` accepts the same references. `audit --project ID --recursive` reads a tree without binding it.
+- `workflow inspect REF` accepts the same references. Vikunja `audit --project ID --recursive` reads a tree without binding it.
 
 ## Write
 
@@ -21,7 +21,7 @@ Use `agent-box tracker`, never the provider API, for common operations; `--help`
 - `state ID... STATE`: outside staging `state ID "In progress"` claims. `workflow finish` marks a subtask Done or moves a parent to In review; landing marks the parent Done. `state ID... Done --reason TEXT` closes never-implemented tasks and refuses while a task's `ab/<id>-` branch has unintegrated commits.
 - Vikunja `move ID... --project P` moves whole subtrees between bound projects. Include the parent. IDs stay, numbers change. If interrupted, repeat before any other move. `delete-project P` removes an emptied subproject. `adopt clone|boards|cutover` and `--adoption PATH` are ab-adopt's.
 - `normalized ID...`, `normalized --done`, `--undo`: see ab-normalize.
-- On `conflict` reread. On `unknown-outcome` a write may have landed: reread before writing again; never repeat a create or comment blindly (inspect any returned ID or search by title with `--include-done`). `retryable` covers only that request. Inspect `batch.failed` before resuming.
+- Reread on `conflict` or `unknown-outcome`. Check state and journal before repeating `state … Done --reason`. Never repeat a create or comment blindly (inspect returned IDs or search titles with `--include-done`). `retryable` covers only that request. Inspect `batch.failed` before resuming.
 
 ## Rules
 
@@ -37,5 +37,5 @@ Use `agent-box tracker`, never the provider API, for common operations; `--help`
 ## Providers
 
 - GitHub Projects: a task is this repository's issue on the board and its ID is the issue number; other repositories’ issues (`owner/name#N`) are read-only. Done is a closed issue; `relation ... duplicate` closes it. No subprojects, `move`, `delete-project` or staging adoption. See `tracker provider github --help` for boards and drafts.
-- Jira uses keys, one assignee, native subtasks at creation only and links without automatic closure. `get --no-comments` still reads comments for the task revision.
-- Vikunja imports, boards and bulk edits: `tracker provider vikunja --help`; inspect dry runs first. Imports only create tasks: plan IDs link rows within one file, existing tasks by tracker ID; after adoption use `--project NEW_ROOT_ID`.
+- Jira uses keys, one assignee, native subtasks at creation only and links without automatic closure. Ordinary `get --no-comments` still reads comments for the task revision.
+- For Vikunja imports, boards and bulk edits see `tracker provider vikunja --help`. Preview first. Imports create tasks and reuse checkpointed rows. Link rows by plan ID and existing tasks by tracker ID. After adoption use `--project NEW_ROOT_ID`.

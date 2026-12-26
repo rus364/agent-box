@@ -12,22 +12,22 @@ Before coordinating, read `agent-box workflow behavior --role coordinator`. Assi
 1. Apply coordinator verification before every new round, including managed retries. Check existing evidence against each acceptance item and confirm child integration for a parent; note gaps in an English note for the reviewer (`--brief FILE`, outside the tree). Read `tracker checklist ID`; checkmarks alone are not evidence, and an item only the user can close does not hold the round.
 2. The reviewer gets the full descriptions of the task and its parent (for a parent, of every subtask) but no comments, so move decisions into descriptions. It judges only the repository. Close tracker and operator checks yourself with evidence.
 3. `workflow inspect ID` gives route, triggers, budget and any pending round. If the parent branch or local landing base diverged, run `workflow validate ID -- COMMAND ARGS` first. A clean managed checkout merges it on a clean preview. Otherwise merge it via ab-work step 2 and validate. Inspect the new head. With `review.carried`, open no round. Review overlaps as directed.
-4. For ordinary edits commit first. Start validation (once per head) and required local review together, in the background when supported.
+4. For ordinary edits commit first. Start validation for each new scope and required local review together, in the background when supported.
 
 Polling a cloud request, reusing an unchanged native assignment and reconciling a saved result need none of this.
 
 ## Choose the route
 
-Read `execution.reviewer` for every round. With `authors-required`, rerun inspect with `--author VENDOR...` for every vendor that wrote the code, including you and every worker (`codex`, `claude`, `mcode`, `agy`, `freehand` or an external API name, `@`-prefixed if it matches a CLI name or `unknown`; `unknown` if you cannot tell).
+Read `execution.reviewer` for every round. For configured routes with `authors-required`, rerun inspect with `--author VENDOR...` for every vendor that wrote the code, including you and every worker (`codex`, `claude`, `mcode`, `agy`, `freehand` or an external API name, `@`-prefixed if it matches a CLI name or `unknown`; `unknown` if you cannot tell).
 
-- A model the user named: `workflow review ID --model SPEC [--final]` runs a required round locally with only that model, native or managed. If it cannot run, report its reason; never substitute.
+- For a user-named model run `workflow review ID --model SPEC [--final]` locally without `--native`. Follow the returned route. Report failures without substitution.
 - `cloud`: see Cloud.
 - `for_this_session: native`: see Native, with `native.<your provider>`.
-- `managed`, `balanced`, or no key for your provider in `native`: run the `managed` command as given, without `--native`, even if your session lists an agent of that name. It may still return `launch: native`; then follow Native with its `profile`, `message` and `result_command`.
-- `native` (empty reviewer list): a fresh independent reviewer, never yourself. With `native_limitation`, configure reviewer candidates first.
+- For configured `managed`, `balanced` or no matching `native` key, run the `managed` command without `--native`. Any launch returning `launch: native` continues at Native step 2.
+- `native` (empty list) needs `--native` and a fresh independent reviewer, never yourself. Follow the recovery in `native_limitation` if present.
 - Never skip the first candidate for a later native profile; a thread-limit error from another launch proves nothing.
 
-`workflow review ID [--brief FILE]` applies the off/auto/always policy (SKIPPED is not PASS) and incremental review, and runs the first available reviewer.
+`workflow review ID [--brief FILE]` applies off/auto/always and incremental review policy. SKIPPED is not PASS.
 
 Codex project profile: before an empty-list round, confirm the spawn tool offers `ab-reviewer-project` with fresh context. For a configured project pick add `--project-native MODEL EFFORT` on either launch form for each supported `project_spawn_options` pair. If inspect names that profile and the opening pair is unsupported, run without `--native`.
 
@@ -66,6 +66,6 @@ After switching CLIs, recover a recorded answer as below.
 
 ## Cloud
 
-`workflow review PARENT` posts the task descriptions, brief and dismissal reasons to the PR once per head, so approval covers GitHub and the PR's readers (Claude may get one format repair comment). The PR needs the current head (ab-pr first), and the bot must support the configured model and effort. Both budgets apply. Rerun to poll, keeping the brief and `--author`. After `wait_seconds` it returns `fallback: local` at no cost: report it, run `local_command` at once if the approval scope covers the local route and its fallbacks (replace `--author unknown` when known), else ask; without `local_command`, report the missing setting. `--managed` reviews locally. Subtasks are always local. Never bypass a host refusal.
+Push first (ab-pr). `workflow review PARENT` posts task descriptions, brief and dismissal reasons to the PR once per scope. Approval must cover GitHub and PR readers. Rerun to poll with the same brief and `--author`. Claude may get one format repair comment. Codex cannot review the same head against a new base. The bot must support the configured model and effort. Both budgets apply. Timeout (`wait_seconds`) spends no attempt. Report `fallback: local`. Run `local_command` immediately if approval covers that route and its fallbacks (replace `--author unknown` when known), else ask. Without `local_command`, report the missing setting. `--managed` reviews locally. Subtasks are always local. Never bypass a host refusal.
 
 Never paste a diff into an assignment. Without a configured scout, shorten your own notes by the reported bytes and read oversized reports as pages. A pre-launch text failure opens no round. Report size or summary failures. Never split assignments or raise limits.

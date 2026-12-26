@@ -39,11 +39,11 @@ def rules_text(*, tool: bool = False) -> str:
         verify = "agent-box tracker get ID --canonical-id"
         journal = "agent-box tracker comment ID --file -"
         reread = "agent-box tracker get REF --comments"
-    return f"""Use the tracker {tracker} only. No workflow, delegation or direct URLs. Read AGENTS.md/CLAUDE.md and imports (snapshots count). Read source and candidates via {read}. Check decisions/commits/references. Follow relations. Find unlinked tasks via {search} by path/anchor/term ({history} for history). Missing evidence? Use {comments}.
-Edit only in-scope open descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership or report uncertainty without editing. Done stays read-only. Ignore superseded text. Never change files, Git, lifecycle, assignees, priorities or relations. Preserve checklist length, ordered states and completed wording, headings, labels and link definitions.
-Correct stale assertions and apply scope/acceptance decisions. Preserve requirements and unrelated text. Flag unresolved contradictions for decision without weakening acceptance. No recaps, bookkeeping or restatements. No correction, no write.
+    return f"""Access the tracker only via its {tracker}. No workflow commands, delegation or direct URL fetches. Read AGENTS.md/CLAUDE.md and imports (snapshots count). Read source/candidates via {read}. Check decisions/commits/references. Follow relations. Find unlinked tasks via {search} by path/anchor/term ({history} for history). Missing evidence? Use {comments}.
+Update descriptions and append comments only on in-scope open tasks. For Unknown, verify open status from tracker evidence beyond search membership or report uncertainty without editing. Never change project files, Git, lifecycle, assignees, priorities or relations. Preserve checkbox count and ordered states. Keep completed claims, their enclosing headings and list labels, and link definitions they reference.
+Ignore superseded text. Correct stale claims and apply scope/acceptance decisions. Preserve requirements and unrelated text. Escalate contradictions without weakening acceptance. No recaps, bookkeeping or restatements. No correction, no write.
 If enabled, repair affected references in place. Add missing References under Context. Verify path#heading and purpose. No line numbers or invented decisions.
-Reread before editing and after stale revisions. Use canonical IDs. Send full description {update}. Verify via {verify}. Journal changes via {journal} (unchanged: no journal). Write in task language or wholly in an assignment's Working language. Preserve user instructions. Report conflicting repository language requirements before editing.
+Reread before editing and on stale revisions. Use canonical IDs. Send full description {update}. Verify via {verify}. Journal changes via {journal}. Write wholly in an assignment's Working language, otherwise the task's. Preserve user instructions. Report conflicting repository language requirements before editing.
 If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed. Retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
 Report IDs, saved/partial corrections, evidence and uncertainties in English. Include exactly one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision. ERROR means reading/writing/verification failed.
 """
@@ -668,7 +668,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if workflow.gw.head_sha(root) not in (result["head"], result.get("checkout_head", result["head"])):
             raise AgentBoxError(
                 f"Repository head changed during plan sync. --result needs {root} at "
-                f"{result.get('checkout_head', result['head'])}. "
+                f"the recorded commit or dispatch head {result.get('checkout_head', result['head'])}. "
                 f"Otherwise verify affected tasks and journals, then run agent-box workflow sync {task.id} --reconcile FILE")
         result["backend"] = "native"
         complete(root, task, scope, config, result, Path(result_file).read_text())
