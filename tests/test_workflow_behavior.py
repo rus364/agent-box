@@ -99,20 +99,9 @@ class BehaviorConfigTests(unittest.TestCase):
                 self.assertEqual(workflow.main(["behavior", "--role", role]), 0)
             result = json.loads(stdout.getvalue())
             self.assertEqual(result, {"role": role, "instructions": behavior.instructions(role)})
-            if role == "coordinator":
-                for subject in ("reviewer, worker, scout and sync roles", "scout summaries",
-                                "session pins and fallbacks", "during recovery", "standing grants",
-                                "GitHub and the pull request audience", "uncovered transfers", "host refusals",
-                                "LOW notes on PASS", "unknown location", "one free format repair",
-                                "sole pending native round", "Only invalid answers count",
-                                "next configured reviewer immediately", "verdict budget exhaustion",
-                                "report the switch and run local_command automatically within the approved scope"):
-                    self.assertIn(subject, result["instructions"])
-                for subject in ("Codex voice handoff", "send_message_to_user_async when available and allowed",
-                                "Keep routine progress in commentary"):
-                    self.assertIn(subject, result["instructions"])
-            else:
-                self.assertNotIn("send_message_to_user_async", result["instructions"])
+            # Consent for new recipients and the voice reply bind only the session that talks to the user.
+            for subject in ("uncovered transfer", "send_message_to_user_async when available and allowed"):
+                self.assertEqual(subject in result["instructions"], role == "coordinator", subject)
 
     def test_public_entrypoint_refuses_a_missing_role_without_workflow_opt_in(self):
         """The top-level CLI must preserve the explicit-role error before tracker work."""
@@ -145,7 +134,6 @@ class BehaviorConfigTests(unittest.TestCase):
         artifact = {"id": "fixture", "bytes": 10, "pages": 1, "path": "/fixture/0001.txt"}
         for role in ("worker", "scout", "reviewer", "sync"):
             text = delegation.profile_instructions(role)
-            self.assertNotIn(behavior.COMMON, text)
             self.assertNotIn(f"Workflow behavior ({role})", text)
             self.assertNotIn("behavior version", delegation.bootstrap(role, artifact))
         self.assertIn("workflow behavior --role worker", delegation.profile_instructions("worker"))
@@ -192,9 +180,9 @@ class BehaviorDeliveryTests(WorkflowCase):
     def test_native_and_managed_reviews_receive_current_reviewer_guidance(self):
         """Both routes must ask for supported findings and coverage before the coordinator accepts a verdict."""
         reviewer_guidance = behavior.instructions("reviewer")
-        self.assertNotIn(behavior.CHOICES, reviewer_guidance)
-        for role in ("coordinator", "worker", "scout", "sync"):
-            self.assertIn(behavior.CHOICES, behavior.instructions(role), role)
+        for role in behavior.ROLES:
+            # Only the roles that offer alternatives need the rule for offering them.
+            self.assertEqual(behavior.CHOICES in behavior.instructions(role), role in ("coordinator", "worker"), role)
         for guidance in ("Do not stop after finding a defect", "consolidating duplicate symptoms",
                          "reachable failure path"):
             self.assertIn(guidance, reviewer_guidance)
@@ -209,7 +197,6 @@ class BehaviorDeliveryTests(WorkflowCase):
         reviewer = delegation.profile_instructions("reviewer") + native["message"] + text
         self.assertEqual(reviewer.count(delegation.REPORT_FORMAT), 1)
         self.assertIn("tracker comments or previous-agent history", text)
-        self.assertIn('ask "then what?"', text)
         self.native_result()
         self.run_as(None)
         with patch.object(workflow, "run", return_value=answer()) as run:

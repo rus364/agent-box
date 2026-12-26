@@ -5,42 +5,39 @@ description: Use when asked to set up agent-box here, configure agent-box for th
 
 # ab-setup
 
-Use the user's language. Read the repository instructions, stack, tests, CI and areas that need tighter review or access. Run `agent-box config describe` for the paths, help, defaults, choices and effective values. A `host-only` source means the saved value is unknown here. Use `agent-box config describe PATH` for narrower reads. For a relevant external API, follow the commands in its help to read the API settings, list model IDs and inspect an individual model.
+Use the user's language. Read repository instructions, stack, tests, CI and areas needing tighter review or access. Run `agent-box config describe [PATH]` for help, defaults, choices and effective values (`host-only`: saved value unknown here). For an external API, follow its help to list and inspect models.
 
-## Match settings to the user's goals
+## Match settings to goals
 
-Walk every section and its descendants in the overview. Use this map to interpret the user's goals and identify meaningful choices. For each group, propose matching values with a short reason and identify groups left at defaults, keeping track of existing overrides and unknown values.
+Walk every section and its descendants and propose values with a short reason; list groups left at defaults and preserve existing overrides and unknown settings.
 
 | Section | Goals to cover |
 | --- | --- |
-| `agents` | Which CLI starts, how it runs, and which network or API access it needs |
-| `box` | Languages and tools, local services and networking, isolation, browsing, desktop access and persistent data |
-| `credentials` | Which existing accounts or identities the workspace needs access to |
-| `tracker` | Whether and where to track tasks and how to scope the project |
-| `workflow` | Task coordination, working and tracker languages, review strictness, model quality, cost and speed, plan sync, worktrees and delivery |
-| `host` | Notifications, desktop browser access, terminal integration and skill discovery |
-| `usage` | Which usage and quota displays the user wants |
+| `agents` | CLI to start, how it runs, network and API access |
+| `box` | Languages, tools, local services, networking, isolation, browsing, desktop, persistent data |
+| `credentials` | Accounts and identities the workspace needs |
+| `tracker` | Whether and where to track tasks, project scope |
+| `workflow` | Coordination, languages, review strictness, model quality, cost and speed, plan sync, worktrees, delivery |
+| `host` | Notifications, desktop browser, terminal and skill discovery |
+| `usage` | Usage and quota displays |
 
-Languages: the image has Python, Node.js, uv, Bun and mise. Declare other toolchains in the project through mise; `box.tools` holds only optional groups.
+The image has Python, Node.js, uv, Bun and mise; other toolchains go in the project's mise configuration, and `box.tools` holds only optional groups. Use goals already given; ask one question at a time only when the answer changes a choice, with viable options and a recommendation. Model candidates come from listed suggestions or user IDs, in order of preference; availability depends on the account. Check tier and cross-CLI routing help.
 
-Use goals the user already gave. Ask one question at a time only when the answer affects a meaningful choice. Offer viable options and a recommendation. For model candidates, use listed suggestions or a user-provided model ID and order candidates by preference. Availability depends on the account. Check the help for tiers and cross-CLI routing.
+## Preview and confirm
 
-## Preview and confirm settings
+1. Prefer shared project settings when `project_allowed`: `agent-box config set --project --dry-run PATH=JSON... [--reset PATH]...`.
+2. When `personal_allowed`, offer personal settings for this host and project: give the user `agent-box config set --personal [--dry-run] PATH=JSON... [--reset PATH]...` to run in their own host terminal in the project directory, outside agent sessions (preview and write).
+3. For all projects use `agent-box config set --global --dry-run PATH=JSON... [--reset PATH]...`. Preview includes pending changes. Writing saves a proposal in this checkout’s Git directory.
+4. Show one summary (scope, reasons, access changes, defaults, previews) and get consent, then drop `--dry-run`. Quote each `PATH=JSON` as one shell argument. Explain and preview a correction on refusal. Never edit configuration JSON or request, show or write secrets or environment values. Use the host menu for credentials and blocked settings.
+5. Report changes. For a global proposal ask the user to run `agent-box config proposal apply` from this checkout in their host terminal and confirm there. Rendered sessions keep their launch settings. Tool, mount and network changes need stop and relaunch.
 
-1. Prefer shared project settings when `project_allowed` is true. Preview with `agent-box config set --project --dry-run PATH=JSON... [--reset PATH]...`. Use the tracker procedure below for the binding and scope.
-2. When `personal_allowed` is true, offer personal project settings for preferences or access the user wants on this host for this project. Give the user the exact `agent-box config set --personal [--dry-run] PATH=JSON... [--reset PATH]...` commands for preview and write. Both require their own host terminal in the project's directory, outside agent sessions.
-3. Use global proposals for changes the user wants across projects. Preview with `agent-box config set --global --dry-run PATH=JSON... [--reset PATH]...`. Preview includes any pending changes. The local checkout's Git directory holds the proposal.
-4. Show one settings summary with scope, reasons, access changes, defaults and previews. Get explicit consent before writing the approved project settings and global proposals by dropping `--dry-run`. Quote each `PATH=JSON` as a single shell argument. If validation refuses, explain and preview the correction. Leave configuration JSON writes to the CLI. Never request, display or write credentials, API keys, tokens or environment values. Send the user to the appropriate host menu for these and other settings the commands cannot change.
-5. Report what changed. If a global proposal was saved, tell the user to run `agent-box config proposal apply` from this checkout in their own host terminal and confirm there. A rendered session keeps its launch settings. When a change affects the running box's tools, mounts or network, tell the user to stop and relaunch it.
+## Tracker and workflow
 
-## Tracker binding and workflow instructions
+Continue only with tracker or workflow enabled, after rereading settings. Before coordinating, read `agent-box workflow behavior --role coordinator`. Assigned delegates use the behavior in their assignment.
 
-Continue here only when the tracker or workflow is enabled. Reread the effective settings after any changes. Before coordinating workflow, read `agent-box workflow behavior --role coordinator` and follow its effective instructions and startup guidance notice. Assigned delegates use the behavior in their assignment.
-
-1. Read `agent-box tracker status`. Resolve the provider, server and project with the user. If the tracker is disabled or its connection is missing, have the user enable or configure it on the host and start a new session if the settings are rendered. Use global `agent-box config` for connections.
-2. Inspect `tracker projects` and `tracker setup --project ID [--recursive|--no-recursive]`. Omitting the scope flag preserves the saved scope for the same provider/server/project; a new binding defaults to root only. The preview reports, per project, the kanban view it resolved and the lifecycle columns it recognized. All five states are mandatory: Backlog, Ready, In progress, In review, Done. Vikunja: each project needs exactly one kanban view with manually managed buckets; Done follows the view's own done bucket when it has one. GitHub Projects: use owner/number or the project URL. There are no subprojects. States are Status options. The global menu takes a classic token with `repo` and `project` scopes.
-3. Setup never saves view or column IDs. For Vikunja, read and follow [board preparation](board-preparation.md): metadata first, an agent-proposed mapping and concrete user confirmation, then apply that saved plan. With `--recursive`, prepare every project under the root. Filter-built or unresolved boards need a user decision. For GitHub, `tracker provider github board init PROJECT` plans the Status options and the Priority options Immediate, Urgent, High, Medium, Low, highest first, renaming the Board template's Todo and P0-P2 with their IDs, so cards keep their values; show the user its board changes and get consent before `--apply`. Setup and status warn about enabled pull request workflows; ask the user to turn them off under the project's Workflows.
-4. Show the binding and scope from the preview and get consent, then run `tracker setup --project ID [--recursive|--no-recursive] --apply`. Review `.agent-box.json` and, when workflow is enabled, the managed block at the start of `AGENTS.md` and the import in any existing `CLAUDE.md`. Setup preserves project overrides and outside text and refuses edited blocks. Resolve refusals with the user, never overwrite them.
-5. Jira uses a project key and exact native workflow status names across all issue types. Configure missing statuses and transitions in Jira administration. There are no subprojects or automatic workflow provisioning. In the global menu, use a Server/DC PAT with username empty, or Cloud email and a classic API token.
-6. Verify `tracker status` and `tracker ready`. Local mode commits setup files without pushing. If the result lists `commit_on_branch`, the coordinator must commit those setup changes. In local mode, resolve the `commit_deferred` reason first. In GitHub mode, commit on a branch for a pull request. On another device, configure the same provider/server globally; the clone carries the project binding. Host and container both use `agent-box tracker`.
-7. With workflow enabled, offer `ab-adopt` for existing Vikunja tasks. Use `ab-normalize` in place for Jira and for GitHub after board init.
+1. Settle provider, server and project with the user. Run `agent-box tracker status`. Until the new binding is saved, name the provider: `agent-box tracker --provider PROVIDER projects` and `… setup`. If the tracker is off or unconnected, they configure it in global `agent-box config` and restart a rendered session.
+2. `projects`, then `setup --project ID [--recursive|--no-recursive]` previews each project's board and lifecycle columns: Backlog, Ready, In progress, In review, Done, all mandatory. Scope defaults to root only unless the provider, server and project match the saved binding. Vikunja: one kanban view with manual buckets per project. A designated done bucket supplies Done. GitHub: `owner/number` or URL, classic token with `repo` and `project`, no subprojects. Jira: project key and exact status names in every issue type, and available transitions configured in Jira. No subprojects. Use Server/DC PAT with empty username or Cloud email and a classic API token.
+3. Prepare boards. Vikunja: [board preparation](board-preparation.md), for every project under a recursive root; if this repository is bound to another Vikunja project, run `board init … --apply` outside any repository. GitHub: `tracker provider github board init PROJECT` plans Status and Priority options and renames the template's Todo and P0-P2 keeping card values; get consent before `--apply`, and ask the user to disable *Pull request linked to issue* and *Pull request merged* under Workflows.
+4. Show binding and scope, get consent, run the same `setup` with `--apply`. Review `.agent-box.json` and, with Workflow enabled, the managed block in `AGENTS.md` and any `CLAUDE.md` import. Setup keeps overrides and outside text and refuses edited blocks; settle refusals with the user.
+5. Verify `tracker status` and `tracker ready`. Local mode tries to commit setup files without pushing; commit `commit_on_branch` files yourself (GitHub mode: on a branch for a PR; local mode: resolve `commit_deferred` first). Other devices need only the same global connection.
+6. With workflow on, offer `ab-adopt` for existing Vikunja tasks, `ab-normalize` for Jira and for GitHub after board init.

@@ -2,9 +2,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_box import project_config, runtime
 from agent_box.config import Config, TrackerConnection, load_config, save_config
+from agent_box.repo_binding import Binding
+from agent_box.tracker import cli
 from agent_box.tracker.core import TrackerError
 from agent_box.tracker.registry import make_adapter
 
@@ -56,6 +59,23 @@ class TrackerSelectionTests(unittest.TestCase):
                 config.tracker.provider = provider
                 restored = Config.from_dict(config.to_dict())
                 self.assertEqual(make_adapter(config=restored).client.token, "fixture")
+
+    def test_a_bound_repository_can_prepare_a_move_to_another_provider(self):
+        """Listing projects and preparing a board come before the new binding; task commands stay with the old one."""
+        bound = Binding("github", "https://api.github.com", "octo/2")
+        for argv, expected in ((["--provider", "vikunja", "projects"], None),
+                               (["provider", "vikunja", "board", "init", "7"], None),
+                               (["projects"], bound),
+                               (["--provider", "github", "projects"], bound),
+                               (["--provider", "vikunja", "search", "x"], bound),
+                               (["provider", "vikunja", "bulk-update", "--file", "x"], bound)):
+            with (self.subTest(argv=argv),
+                  patch.object(cli, "repository_root", return_value=Path("/fixture")),
+                  patch.object(cli.Binding, "session", return_value=bound),
+                  patch.object(cli, "make_adapter", side_effect=TrackerError("stop")) as make):
+                with self.assertRaisesRegex(TrackerError, "stop"):
+                    cli.dispatch(cli.parser().parse_args(argv))
+                self.assertIs(make.call_args.args[0], expected)
 
     def test_project_can_clear_an_inherited_selection(self):
         """An explicit empty project value is a choice, distinct from inheritance."""

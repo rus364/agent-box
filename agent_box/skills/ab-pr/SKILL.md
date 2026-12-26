@@ -5,16 +5,11 @@ description: Open one GitHub PR for a validated parent task whose configured rou
 
 # ab-pr
 
-Before coordinating work, read `agent-box workflow behavior --role coordinator`; follow its effective instructions and startup guidance notice. Assigned delegates use the behavior in their assignment.
+Before coordinating, read `agent-box workflow behavior --role coordinator`. Assigned delegates use the behavior in their assignment.
 
-Open the pull request the configured route calls for without asking; ask the user only about a blocker or disputed scope. Read the parent and its subtasks. Confirm the subtasks are integrated and the validated parent is In review. Inspect the actual complete diff and validation/review evidence. Do not create a PR per microtask.
+Only for `workflow.merge_mode: github` (local mode lands by ab-land). Open the PR without asking; ask only about a blocker or disputed scope.
 
-Use this skill only when `workflow.merge_mode` is `github`. Local mode rejects PR creation without contacting GitHub and lands through ab-land instead.
-
-Write a concise title and body in the `configuration.engineering_language` that `workflow inspect` reports, else English, leading with the concrete problem and resulting behavior. Include the tracked parent link, acceptance evidence, validation and material limitations. Use an existing repository template when present. Put multiline content in a temporary file outside the working tree; PR preparation requires a clean task branch.
-
-With a GitHub Projects tracker use `Refs #N` in PRs and commits. Closing keywords can move a card back to In progress or close it before landing. `workflow pr` rewrites them in new bodies and reports `body_rewrites`. For an existing PR it refuses and prints the `gh pr edit` command. Leave the edit to the owner.
-
-Run `workflow pr PARENT --title TITLE --body-file FILE [--draft]`. The command finds the parent's managed checkout and resolves the parent branch from Git and the base from origin's default branch, then safely pushes only the parent. Existing matching PRs are reused; later commands find the PR on GitHub by head and base, so nothing records its number. Do not force-push, retarget, overwrite a user's PR body or bypass repository policy.
-
-Report the PR link and continue with ab-land. Use the current `review.route` and optional `final_review.stage` from `workflow inspect PARENT` to run ab-review. A configured PR bot can supply the opening verdict. When inspect advances to the local final reviewer, continue there.
+1. Run `agent-box workflow inspect PARENT`. Read the parent and subtasks, complete diff, validation and review evidence. Confirm all subtasks are integrated and Done and the validated parent is In review. One PR per parent, none per subtask.
+2. Use `configuration.engineering_language` for title and body. Write the body to a file outside the tree using any repository template. Include the problem and resulting behavior, task link, acceptance evidence, validation and limits. With a GitHub Projects tracker use `Refs #N`, not closing keywords, in PRs and commits.
+3. On a clean task branch run `agent-box workflow pr PARENT --title TITLE --body-file FILE [--draft]`. It checks merged history before pushing and reuses an open PR. Retry after a partial publication. With GitHub Projects it rewrites closing keywords in a new body; for an existing PR it prints a `gh pr edit` command for the owner. Never overwrite their body, force-push or retarget.
+4. Report the link. Review by ab-review along `review.route` and `review.final_review.stage` from inspect, then ab-land.

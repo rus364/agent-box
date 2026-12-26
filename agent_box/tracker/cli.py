@@ -169,7 +169,8 @@ def parser():
     return p
 
 
-def context(provider=None, require_binding=False, adoption=None):
+def context(provider=None, require_binding=False, adoption=None, *, setup=False):
+    """``setup`` commands choose the next binding, so one to another provider does not limit them."""
     binding = None
     try:
         root = repository_root()
@@ -185,6 +186,8 @@ def context(provider=None, require_binding=False, adoption=None):
         return adapter, binding, root
     if root:
         binding = Binding.session(root)
+        if setup and binding and provider and provider != binding.provider:
+            binding = None
     if require_binding and binding is None:
         raise TrackerError("This operation needs a repository binding; run ab-setup")
     return make_adapter(binding, provider), binding, root
@@ -467,7 +470,7 @@ def dispatch(args):
             from .github_extensions import run
         else:
             from .extensions import run
-        adapter, _, _ = context(args.provider)
+        adapter, _, _ = context(args.provider, setup=args.arguments[:1] == ["board"])
         return run(adapter, args.arguments)
     if args.command == "setup":
         from ..project_config import effective_path, load
@@ -514,7 +517,8 @@ def dispatch(args):
     task_writes = {"update", "tier", "relation", "comment", "check", "state", "normalized", "claim", "move"}
     needs_binding = args.command in task_writes or args.command in {"ready", "next", "create", "delete-project"}
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ
-    adapter, binding, root = context(args.provider, needs_binding and not sync, args.adoption)
+    adapter, binding, root = context(args.provider, needs_binding and not sync, args.adoption,
+                                     setup=args.command == "projects")
     if sync and not binding:
         raise SyncScopeError("Plan sync requires a repository binding", "conflict")
     if sync and "AGENT_BOX_SYNC_SCOPE" in os.environ:

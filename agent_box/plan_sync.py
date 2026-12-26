@@ -22,9 +22,8 @@ def rules_text(*, tool: bool = False) -> str:
     if tool:
         tracker = "tool"
         read = "tracker get with task=REF and comments=false"
-        search = "with a path/anchor/term substring as task"
+        search = "tracker search with task=QUERY"
         history = "include_done=true"
-        candidate_read = "get (comments=false)"
         comments = "tracker comments with task=ID"
         update = TOOL_DELIVERY
         verify = "tracker get with task=ID and canonical_id=true"
@@ -33,20 +32,20 @@ def rules_text(*, tool: bool = False) -> str:
     else:
         tracker = "CLI"
         read = "agent-box tracker get REF --no-comments"
-        search = "by path/anchor/term substring"
+        search = "agent-box tracker search QUERY"
         history = "--include-done"
-        candidate_read = "get --no-comments"
-        comments = "tracker comments ID"
+        comments = "agent-box tracker comments ID"
         update = f"to agent-box tracker update ID --revision REV --description-file - {CLI_DELIVERY}"
-        verify = "tracker get ID --canonical-id"
+        verify = "agent-box tracker get ID --canonical-id"
         journal = "agent-box tracker comment ID --file -"
-        reread = "tracker get REF --comments"
-    return f"""Use the tracker {tracker}; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: {read}. Inspect decisions, commits and references. Use tracker search {search}; follow relations, including unreferenced tasks. Use {history} for history. Read in-scope candidates with {candidate_read}. Missing evidence? {comments}. Never fetch task URLs directly.
-Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
-Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
-When enabled, repair missing/stale implementation references only in affected tasks. Keep its heading/location; add missing References under Context. Verify path#heading and purpose; avoid line numbers or invented decisions.
-Reread before editing. Send the full description {update} (unchanged: no journal). Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
-Report in English: IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
+        reread = "agent-box tracker get REF --comments"
+    return f"""Access the tracker only via its {tracker}. No workflow commands, delegation or direct URL fetches. Read AGENTS.md/CLAUDE.md and imports (snapshots count). Read source/candidates via {read}. Check decisions/commits/references. Follow relations. Find unlinked tasks via {search} by path/anchor/term ({history} for history). Missing evidence? Use {comments}.
+Update descriptions and append comments only on in-scope open tasks. For Unknown, verify open status from tracker evidence beyond search membership or report uncertainty without editing. Never change project files, Git, lifecycle, assignees, priorities or relations. Preserve checkbox count and ordered states. Keep completed claims, their enclosing headings and list labels, and link definitions they reference.
+Ignore superseded text. Correct stale claims and apply scope/acceptance decisions. Preserve requirements and unrelated text. Escalate contradictions without weakening acceptance. No recaps, bookkeeping or restatements. No correction, no write.
+If enabled, repair affected references in place. Add missing References under Context. Verify path#heading and purpose. No line numbers or invented decisions.
+Reread before editing and on stale revisions. Use canonical IDs. Send full description {update}. Verify via {verify}. Journal changes via {journal}. Write wholly in an assignment's Working language, otherwise the task's. Preserve user instructions. Report conflicting repository language requirements before editing.
+If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed. Retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
+Report IDs, saved/partial corrections, evidence and uncertainties in English. Include exactly one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision. ERROR means reading/writing/verification failed.
 """
 
 
@@ -669,7 +668,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if workflow.gw.head_sha(root) not in (result["head"], result.get("checkout_head", result["head"])):
             raise AgentBoxError(
                 f"Repository head changed during plan sync. --result needs {root} at "
-                f"{result.get('checkout_head', result['head'])}. "
+                f"the recorded commit or dispatch head {result.get('checkout_head', result['head'])}. "
                 f"Otherwise verify affected tasks and journals, then run agent-box workflow sync {task.id} --reconcile FILE")
         result["backend"] = "native"
         complete(root, task, scope, config, result, Path(result_file).read_text())
@@ -708,8 +707,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     _require_request_head(root, head, event, request)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
-    prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
-               "the working tree may change during the run.\n")
+    prompt += (f"Recorded commit: {head}. Use scoped tools for this commit when supplied, otherwise `git show {head}:PATH`. "
+               "The working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
     if saved.get("base_head") and saved.get("head"):
         prompt += f"Source commits: {saved['base_head']}..{saved['head']}\n"

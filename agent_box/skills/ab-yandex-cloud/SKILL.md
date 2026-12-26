@@ -5,28 +5,26 @@ description: Use the Yandex Cloud CLI (yc) from agent-box with the forwarded pro
 
 # ab-yandex-cloud
 
-## Know whose cloud it is
+## Cloud and folder
 
-- `yc config profile list` shows the forwarded profiles. Pass `--profile NAME` in every command instead of `yc config profile activate`: other sessions of the project share the active profile.
-- Before the first change, run `yc iam whoami --profile NAME` and read the cloud and folder with `yc config get cloud-id --profile NAME` and `yc config get folder-id --profile NAME`. Do not run `yc config list`: it can print the token. State the folder in your report.
-- A forwarded profile carries the whole account's rights. Read freely; create, change or delete only what the user asked for. Say what costs money before creating it.
-- On an authentication error, ask the user to sign in on the host and launch agent-box again. `yc config set` and logins made in a box are lost at the next launch. Never print IAM tokens or keys.
+- `yc config profile list` shows forwarded profiles. Pass `--profile NAME` always, never `profile activate` (sessions share the active one).
+- Before the first change run `yc iam whoami --profile NAME`, `yc config get cloud-id --profile NAME` and `yc config get folder-id --profile NAME`; report the folder. Never `yc config list`: it can print the token.
+- Treat forwarded profiles and cached refresh tokens as account access. Change only what was requested. Explain costs before creating resources.
+- On auth errors ask the user to sign in on the host and relaunch (`yc config set` and logins are overwritten at launch). Never print tokens or keys.
 
-## Run commands well
+## Commands
 
-- Commands work in one folder. An empty list often means the wrong one: pass `--folder-id ID`, and list folders with `yc resource-manager folder list`.
-- Use `--format json`, optionally with `--query` in jq syntax. Tables omit fields.
-- Add `--no-browser` when no one can finish a login.
+- An empty list often means the wrong folder: pass `--folder-id ID` (`yc resource-manager folder list --profile NAME`).
+- Use `--format json` (`--query` is jq); tables omit fields. Add `--no-browser` when nobody can log in.
 - `list` stops at `--limit`, 1000 by default.
-- Changes wait for the operation to finish. With `--async`, follow it with `yc operation wait ID`.
-- Pass resource IDs, not names, to anything that deletes or changes.
-- Check unfamiliar options with `yc GROUP COMMAND --help` rather than guessing. Service names differ from AWS and Google Cloud.
+- Changes wait; with `--async` follow with `yc operation wait ID --profile NAME`.
+- Delete and change by ID, not name. Check `yc GROUP COMMAND --help`; service names differ from AWS and Google.
 
 ## Registry and Object Storage
 
-- Podman, if installed, needs no Docker helper: `yc iam create-token --profile NAME | podman login --username iam --password-stdin cr.yandex`. The token lasts up to 12 hours. In a box with forwarded registry logins the login file is read-only; add `--authfile /tmp/auth.json` to `login` and later commands.
-- Object Storage also speaks S3 through the AWS CLI, a separate tool group: `aws s3 --endpoint-url https://storage.yandexcloud.net`, with a static access key of a service account rather than an IAM token.
+- `yc iam create-token --profile NAME | podman login --username iam --password-stdin cr.yandex` (up to 12 hours). With forwarded read-only logins add `--authfile /tmp/auth.json` to login and later commands.
+- Object Storage is S3: `aws s3 --endpoint-url https://storage.yandexcloud.net` (AWS tool group) with a service account static key, not an IAM token.
 
 ## Managed Kubernetes
 
-Kubeconfigs in a box are read-only when forwarded, so write a separate file: `yc managed-kubernetes cluster get-credentials CLUSTER --external --kubeconfig /tmp/NAME --profile NAME`. Use `--internal` only from inside that cloud network. Then follow `ab-kubernetes`, if installed.
+Forwarded kubeconfigs are read-only. Write a separate file with `yc managed-kubernetes cluster get-credentials CLUSTER --external --kubeconfig /tmp/NAME --profile NAME` (`--internal` only inside that network), then follow `ab-kubernetes` if installed.

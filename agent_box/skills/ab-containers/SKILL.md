@@ -5,32 +5,28 @@ description: Build, run, inspect and copy container images with Podman and Skope
 
 # ab-containers
 
-Podman and Skopeo are separate tool groups. Check `command -v podman skopeo` first; if the one you need is missing, ask the user to enable it in `agent-box config` and rebuild the image.
+Podman and Skopeo are separate tool groups: check `command -v podman skopeo`. In a box ask the user to enable missing groups in `agent-box config`, stop the box and relaunch. In a host session ask them to install the tool on the host.
 
-## Know which Podman you are using
+## Which Podman
 
-- In a workspace box Podman is nested and rootless, with its own storage and no daemon. There is no Docker, no Docker socket and no systemd. Use `podman` where instructions say `docker`; do not install Docker.
-- Its images, containers and volumes disappear with the box unless `box.podman.persistent_data` is on. Keep anything worth saving in the project.
-- In a host session `podman` is the user's own. Touch only containers, images and volumes you created. Never run `podman system prune`, `podman system reset` or `rm -a` there.
+- In a box: nested, rootless, no daemon, Docker, socket or systemd. Use `podman` for `docker`; do not install Docker. Keep outputs in the project. To retain images and volumes across boxes, enable `box.podman.persistent_data` for both.
+- In a host session it is the user's own: touch only what you created; never `system prune`, `system reset` or `rm -a`.
 
-## Limits inside a box
+## Box limits
 
-- `--memory` and `--cpus` are accepted but not enforced, so a test that depends on a limit proves nothing. Quadlet, systemd units and privileged workloads are unsupported.
-- `-p 8080:8080` publishes to the box, not to the user's machine. For the user's browser the box must publish that port too, which needs a relaunch with `agent-box --publish 8080:8080`. An inner `127.0.0.1:` binding cannot be published further. A box with host networking needs only the inner publication.
-- Containers reach each other by name only on a network you created: `podman network create NET`, then `--network NET`. To reach a port published in the box from another container, use `--network host`.
-- Kubernetes in Podman does not work here. Use the project cluster and `ab-kubernetes`, if installed.
+- Do not rely on `--memory` or `--cpus` for limit tests. No Quadlet, systemd units or privileged workloads, and no Kubernetes in Podman (use the project cluster, `ab-kubernetes`).
+- [Publish both layers](https://github.com/rus364/agent-box/blob/main/docs/nested-podman.md#network-and-storage-boundaries) with inner `-p 0.0.0.0:18080:8080` and outer `agent-box --publish 8080:18080` on relaunch. Outer publication cannot reach inner `127.0.0.1`. A box on host networking needs only inner publication.
+- Containers resolve each other by name only on a shared network (`podman network create NET`, then `--network NET`). Reach a box-published port from another container with `--network host`.
 
-## Build and run well
+## Build and run
 
-- Write full image names: `docker.io/library/alpine:3.23`. A short name can prompt or resolve to another registry.
-- Tag local images `localhost/NAME:TAG`.
-- Name test containers and use `--rm`. Remove what you started, including networks and volumes.
-- Wait for the service, not for time: poll its port or use `podman wait --condition=healthy NAME`.
-- If a container exits at once, read `podman logs NAME` and `podman inspect --format '{{.State.ExitCode}} {{.State.Error}}' NAME`.
-- Pass secrets with `podman build --secret id=NAME,src=FILE` or `--env NAME`, never with `ARG`, `ENV` or `--env NAME=VALUE`.
-- A file written to a bind mount as root in the container belongs to your user. With another `USER`, add `--userns=keep-id`.
+- Use full image names (`docker.io/library/alpine:3.23`) and tag local ones `localhost/NAME:TAG`.
+- Name test containers, use `--rm`, remove your networks and volumes.
+- Wait for the service (poll the port or `podman wait --condition=healthy NAME`); on early exit read `podman logs NAME` and `podman inspect --format '{{.State.ExitCode}} {{.State.Error}}' NAME`.
+- Secrets: `podman build --secret id=NAME,src=FILE` for builds or `podman run --env=NAME` at runtime. Never put secrets in `ARG`, `ENV` or `--env=NAME=VALUE`.
+- Root's files on a bind mount are yours; with another `USER` add `--userns=keep-id`.
 
-## Look at images without pulling them
+## Images without pulling
 
 ```bash
 skopeo inspect docker://docker.io/library/alpine:3.23            # digest, labels, architecture
@@ -39,8 +35,8 @@ skopeo list-tags docker://REGISTRY/NAME
 skopeo copy --all docker://SOURCE docker://TARGET                # keeps every architecture
 ```
 
-`skopeo copy` without `--all` copies only your architecture. `skopeo delete` and pushing to a shared registry change things for others; do them only when asked.
+Without `--all`, copy takes only your architecture. Run `skopeo delete` or push to shared registries only when asked.
 
-## Registry logins
+## Logins
 
-Logins the owner forwarded are read-only files in the box, so `podman login` fails. Ask the user to renew the login on the host and launch agent-box again. For a login of your own, use `--authfile /tmp/auth.json` in every command. Never print the auth file.
+Forwarded logins are read-only. To refresh them, ask the user to renew on the host and relaunch. For your own login pass `--authfile /tmp/auth.json` everywhere. Never print the auth file.
