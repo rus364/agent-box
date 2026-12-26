@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest import mock
 
-from agent_box import usage
+from agent_box import usage, usage_process
 from agent_box.errors import AgentBoxError
 
 
@@ -68,7 +68,7 @@ class UsageFormattingTests(unittest.TestCase):
                   mock.patch.object(mcode_account, "profile_directory", return_value=root),
                   mock.patch.object(mcode_account, "login", return_value=mcode_account.Login(
                       "fixture-account", "en", "mcode-fixture")),
-                  mock.patch.object(usage.subprocess, "run", side_effect=child) as run,
+                  mock.patch.object(usage_process, "run", side_effect=child) as run,
                   mock.patch.object(usage, "http_json", side_effect=fetch) as request):
                 snapshot = usage.usage_snapshot(provider, no_cache=True, allow_refresh=False)
                 self.assertEqual(snapshot["source"], "live", snapshot)

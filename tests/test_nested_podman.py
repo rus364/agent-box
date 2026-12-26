@@ -29,6 +29,17 @@ def profile():
     }
 
 
+class HostSettingsTests(unittest.TestCase):
+    def test_one_launch_asks_podman_for_its_host_settings_once(self):
+        """The image check, network backend and box arguments each need them, and each query takes seconds."""
+        nested_podman.host_info.cache_clear()
+        self.addCleanup(nested_podman.host_info.cache_clear)
+        reply = mock.Mock(returncode=0, stdout=json.dumps({"host": {"security": {"rootless": True}}}))
+        with mock.patch.object(nested_podman.subprocess, "run", return_value=reply) as run:
+            self.assertEqual(nested_podman.host_info(), nested_podman.host_info())
+        run.assert_called_once()
+
+
 class NestedIdTests(unittest.TestCase):
     def test_split_ranges_never_delegate_outer_root_or_the_workspace_user(self):
         """Full image UIDs still fit without granting the helpers outer root."""

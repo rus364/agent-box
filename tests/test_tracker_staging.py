@@ -56,6 +56,7 @@ class StagingTests(unittest.TestCase):
                 return cli.dispatch(cli.parser().parse_args(['adopt', 'boards', '--receipt', str(self.receipt), *flags]))
 
         observed = boards()
+        self.assertEqual(self.client.reads.count('/projects'), 1)
         self.assertEqual({row['project'] for row in observed}, set(cloned['projects'].values()))
         plan = boards('--project', target, '--mapping', str(mapping_path))
         plan_path.write_text(json.dumps(plan))
@@ -116,7 +117,19 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
 
     def test_native_tree_clone_preserves_source_and_repairs_only_staging_edges_and_assignments(self):
-        report = self.clone()
+        """Inspect each source once before duplication and again to verify the new copies."""
+        scans = []
+        paginate = self.client.paginate
+
+        def pages(path, params=None):
+            if path == '/tasks':
+                scans.append((self.client.duplicates, params['filter']))
+            return paginate(path, params)
+
+        with patch.object(self.client, 'paginate', pages):
+            report = self.clone()
+        for source in ('1', '2'):
+            self.assertEqual([count for count, query in scans if query == 'project_id in ' + source], [0, 2])
         self.assertEqual(self.client.duplicates, 2)
         self.assertFalse((self.root / BINDING_FILE).exists())
         for ident, original in self.source.items():
@@ -131,6 +144,16 @@ class StagingTests(unittest.TestCase):
         self.assertTrue(all(body['duplicate_shares'] for path, body in self.client.writes if path.endswith('/duplicate')))
         self.assertEqual(adoption.start(self.root, '1', self.receipt, apply=True)['project'], str(root_copy))
         self.assertEqual(self.client.duplicates, 2)
+
+    def test_a_separate_apply_rechecks_the_source_after_preview(self):
+        """An archived project must be refused before the first duplicate, even on the same adapter."""
+        adapter = self.make()
+        args = ('1', 'Staging', {'projects': {}}, lambda _: None)
+        adapter.clone_project_tree(*args)
+        self.client.projects[0]['is_archived'] = True
+        with self.assertRaisesRegex(TrackerError, 'unarchived'):
+            adapter.clone_project_tree(*args, apply=True)
+        self.assertFalse(self.client.writes)
 
     def test_a_lost_duplicate_response_is_never_retried_automatically(self):
         self.client.lose_response = True
@@ -159,6 +182,15 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(self.client.duplicates, 2)
         self.assertTrue(adoption.cutover(self.root, self.receipt)['ok'])
 
+    def test_cutover_audits_tasks_even_in_unmapped_staging_projects(self):
+        """Copy checks cannot stand in for an audit of a larger tree."""
+        copied = self.clone()
+        outside = next(p for p in self.client.projects if p['id'] == 9)
+        outside['parent_project_id'] = int(copied['project'])
+        preview = adoption.cutover(self.root, self.receipt)
+        self.assertFalse(preview['ok'])
+        self.assertIn('7', {task['id'] for task in preview['audit']['tasks']})
+
     def staging_relation(self, base, kind, other, remove=False):
         context = adoption.staging_context(self.receipt, self.root)
         args = ['--adoption', str(self.receipt), 'relation', str(base), kind, str(other)]
@@ -175,7 +207,10 @@ class StagingTests(unittest.TestCase):
     def test_intentional_inverse_relation_removal_can_cut_over_without_touching_source(self):
         """An evidenced correction must not be mistaken for an incomplete native copy."""
         first, second = self.cloned_endpoints()
+        self.client.reads.clear()
         self.staging_relation(second, 'blocked-by', first, True)
+        reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+        self.assertEqual(reads, [f"/tasks/{second}", f"/tasks/{first}", f"/tasks/{second}"])
         self.assertEqual(json.loads(self.receipt.read_text())['clone']['relation_removals'],
                          [[str(first), 'blocks', str(second)]])
         preview = adoption.cutover(self.root, self.receipt)
@@ -321,12 +356,22 @@ class StagingTests(unittest.TestCase):
         self.client.tasks[3] = self.client.tasks.pop(7)
         self.client.tasks[3]['id'] = 3
         self.client.tasks[5]['related_tasks']['blocked'] = [{'id': 3}]
-        report = self.clone()
+        post = self.client.post
+
+        def write(path, body):
+            if path.endswith('/relations') and body['other_task_id'] == 3:
+                self.client.reads.clear()
+            return post(path, body)
+
+        with patch.object(self.client, 'post', side_effect=write):
+            report = self.clone()
         row, = report['external_relations']
         self.assertEqual((row['task'], row['other'], row['kind'], row['status']),
                          ('5', '3', 'blocked', 'preserved'))
         self.assertFalse(any(path.startswith('/tasks/3/') for path, _ in self.client.writes))
         self.assertIn({'id': int(row['staging'])}, self.client.tasks[3]['related_tasks']['blocking'])
+        # The expanded confirmation already shows whether the external blocker was copied.
+        self.assertEqual(sum(path.split('?')[0] == f"/tasks/{row['staging']}" for path in self.client.reads), 1)
 
     def test_existing_unsafe_relations_keep_their_policy_and_type_specific_explanation(self):
         """Presence proves an edge exists, never that its external impact was approved."""
@@ -567,11 +612,17 @@ class StagingTests(unittest.TestCase):
         state = self.workflow_state()
         from agent_box.workflow_state import repository_key
         expected = state / 'adoptions' / repository_key(self.root) / '1.json'
+        with patch.object(self.client, 'get', wraps=self.client.get) as get:
+            adoption.start(self.root, '1')
+        self.assertEqual([call.args[0] for call in get.call_args_list].count('/projects/1'), 1)
+        self.assertEqual(self.client.reads.count('/projects'), 1)
         report = cli.dispatch(cli.parser().parse_args(['adopt', 'clone', '--project', '1', '--apply']))
         self.assertEqual(report['receipt'], str(expected))
         self.assertTrue(expected.is_file())
         self.assertEqual(adoption.start(self.root, '1')['receipt'], str(expected))
+        self.client.reads.clear()
         self.assertTrue(cli.dispatch(cli.parser().parse_args(['adopt', 'cutover']))['ok'])
+        self.assertEqual(self.client.reads.count('/projects'), 1)
 
     def test_several_receipts_need_an_explicit_choice(self):
         """Guessing between two operations could cut over the wrong staging tree."""
@@ -731,7 +782,11 @@ class StagingTests(unittest.TestCase):
         self.assertEqual((clone['removed'], clone['projects']['2']), (['2'], child_copy))
         with self.assertRaisesRegex(TrackerError, 'do not rerun clone'):
             self.clone()
-        preview = adoption.cutover(self.root, self.receipt)
+        with patch.object(self.client, 'paginate', wraps=self.client.paginate) as pages:
+            preview = adoption.cutover(self.root, self.receipt)
+        # The copy check already read the only remaining staging project in full.
+        queries = [call.args[1]['filter'] for call in pages.call_args_list if call.args[0] == '/tasks']
+        self.assertEqual(queries.count(f'project_id in {root_copy}'), 1)
         self.assertEqual((preview['errors'], preview['clone']['incomplete'], preview['clone']['removed']),
                          ([], [], ['2']))
         self.assertTrue(adoption.cutover(self.root, self.receipt, True)['complete'])

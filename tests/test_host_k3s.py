@@ -1708,14 +1708,21 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
             require.assert_not_called()
 
     def test_remote_config_and_rootful_podman_are_refused(self):
-        """Environment variables alone do not describe the selected Podman service."""
-        for host in ({"serviceIsRemote": True, "security": {"rootless": True}},
-                     {"serviceIsRemote": False, "security": {"rootless": False}}):
-            with self.subTest(host=host), mock.patch.dict(os.environ, {}, clear=True), \
-                 mock.patch.object(runtime.host_podman, "problem", return_value=None), \
-                 mock.patch.object(host_k3s.subprocess, "run",
-                                   return_value=subprocess.CompletedProcess([], 0, json.dumps({"host": host}), "")), \
-                 self.assertRaisesRegex(AgentBoxError, "local rootless"):
+        """Environment variables alone do not describe the selected Podman service; a launch
+        learns it from Podman refusing ``unshare`` to a remote client and to a rootful one."""
+        for refusal in ('cannot use command "podman unshare" with the remote podman client',
+                        "please use unshare with rootless"):
+            def podman(*args):
+                if args[0] == "--version":
+                    return subprocess.CompletedProcess(args, 0, "podman version 5.0.0", "")
+                return subprocess.CompletedProcess(args, 125, "", f"Error: {refusal}")
+            with self.subTest(refusal=refusal), mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(runtime.host_podman.os, "geteuid", return_value=1000), \
+                 mock.patch.object(runtime.host_podman.shutil, "which", return_value="/usr/bin/podman"), \
+                 mock.patch.object(runtime.host_podman, "_run", side_effect=podman), \
+                 mock.patch.object(runtime.host_podman, "namespace_policy", return_value=None), \
+                 mock.patch.object(runtime.host_podman, "helper_privileges", return_value=None), \
+                 self.assertRaisesRegex(AgentBoxError, refusal):
                 host_k3s.local_podman()
 
     def test_explicit_stop_can_retry_a_direct_host_agent_after_signal_denial(self):

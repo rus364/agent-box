@@ -8,6 +8,7 @@ from pathlib import Path
 from . import migrations
 from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, TrackerConfig, TrackerConnection, candidate_list
 from .errors import AgentBoxError
+from .external_config import plain_copy
 from .repo_binding import BINDING_FILE, direct_git_environment, launch_root, server_identity
 
 
@@ -76,9 +77,9 @@ def check_fields(value, rule, where, kind, parts=()):
 
 
 def merge(base, overrides):
-    result = copy.deepcopy(base)
+    result = plain_copy(base)
     for key, value in overrides.items():
-        result[key] = merge(result.get(key, {}), value) if isinstance(value, dict) else copy.deepcopy(value)
+        result[key] = merge(result.get(key, {}), value) if isinstance(value, dict) else plain_copy(value)
     return result
 
 

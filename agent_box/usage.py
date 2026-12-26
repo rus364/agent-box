@@ -8,22 +8,23 @@ import math
 import os
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError, FILE_RACE_DELAYS, SharedFileConflict, retried
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
-from . import agy, mcode_account, paths, usage_auth, usage_display
+from . import agy, mcode_account, paths, usage_auth, usage_display, usage_process
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
 from .usage_config import COLORS, GROUP_PREFIX, OUTPUT_MULTIPLE, POOLS, Layout
 from .usage_display import Block, Segment
@@ -270,15 +271,50 @@ def configured_usage_layout():
         return Layout({})
 
 
+def _read_together(reads, *, foreground=0):
+    """Leave Ctrl-C free to unwind Claude's credential locks and exit during other reads."""
+    if len(reads) < 2:
+        return [read() for read in reads]
+    results = [Future() for _ in reads]
+
+    def run(read, result):
+        try:
+            result.set_result(read())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # ThreadPoolExecutor joins even at interpreter shutdown, including stalled HTTP requests.
+    for index, read in enumerate(reads):
+        if index != foreground:
+            Thread(target=run, args=(read, results[index]), daemon=True).start()
+    results[foreground].set_result(reads[foreground]())
+    return [result.result() for result in results]
+
+
+def _read_sources(reads, report, *, concurrently):
+    """Each read's result; their diagnostics follow in display order, not in order of arrival."""
+    messages = [[] for _ in reads]
+
+    calls = [partial(read, found.append if report is not None else None) for read, found in zip(reads, messages)]
+    results = _read_together(calls) if concurrently else [call() for call in calls]
+    for found in messages:
+        for message in found:
+            report(message)
+    return results
+
+
+def usage_snapshots(providers, **options):
+    """Each provider's snapshot in the given order, read at the same time."""
+    providers = tuple(providers)
+    reads = [partial(usage_snapshot, provider, **options) for provider in providers]
+    return _read_together(reads, foreground=providers.index("claude") if "claude" in providers else 0)
+
+
 def collect_usage_blocks(payload=None, *, report=None):
     """Apply one layout to explicit reads and cache-only redraws."""
     layout = configured_usage_layout()
-    values = {}
-    for provider, collect in (
-        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
-    ):
-        if not layout.enabled(provider):
-            continue
+
+    def subscription(provider, collect, report):
         options = {"report": report} if report is not None else {}
         try:
             if payload is None:
@@ -290,21 +326,29 @@ def collect_usage_blocks(payload=None, *, report=None):
             if report is not None:
                 report(f"{provider}: Cannot read subscription usage. Check agent-box usage {provider} --json.")
             text = PLACEHOLDER_USAGE
-        values[provider] = Segment(text, layout.color(provider))
+        return {provider: Segment(text, layout.color(provider))}
 
-    pools = [key for key in POOLS if layout.enabled(key)]
-    if pools:
+    def antigravity(report):
         try:
             observed = _agy_display(payload, allow_refresh=payload is None, report=report)
         except Exception:
             if report is not None:
                 report("agy: Cannot read subscription usage. Check agent-box usage agy --json.")
             observed = {}
-        for key in pools:
-            segment = observed.get(key)
-            values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
+        return {key: Segment(observed[key].text if observed.get(key) else PLACEHOLDER_USAGE,
+                             layout.color(key), POOLS[key]) for key in pools}
 
-    commands = _command_blocks(layout, report=report, redraw=payload is not None)
+    # Claude goes first so its refresh runs on the calling thread.
+    reads = [partial(subscription, provider, collect) for provider, collect in (
+        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
+    ) if layout.enabled(provider)]
+    pools = [key for key in POOLS if layout.enabled(key)]
+    if pools:
+        reads.append(antigravity)
+    reads.append(lambda report: _command_blocks(layout, report=report, redraw=payload is not None))
+    # A redraw only reads caches; an explicit command waits on a separate service for each source.
+    *found, commands = _read_sources(reads, report, concurrently=payload is None)
+    values = {key: segment for group in found for key, segment in group.items()}
     values.update({key: block.members[key] for key, block in commands.items() if not block.rotates})
     blocks = []
     for key in layout.rows():
@@ -356,11 +400,8 @@ def _command_blocks(layout, *, report, redraw):
         return Block(key, {key: segment}), diagnostic
 
     selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
-    if not redraw and len(selected) > 1:
-        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-            results = list(pool.map(named, selected))
-    else:
-        results = [named(key) for key in selected]
+    results = ([named(key) for key in selected] if redraw else
+               _read_together([partial(named, key) for key in selected]))
     if report is not None:
         for _, diagnostic in results:
             if diagnostic:
@@ -534,14 +575,11 @@ def _structured_values(value, colors):
 def run_usage_command(command, *, structured=True):
     """Bound stdout and elapsed time even if a child inherits the shell's pipe."""
     try:
-        process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
-    except (OSError, ValueError):
-        return None
-    with process, selectors.DefaultSelector() as selector:
-        deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
-        output = bytearray()
-        try:
+        with (usage_process.child(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True) as process,
+              selectors.DefaultSelector() as selector):
+            deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
+            output = bytearray()
             selector.register(process.stdout, selectors.EVENT_READ)
             while selector.select(max(0, deadline - time.monotonic())):
                 chunk = os.read(process.stdout.fileno(), CUSTOM_MAX_BYTES + 1 - len(output))
@@ -553,12 +591,8 @@ def run_usage_command(command, *, structured=True):
                     raise ValueError
             else:
                 raise ValueError
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            return None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
     if process.returncode:
         return None
     # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.
@@ -836,21 +870,22 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
             cached_windows = []
             cache.unlink(missing_ok=True)  # Redraws trust this file without asking Antigravity.
 
-        status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
+        check_login = partial(agy.oauth_status_fingerprint, executable, env, run=usage_process.run)
+        status = check_login() if identity is None else None
         if status == agy.UNKNOWN_LOGIN:
             raise AgentBoxError(login_check_failed)
         if identity is None and account != status:
             discard_cached_quota()
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")
-        result = subprocess.run([executable, "usage", "--json"], input="", env=env,
-                                text=True, capture_output=True, timeout=10)
+        result = usage_process.run([executable, "usage", "--json"], input="", env=env,
+                                   text=True, capture_output=True, timeout=10)
         if result.returncode:
             if "sign in" in result.stderr.lower():
                 discard_cached_quota()
                 raise AgentBoxError("Sign in with agy login to check subscription quota")
             raise AgentBoxError("Antigravity usage command failed")
-        after = agy.oauth_status_fingerprint(executable, env) if status is not None else None
+        after = check_login() if status is not None else None
         if after == agy.UNKNOWN_LOGIN:
             raise AgentBoxError(login_check_failed)
         if identity != _usage_read(_agy_file_identity, cache_only) or after != status:
@@ -999,11 +1034,13 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
     if background:
         request["_background"] = True
     try:
-        result = subprocess.run(
+        result = usage_process.run(
             [sys.executable, "-B", "-I", "-S", str(launcher), "_usage_snapshot"],
-            env=environment, input=json.dumps(request), text=True, capture_output=True, check=True,
+            env=environment, input=json.dumps(request), text=True, capture_output=True,
+            start_new_session=True, interrupt=not (cache_only or background),
             timeout=0.6 if cache_only else 22 if background else None,
         )
+        result.check_returncode()
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None

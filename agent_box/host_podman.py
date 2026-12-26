@@ -265,6 +265,10 @@ def require(*, cleanup_only=False) -> None:
         message = problem()
         if message:
             raise AgentBoxError(message)
+        # Its `podman unshare` succeeded, which Podman refuses to a remote client and to a
+        # rootful one, so `podman info` -- a second or more on a large image store -- would
+        # find the engine local and rootless.
+        return
     # containers.conf can select a remote connection without either variable.
     result = _run("info", "--format=json")
     if result.returncode:
