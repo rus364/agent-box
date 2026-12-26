@@ -383,7 +383,7 @@ stops the launch.
 | CLI | Explicit speed for a role |
 | --- | --- |
 | Codex | A native child can run Fast under a standard coordinator or standard under a Fast coordinator. New interactive workflow launches expose `spawn_agent.service_tier`. Managed runs also support speed, including named APIs. |
-| Claude Code | Children inherit the session setting. An explicit speed uses a managed run with `fastMode`, including named APIs. |
+| Claude Code | Children inherit the session setting. An explicit speed uses a managed run with `fastMode`, including named APIs. [Bedrock, Foundry and Claude Platform on AWS](https://code.claude.com/docs/en/fast-mode) use their default speed with a warning for Fast. |
 | Freehand | The private role profile passes a tier for ChatGPT and named OpenAI Chat endpoints. The Anthropic API key route warns and uses its default speed. |
 | MiniMax Code and Antigravity | Both warn and use their default speed. Antigravity's Flash and Pro options select models. |
 

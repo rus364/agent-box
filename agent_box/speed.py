@@ -1,6 +1,11 @@
 """Explicit speed requests; provider access and delivered speed remain external facts."""
 
 SPEEDS = ("inherit", "standard", "fast")
+CLAUDE_TRANSPORTS_WITHOUT_FAST = {
+    "CLAUDE_CODE_USE_BEDROCK": "Bedrock",
+    "CLAUDE_CODE_USE_FOUNDRY": "Foundry",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS": "Claude Platform on AWS",
+}
 
 
 def configuration_error(spec):
@@ -19,8 +24,10 @@ def launch_diagnostics(route):
     cli = {"mcode": "MiniMax Code", "agy": "Antigravity"}.get(provider)
     if provider == "freehand" and route.get("transport") == "anthropic":
         cli = "Freehand Anthropic"
-    if not cli:
-        return {}
+    return default_speed(cli, speed) if cli else {}
+
+
+def default_speed(cli, speed):
     warning = f"{cli} cannot apply the requested speed ({speed}). The same model uses its default speed."
     return {"speed": "inherit", "requested_speed": speed, "warnings": [warning]}
 

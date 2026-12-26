@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_box import agent_profiles, launch_options, provider_runner, routing, runtime, workflow
 from agent_box.config import Config, load_config, model_entry, save_config
@@ -55,16 +55,43 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(loaded.workflow.review.tiers['1'], [])
         self.assertEqual(config.workflow.validate(), [])
 
-    def test_speed_is_only_checked_when_requested_and_unsupported_claude_fast_is_refused(self):
-        """An opt-in speed request must not add requirements to a candidate that does not ask for it."""
-        route = dict(provider='codex', model='gpt-6-astra', effort='high')
-        provider_runner.check_settings(route)
-        route['speed'] = 'fast'
-        provider_runner.check_settings(route)
-        route.update(provider='claude', model='claude-opus-5')
-        with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}), \
-             self.assertRaisesRegex(provider_runner.ProviderFailure, 'BEDROCK'):
-            provider_runner.check_settings(route)
+    def test_claude_transport_without_fast_keeps_the_model_and_records_the_default(self):
+        """The first managed candidate can still answer, including before a native fallback."""
+        def launch(command, **kwargs):
+            self.assertEqual(command[command.index('--model') + 1], 'claude-opus-5')
+            self.assertEqual(command[command.index('--effort') + 1], 'high')
+            self.assertEqual(kwargs['env'][selector], '1')
+            self.assertNotIn('--settings', command)
+            kwargs['stdout'].write(json.dumps({'result': 'Done'}))
+            return Mock(returncode=0, pid=None)
+
+        spec = dict(provider='claude', model='claude-opus-5', effort='high', speed='fast')
+        backup = dict(provider='codex', model='backup', effort='high')
+        for selector, name in [('CLAUDE_CODE_USE_BEDROCK', 'Bedrock'), ('CLAUDE_CODE_USE_FOUNDRY', 'Foundry'),
+                               ('CLAUDE_CODE_USE_ANTHROPIC_AWS', 'Claude Platform on AWS')]:
+            with (self.subTest(selector=selector), tempfile.TemporaryDirectory() as tmp,
+                  patch.dict(os.environ, {selector: '1'}, clear=True),
+                  patch('agent_box.config.effective_config', return_value=Config()),
+                  patch.object(provider_runner.shutil, 'which', return_value='/bin/claude'),
+                  patch.object(provider_runner.subprocess, 'Popen', side_effect=launch) as process):
+                selected, native, skipped = workflow.startable_route(
+                    dict(spec, fallbacks=[backup]), lambda item: {'native': {}} if item == backup else None)
+                self.assertEqual((native, skipped), (None, []))
+                saved = Mock()
+                result = workflow.execute(Config().workflow, selected, 'scout', Path(tmp), 'read', on_completed=saved)
+                process.assert_called_once()
+                saved.assert_called_once_with(result)
+                self.assertEqual(result['route'], dict(spec, speed='inherit', requested_speed='fast'))
+                self.assertRegex(result['diagnostics']['warnings'][0], f'{name}.*fast.*default speed')
+                self.assertEqual(selected['speed'], 'fast')
+                for speed in ('standard', 'inherit'):
+                    cmd = provider_runner.build_command(dict(spec, speed=speed), 'worker', Path(tmp), None)
+                    self.assertEqual('--settings' in cmd, speed == 'standard')
+                    if speed == 'standard':
+                        self.assertIs(json.loads(cmd[cmd.index('--settings') + 1])['fastMode'], False)
+                with (patch.dict(os.environ, {'CLAUDE_CODE_DISABLE_FAST_MODE': '1'}),
+                      self.assertRaisesRegex(provider_runner.ProviderFailure, 'CLAUDE_CODE_DISABLE_FAST_MODE')):
+                    provider_runner.check_settings(spec)
 
     def test_claude_vertex_allows_explicit_fast_in_noninteractive_roles(self):
         """Vertex supports Fast in print mode, so entitlement belongs to the provider."""

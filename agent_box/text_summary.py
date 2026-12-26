@@ -17,6 +17,22 @@ def _outcome_lines(value):
     return [line for line in value.splitlines() if VERDICT_LINE.match(line) or SYNC_LINE.match(line)]
 
 
+def delivery_error(message, *, recovery=None, **results):
+    """Keep launch advisories outside the text budget even when delivery has no result."""
+    error = AgentBoxError(message)
+    for role, result in results.items():
+        if not result:
+            continue
+        for attempt in (*result.get("failures", ()), result):
+            warnings = attempt.get("diagnostics", attempt).get("warnings")
+            # The launch warning precedes any stream or tool diagnostics.
+            if warnings and attempt.get("route", attempt).get("requested_speed"):
+                error.add_report([f"{role}: {warnings[0]}"])
+    if recovery:
+        error.add_report([recovery])
+    return error
+
+
 def refuse_unsummarizable(text, config, *, label, budget=None, protected=(), suggest_cut=False):
     """Refuse text no scout can shorten; None when it already fits, else the summary's inputs.
 
@@ -91,20 +107,28 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
                                           assignment={"pages_only": True,
                                                       "required_reads": text_delivery.required_reads(pages)})
         except AgentBoxError as exc:
-            raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {exc}. {recovery}") from exc
+            reason = exc
+            if isinstance(exc, workflow.ProviderFailures):
+                reason = workflow.ProviderFailures(exc.message, [workflow.diagnostic_path(item) for item in exc.failures])
+            raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {reason}. {recovery}") from exc
     answer = output["report"]
     if not isinstance(answer, str):
-        raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout returned no text. {recovery}")
+        raise delivery_error(f"TEXT_SUMMARY_FAILED: {context}; scout returned no text. {recovery}", summary=output)
     summary = prefix + answer
-    if (not answer.strip() or len(summary.encode("utf-8")) > limit
+    try:
+        size = len(summary.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise delivery_error(f"TEXT_SUMMARY_FAILED: {context}; scout returned invalid UTF-8. {recovery}",
+                             summary=output) from None
+    if (not answer.strip() or size > limit
             or any(line not in answer.splitlines() for line in protected)
             or [line for line in answer.splitlines() if FINDING.match(line)] != findings
             or _outcome_lines(answer) != outcomes):
-        raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout output ({len(summary.encode('utf-8'))} bytes) "
-                            "is empty, too large or loses a required "
-                            f"outcome/finding. Do not retry recursively. {recovery}")
+        raise delivery_error(f"TEXT_SUMMARY_FAILED: {context}; scout output ({size} bytes) "
+                             "is empty, too large or loses a required "
+                             f"outcome/finding. Do not retry recursively. {recovery}", summary=output)
     provenance = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
-                  "bytes": len(summary.encode("utf-8")), "route": output["route"],
+                  "bytes": size, "route": output["route"],
                   "usage": output["diagnostics"].get("usage")}
     if output.get("failures"):
         provenance["failures"] = [workflow.diagnostic_path(item) for item in output["failures"]]

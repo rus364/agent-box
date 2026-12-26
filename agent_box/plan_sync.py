@@ -296,7 +296,7 @@ def prepare_report(root, config, result, *, reconciliation=False):
     """Only explicit completion/reconciliation may pay for a summary; reads reuse it."""
     if native_result(result):
         return
-    from .text_summary import compact
+    from .text_summary import compact, delivery_error
     target = result["reconciliation"] if reconciliation else result
     budget = config.workflow.text_max_bytes
     report = target.get("report", "")
@@ -312,7 +312,8 @@ def prepare_report(root, config, result, *, reconciliation=False):
     if summary:
         summary_outcomes = outcome_lines(text)
         if summary_outcomes != protected:
-            raise AgentBoxError("TEXT_SUMMARY_FAILED: plan sync summary changed outcome lines; original retained")
+            raise delivery_error("TEXT_SUMMARY_FAILED: plan sync summary changed outcome lines; original retained",
+                                 summary=summary)
         try:
             original_outcome = outcome(report, reconciliation=reconciliation)
         except AgentBoxError:
@@ -323,7 +324,8 @@ def prepare_report(root, config, result, *, reconciliation=False):
                 if outcome(text, reconciliation=reconciliation) != original_outcome:
                     raise AgentBoxError("outcome differs")
             except AgentBoxError as exc:
-                raise AgentBoxError(f"TEXT_SUMMARY_FAILED: plan sync summary changed its outcome; original retained: {exc}") from None
+                raise delivery_error(f"TEXT_SUMMARY_FAILED: plan sync summary changed its outcome; original retained: {exc}",
+                                     summary=summary) from None
         target["report_delivery"] = {"text": text, "summary": summary}
 
 
@@ -547,7 +549,8 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
             prepare_report(root, config, result, reconciliation=reconciliation)
         except (AgentBoxError, OSError) as exc:
             if result["status"] != "REQUIRED" or reconciliation:
-                raise
+                from .text_summary import delivery_error
+                raise delivery_error(str(exc), sync=result) from exc
             result["report_delivery_error"] = str(exc)
     # A failed delivery must retain the directory identities for the next reconciliation.
     succeeded = result["status"] in ("UPDATED", "UNCHANGED")
@@ -908,7 +911,10 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                 _save_required(root, task, scope, result)
             else:
                 finish_delivery(root, task, scope, config, result)
-            raise workflow.NoSyncProvider(exc.message, result.get("failures", []), details=exc.details) from None
+            details = exc.details
+            if error := result.get("report_delivery_error"):
+                details = {**(details or {}), "report_delivery_error": error}
+            raise workflow.NoSyncProvider(exc.message, result.get("failures", []), details=details) from None
         reason = exc.message if isinstance(exc, workflow.ProviderFailures) else str(exc)
         result.update(status="ERROR", reason=reason)
         # Even a rejected outcome can contain evidence of writes to reconcile.

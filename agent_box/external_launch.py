@@ -26,7 +26,7 @@ _AUTH_NAMES = {
     'MCODE_AUTH_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
     'OPENAI_PROJECT_ID', 'CODEX_API_KEY', API_ENV,
     'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_ANTHROPIC_AWS',
     'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_EFFORT_LEVEL',
     'CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL_FORCE', 'CLAUDECODE',
 }
@@ -169,7 +169,7 @@ def check_external_speed(config, route, *, environment=None):
         env = builtin_environment(os.environ) if environment is None else environment
         _, overrides = model_environment(spec.claude, route['model'], env, managed=True)
         # Named launches clear ambient cloud selectors before applying the model's settings.
-        check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
+        return check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
 
 
 def codex_service_tiers(metadata):
@@ -554,6 +554,10 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         i = before.index('--settings')
         settings = {**json.loads(before[i + 1]), **settings}
         del before[i:i + 2]
+    if managed and settings.get('fastMode'):
+        from .provider_runner import check_claude_fast
+        if check_claude_fast(env):
+            settings.pop('fastMode')
     path = directory / 'claude-settings.json'
     atomic_write_json(path, settings, 0o600)
     return [command[0], *before, '--settings', str(path),

@@ -406,6 +406,9 @@ These are local fixtures; token savings need matched reviewer runs.
   `fastMode` into the single `--settings` object. For named APIs, preflight
   checks Fast after clearing ambient cloud selectors and applying connection
   and model overrides. Check the launch environment again before execution.
+  A transport without Fast support (Bedrock, Foundry or Claude Platform
+  on AWS) takes the default-speed path with a warning. An explicit
+  `CLAUDE_CODE_DISABLE_FAST_MODE` setting still prevents a Fast launch.
 - Freehand reads `service_tier` for OpenAI Responses. Chat needs
   `provider: openai-chat` and `request_extra.service_tier` in the private profile.
   Freehand's Anthropic adapter, MiniMax Code 0.9.2 and Antigravity 1.6.4

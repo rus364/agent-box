@@ -1957,6 +1957,21 @@ sys.exit(fixture["exit_code"])
                 patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
             yield launches
 
+    def test_claude_transport_without_fast_keeps_the_sync_writer_and_receipt(self):
+        """The requested speed stays on the candidate while the receipt records the managed default."""
+        base = Path(self.directory.name) / "sync"
+        with (self.claude_sync_fixture(base, [("tracker", dict(action="get", task="1"))], "Sync: UNCHANGED") as launches,
+              patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"})):
+            writer = self.config.workflow.sync.models[0]
+            writer["speed"] = "fast"
+            result = self.run_workflow("sync", "1")
+        command, = launches
+        self.assertNotIn("--settings", command)
+        self.assertEqual(writer["speed"], "fast")
+        self.assertEqual((result["route"]["speed"], result["route"]["requested_speed"]), ("inherit", "fast"))
+        self.assertRegex(result["warnings"][0], "Bedrock.*fast.*default speed")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+
     def test_managed_claude_fixture_delivers_long_text_on_stdin(self):
         """Managed sync preserves a long description and journal entry byte for byte."""
         header = "# Example\r\n\r\n> $(exit 1) \x60date\x60 EOF & < > ' \"\r\n"

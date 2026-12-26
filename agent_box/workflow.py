@@ -955,6 +955,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             report = output["report"]["text"]
             raw = report.encode("utf-8")
             if len(raw) > config.workflow.text_max_bytes:
+                from .text_summary import compact, delivery_error
+                summary = None
                 try:
                     cached = record.get("report_delivery", {}).get("text", report)
                     needs_delivery = len(cached.encode("utf-8")) > config.workflow.text_max_bytes
@@ -964,7 +966,6 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     if needs_delivery:
                         report_pages = text_delivery.full_report_pages(raw, config, protected=True)
                     if can_reconcile and not report_pages:
-                        from .text_summary import compact
                         from .provider_runner import FINDING, VERDICT_LINE, coverage_lines
                         orig_coverage = coverage_lines(report)
                         protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
@@ -982,8 +983,9 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     if not report_pages:
                         text_delivery.check_size(len(report.encode("utf-8")), config.workflow, "reviewer report (original saved)")
                 except (AgentBoxError, OSError, ValueError) as exc:
-                    raise AgentBoxError(f"{exc}\nRound {record['round']} saved at {path}. "
-                                        f"Run {reconcile_command(task, record['round'])}") from exc
+                    recovery = f"Round {record['round']} saved at {path}. Run {reconcile_command(task, record['round'])}"
+                    raise delivery_error(str(exc), recovery=recovery, reviewer=output, summary=summary,
+                                         assignment_summary=descriptor.get("assignment_summary")) from exc
 
         current_task = task
 
@@ -2438,7 +2440,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved, get
             if not isinstance(route, dict) or route.get("mode") != "delegate":
                 continue
             _, configured = config.workflow.models_for(
-                role_name, config.workflow.effective_tier(task.tier) if role_name == "worker" else None,
+                role_name, config.workflow.effective_tier(task.tier),
                 authors if role_name == "reviewer" else (),
             )
             existing_skipped = list(route.get("skipped_candidates", ()))
@@ -4735,13 +4737,12 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
         provider = spec.get("provider")
         reason = fix = None
         try:
-            check_settings(spec)
-            check_external_speed(config, spec)
+            advisory = check_settings(spec) or check_external_speed(config, spec)
             if provider == "freehand" and spec.get("api_provider") and spec.get("speed", "inherit") != "inherit":
                 api = config.agents.external_apis.get(spec["api_provider"])
                 if api and api.enabled:
                     spec = dict(spec, transport=freehand.external_route(api).provider)
-            if warnings is not None and (speed := launch_diagnostics(spec)):
+            if warnings is not None and (speed := advisory or launch_diagnostics(spec)):
                 warnings.append(f"Workflow candidate {label}: {speed['warnings'][0]}")
         except AgentBoxError as exc:
             reason = str(exc)
@@ -5136,7 +5137,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
     known = fixed if args.managed or writes else native_fixed
     from . import text_delivery
     text_delivery.check_size(len(known.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
-    from .text_summary import compact, refuse_unsummarizable
+    from .text_summary import compact, delivery_error, refuse_unsummarizable
     # A brief no summary can shorten must not spend a balance turn.
     try:
         refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
@@ -5232,19 +5233,20 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         report = output["report"]
         raw = report.encode("utf-8")
         response_path = archive_delegate_reply(root, raw)
+        report_summary = None
         try:
             artifact = text_delivery.full_report_pages(raw, config)
-            if artifact:
-                report_summary = None
-            else:
+            if not artifact:
                 report, report_summary = compact(report, config, root, label=f"{args.role} report")
                 size = len(report.encode("utf-8"))
                 text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
                 artifact = (text_delivery.publish(report, config)
                             if args.output == "reference" and size > text_delivery.reader_bytes() else None)
         except (AgentBoxError, OSError) as exc:
-            raise AgentBoxError(f"{exc}\nDo not rerun the {args.role}. Read the archived answer with "
-                                f"less -- {shlex.quote(response_path)}") from exc
+            recovery = (f"Do not rerun the {args.role}. Read the archived answer with "
+                        f"less -- {shlex.quote(response_path)}")
+            raise delivery_error(str(exc), recovery=recovery, delegate=output, summary=report_summary,
+                                 assignment_summary=brief_summary) from exc
     diagnostics = output["diagnostics"]
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],

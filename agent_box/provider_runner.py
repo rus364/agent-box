@@ -1333,8 +1333,8 @@ def save_failure(metadata, directory=None, *, checkout_key=""):
     return save_private("provider-failures", ".json", write, checkout_key=checkout_key)
 
 
-def check_settings(route):
-    """Reject known unsupported requests before preparation or launch."""
+def check_settings(route, *, environment=None):
+    """Reject invalid settings and return any built-in Claude speed advisory."""
     from .config import AGENT_PROVIDERS
     from .external_config import API_EFFORTS, valid_model
     if route.get("provider") not in AGENT_PROVIDERS:
@@ -1368,18 +1368,23 @@ def check_settings(route):
         raise ProviderFailure(error, "unsupported", stage="preflight")
     if route["provider"] == "claude" and speed == "fast" and not route.get("api_provider"):
         from .external_launch import builtin_environment
-        check_claude_fast(builtin_environment(os.environ))
-
-
-def named_claude_fast(route):
-    return bool(route.get("api_provider") and route["provider"] == "claude" and route.get("speed") == "fast")
+        return check_claude_fast(builtin_environment(os.environ) if environment is None else environment)
+    return {}
 
 
 def check_claude_fast(environment):
-    blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_FOUNDRY",
-                                "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
-    if blocked:
-        raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported", stage="preflight")
+    from .speed import CLAUDE_TRANSPORTS_WITHOUT_FAST, default_speed
+
+    def enabled(name):
+        return environment.get(name) not in (None, "", "0", "false")
+
+    if enabled("CLAUDE_CODE_DISABLE_FAST_MODE"):
+        raise ProviderFailure("Claude fast is unsupported with CLAUDE_CODE_DISABLE_FAST_MODE",
+                              "unsupported", stage="preflight")
+    for selector, transport in CLAUDE_TRANSPORTS_WITHOUT_FAST.items():
+        if enabled(selector):
+            return default_speed(f"Claude Code ({transport})", "fast")
+    return {}
 
 
 def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
@@ -1416,8 +1421,8 @@ def preflight(route):
     """Check local launch facts without guessing live model or account availability."""
     from .external_launch import builtin_environment
     from .repo_binding import command_root
-    check_settings(route)
     env = builtin_environment(os.environ)
+    check_settings(route, environment=env)
     if route.get("api_provider"):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
@@ -1468,15 +1473,15 @@ def preflight(route):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
 
 
-def build_command(route, role, root, result_path, read_paths=()):
-    check_settings(route)
+def build_command(route, role, root, result_path, read_paths=(), *, environment=None):
+    advisory = check_settings(route, environment=environment)
     from .routing import SCOPED_PROVIDERS
     if route["provider"] in SCOPED_PROVIDERS:
         raise ProviderFailure(f"{route['provider']} requires a private role profile", "unsupported")
     from . import role_tools
     scoped = role_tools.uses_scope(route, role)
     readonly = role != "worker" or scoped
-    speed = route.get("speed", "inherit")
+    speed = advisory.get("speed", route.get("speed", "inherit"))
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
                    "--disable", "multi_agent", "--disable", "goals",
@@ -2167,7 +2172,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if private_profile:
                 check_settings(route)
             else:
-                command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
+                command = build_command(route, role, Path(root), None if json_reply else result, read_paths, environment=env)
                 # Scoped roles switch cwd. Anchor relative search entries here
                 # for helpers and keep a mise shim's invocation name intact.
                 env["PATH"] = coordinator_path(env)
@@ -2256,8 +2261,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names,
                                        speed=route.get("speed", "inherit"))
-                if named_claude_fast(route):
-                    check_claude_fast(env)
+            if route["provider"] == "claude" and route.get("speed") == "fast":
+                speed = check_claude_fast(env)
+                metadata.update(speed)
+                if diagnostics is not None:
+                    diagnostics.update(speed)
             if not private_profile:
                 env = managed_environment(env)
             if not (freehand or (antigravity and scoped)):
