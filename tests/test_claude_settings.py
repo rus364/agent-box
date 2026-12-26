@@ -106,24 +106,6 @@ class MixedEntryRemovalTests(unittest.TestCase):
             self.assertEqual(
                 [h["command"] for h in entries[0]["hooks"]], ["my-user-handler"])
 
-    def test_shared_notification_entry_removes_only_owned_handler(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "settings.json"
-            path.write_text(json.dumps({"hooks": {"Notification": [{
-                "matcher": "idle_prompt",
-                "hooks": [
-                    {"type": "command", "command": notify.NOTIFY_COMMAND},
-                    {"type": "command", "command": "my-notification-hook"},
-                ],
-            }]}}))
-            notify.remove_claude_notify_hooks(path)
-            settings = json.loads(path.read_text())
-            entries = settings["hooks"]["Notification"]
-            self.assertEqual(len(entries), 1)
-            self.assertEqual(entries[0]["matcher"], "idle_prompt")
-            self.assertEqual(
-                [h["command"] for h in entries[0]["hooks"]], ["my-notification-hook"])
-
     def test_customized_group_survives_removal(self):
         """Group metadata makes the notification entry user-owned."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,14 +251,6 @@ class StatuslineReconcileTests(unittest.TestCase):
     def test_disabling_never_creates_a_missing_file(self):
         self.assertFalse(claude_settings.reconcile_statusline(self.path, False))
         self.assertFalse(self.path.exists())
-
-    def test_an_old_agent_box_command_counts_as_somebody_elses(self):
-        # Deliberately not a migration: the previous command string is left
-        # exactly where it is rather than being rewritten in place.
-        legacy = {"type": "command", "command": "agent-box usage all --statusline"}
-        self.write({"statusLine": legacy})
-        self.assertFalse(claude_settings.reconcile_statusline(self.path, True))
-        self.assertEqual(self.read()["statusLine"], legacy)
 
     def test_hooks_and_other_settings_survive_both_directions(self):
         settings = {

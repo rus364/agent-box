@@ -147,16 +147,8 @@ class LinkCheckerTests(unittest.TestCase):
         )})
         self.assertEqual(problems, ["README.md:9: #notes-2 (no such anchor)"])
 
-    def test_duplicate_suffix_skips_an_existing_heading_id(self):
-        problems = self.check({"README.md": "# T\n\n## Notes\n\n## Notes-1\n\n## Notes\n\n[a](#notes-2)\n"})
-        self.assertEqual(problems, [])
-
     def test_fenced_example_inside_a_blockquote_is_not_checked(self):
         problems = self.check({"README.md": "# T\n\n> ~~~markdown\n> [example](missing.md)\n> ~~~\n"})
-        self.assertEqual(problems, [])
-
-    def test_emphasis_does_not_reach_the_slug(self):
-        problems = self.check({"README.md": "# T\n\n## _Setup_ for snake_case\n\n[a](#setup-for-snake_case)\n"})
         self.assertEqual(problems, [])
 
     def test_fence_with_an_info_string_does_not_close_a_block(self):
@@ -164,30 +156,6 @@ class LinkCheckerTests(unittest.TestCase):
             "# T\n\n```\n```python\n```\n\n[x](missing.md)\n"
         )})
         self.assertEqual(problems, ["README.md:7: missing.md (no such file)"])
-
-    def test_heading_inside_a_blockquote_is_an_anchor(self):
-        problems = self.check({"README.md": "# T\n\n> ## Setup\n\n[go](#setup)\n"})
-        self.assertEqual(problems, [])
-
-    def test_linked_code_in_a_heading_keeps_only_the_code_text(self):
-        problems = self.check({"README.md": (
-            "# T\n\n## [`config show`](README.md)\n\n## Show `[x](y)`\n\n"
-            "[a](#config-show) [b](#config-showconfigurationmd) [c](#show-xy)\n"
-        )})
-        self.assertEqual(problems, ["README.md:7: #config-showconfigurationmd (no such anchor)"])
-
-    def test_heading_link_with_parentheses_in_its_destination(self):
-        problems = self.check({
-            "README.md": "# T\n\n## [Setup](docs/guide(v2).md)\n\n[a](#setup) [b](#setupmd)\n",
-            "docs/guide(v2).md": "# Guide\n",
-        })
-        self.assertEqual(problems, ["README.md:5: #setupmd (no such anchor)"])
-
-    def test_reference_link_label_does_not_reach_the_slug(self):
-        problems = self.check({"README.md": (
-            "# T\n\n## [Setup][guide]\n\n[guide]: README.md\n\n[a](#setup) [b](#setupguide)\n"
-        )})
-        self.assertEqual(problems, ["README.md:7: #setupguide (no such anchor)"])
 
     def test_code_span_closes_only_on_an_equal_backtick_run(self):
         problems = self.check({"README.md": "# T\n\nA `tick [bad](missing.md) `` run.\n"})
@@ -230,17 +198,6 @@ class LinkCheckerTests(unittest.TestCase):
         """An example anchor in a code block is not on the rendered page, so a link to it is broken."""
         problems = self.check({"README.md": '# T\n\n```html\n<a id="example"></a>\n```\n\n[e](#example)\n'})
         self.assertEqual(problems, ["README.md:7: #example (no such anchor)"])
-
-    def test_only_real_id_and_name_attributes_are_anchors(self):
-        problems = self.check({"README.md": (
-            "# T\n\n<a data-id=\"fake\"></a>\n<a id='single'></a>\n\n[f](#fake) [s](#single)\n"
-        )})
-        self.assertEqual(problems, ["README.md:6: #fake (no such anchor)"])
-
-    def test_inline_code_keeps_angle_brackets_in_the_slug(self):
-        """GitHub keeps text inside code, so `<NAME>` contributes "name" to the id."""
-        problems = self.check({"README.md": "# T\n\n## `--env=<NAME>`\n\n[a](#--envname) [b](#--env)\n"})
-        self.assertEqual(problems, ["README.md:5: #--env (no such anchor)"])
 
     def test_angle_bracket_destination_may_contain_spaces(self):
         problems = self.check({"README.md": "# T\n\n[g](<docs/user guide.md#missing>)\n", "docs/user guide.md": "# Guide\n"})

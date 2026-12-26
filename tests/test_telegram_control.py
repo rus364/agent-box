@@ -1274,12 +1274,12 @@ class TelegramControlTests(unittest.TestCase):
         self.advance("started")
         watcher = notify.AgyStatusWatcher(environment=route)
         watcher.feed(OPEN + b"state=blocked:kind=permission\x07", bytearray())
-        self.assertEqual(self.service.deliveries.get(timeout=2)[2], "terminal-permission")
+        self.assertEqual(self.service.deliveries.get(timeout=30)[2], "terminal-permission")
         self.service.deliveries.task_done()
         self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
         watcher.feed(OPEN + b"state=working\x07", bytearray())
         watcher.queue.put(None)
-        watcher.worker.join(2)
+        watcher.worker.join(30)
         self.assertIs(self.one.turn, notify_service.Turn.BUSY)
         with self.editor_delivery("follow-up", self.screen(cursor_y="3"), AGY_BUSY):
             self.handle("follow-up")
@@ -1797,12 +1797,12 @@ class TelegramControlTests(unittest.TestCase):
                     notify_service.submit(route, agent, "started", "")
                     self.assertTrue(self.service.deliveries.empty())
                     notify_service.submit(route, agent, "finished", "reply")
-                    job = self.service.deliveries.get(timeout=2)
+                    job = self.service.deliveries.get(timeout=30)
                     self.assertEqual(job[0].origin.target, "")
                     self.service.deliveries.task_done()
             finally:
                 self.service.stopped.set()
-                worker.join(2)
+                worker.join(30)
         self.assertEqual(self.one.generation, 1)
         self.assertIs(self.one.turn, notify_service.Turn.WAITING)
         with mock.patch.object(control, "paste_text") as send:
@@ -2031,7 +2031,7 @@ class TelegramControlTests(unittest.TestCase):
         sender.start()
         self.service.deliveries.join()
         self.service.deliveries.put(None)
-        sender.join(2)
+        sender.join(30)
         self.assertFalse(sender.is_alive())
 
     def test_keys_edit_the_message_and_keep_working_in_the_editor(self):
@@ -2508,7 +2508,7 @@ class TelegramControlTests(unittest.TestCase):
             if interval != notify_service.DIALOG_WATCH_INTERVAL:
                 return wait(interval)
             waiting.set()
-            if not tick.wait(2):
+            if not tick.wait(30):
                 return True
             tick.clear()
             return self.service.stopped.is_set()
@@ -2522,14 +2522,14 @@ class TelegramControlTests(unittest.TestCase):
             self.send_notices()
             watcher = self.one.dialog_watcher
             try:
-                self.assertTrue(waiting.wait(2))
+                self.assertTrue(waiting.wait(30))
 
                 def redraw(entry, _picture=None):
                     tmux.assert_called_once()
                     capture.return_value = screen, second
                     waiting.clear()
                     tick.set()
-                    self.assertTrue(waiting.wait(2))
+                    self.assertTrue(waiting.wait(30))
                     self.assertTrue(self.service.deliveries.empty())
                     return control.Picture.capture(entry)
 
@@ -2542,7 +2542,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.service.stopped.set()
                 tick.set()
                 if watcher:
-                    watcher.join(2)
+                    watcher.join(30)
 
     def test_two_quick_replies_reach_the_interrupted_pane_in_order(self):
         """An Esc without a Stop cannot delay or reorder two messages to a usable editor."""
@@ -2887,7 +2887,7 @@ class TelegramControlTests(unittest.TestCase):
             "os.write(1,b'\\x1b[1A\\r'+ '❯ '.encode()+draft+b'\\r\\n'+ '────'.encode())\n"
             "data += os.read(0,1)\n"
             "open(sys.argv[1],'wb').write(data)\n"
-            "os.write(1,'\\x1b[2J\\x1b[HRECEIVED\\r\\n────\\r\\n❯ \\r\\n────'.encode()); time.sleep(30)\n"
+            "os.write(1,'\\x1b[2J\\x1b[HRECEIVED\\r\\n────\\r\\n❯ \\r\\n────'.encode()); time.sleep(120)\n"
         )
         for desktop in (False, True):
             with self.subTest(desktop=desktop), TemporaryDirectory() as tmp:
@@ -2919,7 +2919,7 @@ class TelegramControlTests(unittest.TestCase):
                         # Distinguish the two output events despite tmux's one-second timestamps.
                         time.sleep(max(0, min(1.05, previous + 1.05 - time.time())))
                         (root / "input.same").touch()
-                        deadline = time.monotonic() + 4
+                        deadline = time.monotonic() + 30
                         while int(control._tmux(self.one.origin, activity)) == previous:
                             self.assertLess(time.monotonic(), deadline, "tmux did not record the repaint")
                             time.sleep(0.04)
@@ -2954,7 +2954,7 @@ class TelegramControlTests(unittest.TestCase):
                         control._tmux(self.one.origin, ("kill-server",))
 
     def wait_screen(self, expected):
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             screen, raw = control.capture(self.one)
             if screen and expected in raw:

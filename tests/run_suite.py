@@ -2,8 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import importlib
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,9 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
+# Small enough that no module's part sets the wall time, large enough that
+# starting an interpreter stays cheap beside the tests it runs.
+PART_TESTS = 25
 
 
 def isolated_environment(directory):
@@ -91,6 +96,29 @@ def hide_own_task_worktree():
     workflow_state._in_worktree_directory = lambda path: detect(path) and not Path(path).resolve().is_relative_to(ROOT)
 
 
+def part_loader(index, count, plan):
+    """A loader that keeps every count-th discovered test, starting at index.
+
+    The child discovers the whole module itself, so inheritance, load_tests and
+    class fixtures behave as in one process; a stride spreads a slow class over
+    the parts.
+    """
+    import unittest
+
+    def cases(suite):
+        for item in suite:
+            yield from cases(item) if isinstance(item, unittest.TestSuite) else (item,)
+
+    class PartLoader(unittest.TestLoader):
+        def discover(self, *args, **kwargs):
+            found = list(cases(super().discover(*args, **kwargs)))
+            part = found[index::count]
+            plan.update(total=len(found), planned=len(part))
+            return self.suiteClass(part)
+
+    return PartLoader()
+
+
 def run_child(arguments):
     import json
     import unittest
@@ -99,13 +127,23 @@ def run_child(arguments):
     isolate_fixed_paths()
     hide_own_task_worktree()
     report = None
+    plan = {}
+    loader = unittest.defaultTestLoader
     if arguments[:1] == ["--result"]:
         report, arguments = Path(arguments[1]), arguments[2:]
-    program = unittest.main(module=None, argv=[sys.argv[0], *arguments], exit=report is None)
+    if arguments[:1] == ["--part"]:
+        loader = part_loader(int(arguments[1]), int(arguments[2]), plan)
+        arguments = arguments[3:]
+    program = unittest.main(module=None, argv=[sys.argv[0], *arguments], testLoader=loader,
+                            exit=report is None)
     # Counts travel outside stdout, where a test's own output could imitate a summary.
     result = program.result
-    report.write_text(json.dumps({"run": result.testsRun, "errors": len(result.errors),
-                                  "failures": len(result.failures) + len(result.unexpectedSuccesses)}))
+    report.write_text(json.dumps({
+        **plan, "run": result.testsRun, "errors": len(result.errors),
+        "failures": len(result.failures) + len(result.unexpectedSuccesses),
+        # A skipped setUpClass or setUpModule reports one entry instead of running its tests.
+        "fixture_skipped": any(not isinstance(test, unittest.TestCase) for test, _ in result.skipped),
+    }))
     sys.exit(not result.wasSuccessful())
 
 
@@ -136,10 +174,26 @@ def child_process(arguments, *, report=False):
                 raise
 
 
-def run_module(name, stopped):
+def module_parts(modules):
+    """One (module, index, count) per child, the largest module's parts first.
+
+    The number of test definitions only decides how many parts a module gets:
+    each child discovers the real tests, so an inexact count costs balance, not
+    coverage.
+    """
+    parts = []
+    for path in sorted(modules, key=lambda path: path.stat().st_size, reverse=True):
+        definitions = len(re.findall(r"^\s*(?:async )?def test", path.read_text(errors="replace"), re.M))
+        count = max(1, math.ceil(definitions / PART_TESTS))
+        parts.extend((path.name, index, count) for index in range(count))
+    return parts
+
+
+def run_part(name, index, count, stopped):
     if stopped.is_set():
         return
-    with child_process(["discover", "-s", "tests", "-p", name], report=True) as (process, report):
+    arguments = ["--part", str(index), str(count), "discover", "-s", "tests", "-p", name]
+    with child_process(arguments, report=True) as (process, report):
         # Only the main thread receives Ctrl-C. Bound the wait so workers can
         # stop their children before the executor joins them.
         while not stopped.is_set():
@@ -160,44 +214,59 @@ def read_report(path):
         return None
 
 
-def module_counts(returncode, report):
-    """A child without its result file crashed or exited early, so it counts as an error."""
+def part_counts(returncode, report):
+    """Tests run, failures, errors and why a part that reported none is still an error."""
     if not isinstance(report, dict):
-        return 0, 0, 1
+        # A child without its result file crashed or exited early.
+        return 0, 0, 1, ""
     count, failures, errors = (report.get(key, 0) for key in ("run", "failures", "errors"))
-    if returncode and not (failures or errors):
-        errors = 1
-    return count, failures, errors
+    reason = ""
+    if not (failures or errors):
+        if count != report.get("planned") and not report.get("fixture_skipped"):
+            reason = f"ran {count} of {report.get('planned')} planned tests\n"
+        if returncode or reason:
+            errors = 1
+    return count, failures, errors, reason
 
 
 def run_modules(jobs):
     start = time.monotonic()
-    modules = sorted((ROOT / "tests").glob("test_*.py"), key=lambda path: path.stat().st_size, reverse=True)
     total = failures = errors = 0
-    failed = []
+    failed = set()
+    discovered = {}
     stopped = threading.Event()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         try:
-            pending = {pool.submit(run_module, path.name, stopped): path.name for path in modules}
+            pending = {pool.submit(run_part, *part, stopped): part
+                       for part in module_parts((ROOT / "tests").glob("test_*.py"))}
             for future in as_completed(pending):
-                name = pending.pop(future)
+                name, index, count = pending.pop(future)
                 try:
                     returncode, output, report = future.result()
                 except OSError as exc:
                     # A child that cannot start is one module's error, not the end of the summary.
                     returncode, output, report = None, f"cannot start the module's child: {exc}\n", None
-                count, module_failures, module_errors = module_counts(returncode, report)
-                total += count
-                failures += module_failures
-                errors += module_errors
-                if module_failures or module_errors:
-                    failed.append(name)
-                    print(f"--- {name} (exit {returncode}) ---\n{output}", flush=True)
+                ran, part_failures, part_errors, reason = part_counts(returncode, report)
+                total += ran
+                failures += part_failures
+                errors += part_errors
+                if isinstance(report, dict):
+                    discovered.setdefault(name, set()).add(report.get("total"))
+                if part_failures or part_errors:
+                    failed.add(name)
+                    part = f" part {index + 1}/{count}" if count > 1 else ""
+                    print(f"--- {name}{part} (exit {returncode}) ---\n{output}{reason}", flush=True)
         except KeyboardInterrupt:
             return 130
         finally:
             stopped.set()
 
+    # Parts that disagree on what the module holds may have left tests unrun.
+    for name, found in sorted(discovered.items()):
+        if len(found) > 1:
+            errors += 1
+            failed.add(name)
+            print(f"--- {name} ---\nits parts discovered different test counts: {sorted(found)}")
     if failed:
         print("Failed modules:", ", ".join(sorted(failed)))
     print(f"Ran {total} tests in {time.monotonic() - start:.3f}s\n")

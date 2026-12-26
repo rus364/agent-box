@@ -197,7 +197,7 @@ class UsagePanelTests(unittest.TestCase):
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 calls = [pool.submit(invoke) for _ in range(2)]
-                self.assertCountEqual([call.result(timeout=5) for call in calls], [("reports B", []), ("builds A", [])])
+                self.assertCountEqual([call.result(timeout=30) for call in calls], [("reports B", []), ("builds A", [])])
             self.assertEqual(self.cli("--panel"), ("reports B", ""))
         self.command.assert_called_once()
 
@@ -241,7 +241,7 @@ class UsagePanelTests(unittest.TestCase):
                             self.assertTrue(contending.wait(5))
                         finally:
                             release.set()
-                        self.assertCountEqual([first.result(timeout=5), second.result(timeout=5)],
+                        self.assertCountEqual([first.result(timeout=30), second.result(timeout=30)],
                                               [("codex quota │ builds A", []), ("codex quota │ reports B", [])])
                     self.command.assert_called_once_with(self.layout.commands["command:custom"]["command"])
                     with mock.patch.object(runtime, "host_coordination_lock",

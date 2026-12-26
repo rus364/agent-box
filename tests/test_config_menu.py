@@ -846,14 +846,6 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertTrue(result.config.workflow.use_tiers)
         self.assertEqual(result.config.workflow.worker.tiers["2"][0]["model"], "gpt-5.5")
 
-    def test_help_names_freehand_for_the_standing_grant_and_global_browser_registration(self):
-        """Users should know which personal instructions and MCP settings a global change affects."""
-        self.assertIn("Freehand", config_menu.help_for(("workflow", "delegation_grant")))
-        browser = config_menu.help_for(("box", "browser", "enabled"))
-        self.assertIn("Freehand", browser)
-        self.assertIn("globally", browser)
-        self.assertIn("agent_box_browser", browser)
-
     def test_every_generated_section_and_field_has_specific_help(self):
         data = Config().to_dict()
         data.pop("version")

@@ -126,6 +126,63 @@ os.kill(os.getpid(), signal.SIGKILL)
         self.assertIn("test_early.py", output)
         self.assertIn("FAILED (failures=0, errors=1)", output)
 
+    def test_a_split_module_runs_each_test_once_in_separate_children(self):
+        """Parts that shared a child or skipped a test would hide failures behind a passing total."""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = f'''import os
+import unittest
+from pathlib import Path
+
+class Base(unittest.TestCase):
+    def note(self):
+        with open(Path({tmp!r}) / str(os.getpid()), "a") as log:
+            print(self.id().split(".", 1)[1], file=log)
+    def test_a(self): self.note()
+    def test_b(self): self.note()
+
+class Inherited(Base):
+    def test_c(self): self.note()
+
+class SkippedClass(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest("unavailable here")
+    def test_d(self): self.note()
+'''
+            with patch.object(run_suite, "PART_TESTS", 2):
+                status, output = self.run_modules({"test_split.py": source})
+            logs = [path.read_text().split() for path in Path(tmp).iterdir()]
+        self.assertEqual(status, 0, output)
+        self.assertRegex(output, r"^Ran 5 tests in ")
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(sorted(sum(logs, [])), ["Base.test_a", "Base.test_b", "Inherited.test_a",
+                                                 "Inherited.test_b", "Inherited.test_c"])
+
+    def test_tests_that_did_not_run_fail_the_suite(self):
+        """A passing summary must not cover tests that a part planned but never ran."""
+        stopping = '''import unittest
+class Stopping(unittest.TestCase):
+    def test_a(self): self._outcome.result.stop()
+    def test_b(self): pass
+'''
+        unstable = '''from pathlib import Path
+import unittest
+class Unstable(unittest.TestCase):
+    def test_a(self): pass
+    try:
+        (Path(__file__).parents[1] / "discovered").touch(exist_ok=False)
+    except FileExistsError:
+        def test_b(self): pass
+'''
+        status, output = self.run_modules({"test_stopping.py": stopping})
+        self.assertEqual(status, 1, output)
+        self.assertIn("ran 1 of 2 planned tests", output)
+        with patch.object(run_suite, "PART_TESTS", 1):
+            status, output = self.run_modules({"test_unstable.py": unstable})
+        self.assertEqual(status, 1, output)
+        self.assertIn("discovered different test counts", output)
+        self.assertIn("Failed modules: test_unstable.py", output)
+
     def test_one_job_still_isolates_each_module(self):
         """Serial runs must expose the same clean integration paths as parallel runs."""
         source = '''import os
