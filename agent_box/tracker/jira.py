@@ -404,6 +404,9 @@ class JiraAdapter:
         if not outward or task_id == other:
             raise TrackerError("Invalid relation")
         task, target = self.writable(task_id), self.writable(other)
+        task_id, other = task.id, target.id
+        if task_id == other:
+            raise TrackerError("Invalid relation")
         if kind in {"blocks", "blocked-by"} and not remove:
             origin, dependency = (other, task_id) if kind == "blocks" else (task_id, other)
             endpoints = {task_id: task, other: target}

@@ -292,7 +292,8 @@ class MaintenanceTests(unittest.TestCase):
         self.client.tasks[7]["description"] = "- [ ] erste Prüfung\n"
         self.client.revisions["/tasks/7"] = "rev-1"
         for command in (("check", "7", "1", "--revision", "rev-1"), ("normalized", "7"),
-                        ("tier", "7", "2"), ("claim", "7")):
+                        ("tier", "7", "2"), ("claim", "7"),
+                        ("relation", "7", "related", "5"), ("relation", "5", "related", "7")):
             with self.subTest(command=command[0]):
                 with self.assertRaisesRegex(TrackerError, "outside the repository binding"):
                     self.run_cli(*command)

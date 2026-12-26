@@ -155,6 +155,8 @@ def usage_command(args: list[str]) -> None:
               "       agent-box usage --panel\n"
               "Bare usage and --panel each advance their own rotation. Use all to see every value.")
         return
+    from .usage_process import stop_with_command
+    stop_with_command()
     if "--panel" in args:
         if args != ["--panel"]:
             die("usage --panel takes no provider or other options")
@@ -173,8 +175,6 @@ def usage_command(args: list[str]) -> None:
         die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, agy, or all")
     if set(rest) - {"--no-cache", "--json"}:
         die("usage accepts --no-cache and --json, or --panel on its own")
-    from .usage_process import stop_with_command
-    stop_with_command()
     if rest:
         import json
         providers = usage_module.PROVIDERS if provider == "all" else (provider,)

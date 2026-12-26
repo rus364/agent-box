@@ -667,9 +667,9 @@ class VikunjaAdapter:
         return confirmed_comment(result)
 
     def relate(self, task_id, kind, other, remove=False):
-        other = str(int(other))
+        task_id, other = self.task_key(task_id), self.task_key(other)
         peer = self.writable(other, expanded=True)
-        raw = peer if str(int(task_id)) == other else self.writable(task_id, expanded=True)
+        raw = peer if task_id == other else self.writable(task_id, expanded=True)
         endpoints = {str(raw["id"]): raw, other: peer}
 
         def get(ident):

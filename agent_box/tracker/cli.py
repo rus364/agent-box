@@ -605,6 +605,9 @@ def dispatch(args):
         return adapter.comments(args.task)
     if args.command == "normalized" and bool(args.task) == args.done:
         raise TrackerError("Mark the tasks you name, or pass --done for every completed task in scope")
+    if args.command == "relation" and not args.adoption and args.kind != "duplicate":
+        # The adapter reads both tasks fresh and refuses one outside the binding before it writes.
+        return adapter.relate(args.task, args.kind, args.other, args.remove)
     if args.command == "normalized" and args.done:
         if binding is None:
             raise TrackerError("Marking a whole project needs a repository binding; run ab-setup")

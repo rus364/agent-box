@@ -317,6 +317,8 @@ class RelationWriteTests(unittest.TestCase):
             check.assert_called_once()
 
     def test_every_kind_is_added_and_removed_natively(self):
+        from agent_box.tracker import cli
+
         cases = [("parent", lambda: self.tracker.get("1").parent == "2"),
                  ("child", lambda: "2" in self.tracker.get("1").children),
                  ("blocks", lambda: "1" in self.tracker.get("2").blockers),
@@ -325,7 +327,8 @@ class RelationWriteTests(unittest.TestCase):
         for kind, present in cases:
             with self.subTest(kind=kind):
                 self.client.operations.clear()
-                self.tracker.relate("1", kind, "2")
+                with patch.object(cli, "context", return_value=(self.tracker, self.tracker.binding, "/repo")):
+                    cli.dispatch(cli.parser().parse_args(["relation", "1", kind, "2"]))
                 # Preflight sees both issues. Only an outgoing block needs the other side again.
                 reads = [args["number"] for name, args in self.client.operations if name == "Issue"]
                 self.assertEqual(reads, [1, 2, 1, 2] if kind == "blocks" else [1, 2, 1])

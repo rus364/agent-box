@@ -106,12 +106,13 @@ os.environ.setdefault("USAGE_TEST_PID", str(os.getpid()))
 cli.main()
 """)
         record = executable.with_suffix(".pid")
-        for extra, stop in (({}, signal.SIGINT), ({BASELINE_ENV: str(baseline)}, signal.SIGINT),
-                            ({BASELINE_ENV: str(baseline)}, signal.SIGTERM)):
-            with self.subTest(environment=extra, signal=stop):
+        named = {BASELINE_ENV: str(baseline)}
+        for args, extra, stop in ((["all", "--json"], {}, signal.SIGINT), (["all", "--json"], named, signal.SIGINT),
+                                  (["all", "--json"], named, signal.SIGTERM), (["--panel"], named, signal.SIGTERM)):
+            with self.subTest(args=args, environment=extra, signal=stop):
                 record.unlink(missing_ok=True)
                 try:
-                    result = subprocess.run([sys.executable, launcher, "usage", "all", "--json"], cwd=self.root,
+                    result = subprocess.run([sys.executable, launcher, "usage", *args], cwd=self.root,
                                             env=env | extra | {"USAGE_TEST_SIGNAL": str(int(stop))},
                                             capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 128 + stop, result.stderr)
