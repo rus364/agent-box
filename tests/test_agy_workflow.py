@@ -466,14 +466,16 @@ class AntigravityManagedTests(unittest.TestCase):
         diagnostics = {}
         with patch("agent_box.config.effective_config", return_value=config):
             provider_runner.preflight(route)
-            self.assertEqual(provider_runner.run(route, "scout", self.repo, "named", timeout=10,
+            self.assertEqual(provider_runner.run(dict(route, speed="fast"), "scout", self.repo, "named", timeout=10,
                                                  diagnostics=diagnostics), "final <redacted credential>")
+            self.assertRegex(diagnostics["warnings"][0], "Antigravity.*fast.*default speed")
             for action, category in (("wrong-alias", "invalid-report"), ("child", "denied")):
                 with self.subTest(action=action, role="scout"):
                     scout_diag = {}
-                    self.assertEqual(provider_runner.run(route, "scout", self.repo, action, timeout=10,
+                    self.assertEqual(provider_runner.run(dict(route, speed="standard"), "scout", self.repo, action, timeout=10,
                                                          diagnostics=scout_diag), "final <redacted credential>")
-                    self.assertIn(f"category={category}", scout_diag["warnings"][0])
+                    self.assertRegex(scout_diag["warnings"][0], "Antigravity.*standard.*default speed")
+                    self.assertIn(f"category={category}", scout_diag["warnings"][1])
                 with self.subTest(action=action, role="reviewer"), self.assertRaises(provider_runner.ProviderFailure) as failure:
                     provider_runner.run(
                         dict(route, assignment={"required_reads": {"pages": [], "changes": False}}),

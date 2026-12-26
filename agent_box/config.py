@@ -1309,7 +1309,7 @@ class WorkflowConfig:
                         errors.append(f"{path}: invalid MiniMax model or variant")
                 elif reason := mcode.model_error(spec["model"], spec.get("effort")):
                     errors.append(f"{path}: {reason}")
-            error = configuration_error(provider, spec)
+            error = configuration_error(spec)
             if error:
                 errors.append(f"{path}: {error}")
         return errors

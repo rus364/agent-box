@@ -10,6 +10,7 @@ from unittest.mock import patch, Mock
 from agent_box import agent_profiles, agy, external_launch, provider_runner, routing, workflow, workflow_state
 from agent_box.config import BalanceConfig
 from agent_box.errors import AgentBoxError
+from agent_box.external_config import parse_connections
 from test_external_config import agy_config, external_config
 import workflow_fixtures
 
@@ -232,10 +233,154 @@ class ExternalRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _, env = external_launch.prepare(['codex'], 'deepseek', 'codex', external_config(), tmp,
                                               {'CLAUDE_CODE_USE_BEDROCK': '1'})
-            with patch.dict(os.environ, env, clear=True), \
-                 self.assertRaisesRegex(provider_runner.ProviderFailure, 'CLAUDE_CODE_USE_BEDROCK'):
-                provider_runner.check_settings({'provider': 'claude', 'model': 'claude-opus-5',
-                                                'effort': 'high', 'speed': 'fast'})
+            with patch.dict(os.environ, env, clear=True):
+                route = dict(provider='claude', model='claude-opus-5', effort='high', speed='fast')
+                command = provider_runner.build_command(route, 'scout', Path(tmp), None)
+                self.assertNotIn('--settings', command)
+                self.assertIn('Bedrock', provider_runner.check_settings(route)['warnings'][0])
+
+    def test_named_claude_fast_uses_the_effective_transport_in_inspection_and_execution(self):
+        """A named launch clears ambient selectors in both the process and Claude settings."""
+        config = external_config()
+        config.workflow.enabled = True
+        route = dict(candidate('claude'), speed='fast')
+        config.workflow.scout.models = [route]
+        endpoint = config.agents.external_apis['deepseek'].claude
+        selector = 'CLAUDE_CODE_USE_ANTHROPIC_AWS'
+
+        def launch(command, **kwargs):
+            settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())
+            self.assertIs(settings['fastMode'], True)
+            self.assertEqual(settings['env'][selector], '')
+            self.assertEqual(kwargs['env'][selector], '')
+            self.assertEqual(settings['env']['ANTHROPIC_BASE_URL'], endpoint.url)
+            self.assertEqual(settings['env']['ANTHROPIC_MODEL'], route['model'])
+            self.assertEqual(settings['env']['CLAUDE_CODE_EFFORT_LEVEL'], 'high')
+            kwargs['stdout'].write(json.dumps({'result': 'Done'}))
+            return Mock(returncode=0, pid=None)
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {selector: '1'}, clear=True),
+              patch('agent_box.config.effective_config', return_value=config),
+              patch.object(provider_runner.subprocess, 'Popen', side_effect=launch)):
+            self.assertEqual(workflow.candidate_warnings(config), [])
+            result = workflow.execute(config.workflow, dict(route, fallbacks=[]), 'scout', Path(tmp), 'read')
+            self.assertEqual(result['route']['speed'], 'fast')
+            self.assertNotIn('private-api-key', json.dumps(result))
+
+    def test_named_claude_connection_and_model_cannot_restore_a_cloud_selector(self):
+        """Only the launcher can select the transport for a named API."""
+        settings = {'claude': {'env': {'CLAUDE_CODE_USE_ANTHROPIC_AWS': '1'}}}
+        for api in (settings, {'models': {'external-small': settings}}):
+            with self.subTest(scope=next(iter(api))), self.assertRaisesRegex(AgentBoxError, 'launcher-owned variable'):
+                parse_connections({'deepseek': api})
+
+    def test_named_fast_warnings_use_only_the_supplied_connection_and_selected_model(self):
+        """Inspection has no connection key and must resolve Fast overrides without a CLI probe."""
+        config = external_config()
+        config.workflow.enabled = True
+        api = config.agents.external_apis["deepseek"]
+        api.api_key = ""
+        config.workflow.scout.models = [dict(candidate(cli), speed=speed)
+                                        for cli in ("claude", "codex") for speed in ("inherit", "standard", "fast")]
+        flag = "CLAUDE_CODE_DISABLE_FAST_MODE"
+        api.codex.models["external-large"]["metadata"]["service_tiers"] = ["priority"]
+        with (patch.dict(os.environ, {flag: "1", "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_FOUNDRY": "1"}),
+              patch.object(external_launch.freehand, "keyed_connection") as key,
+              patch.object(workflow, "preflight") as probe, patch("agent_box.config.effective_config") as load):
+            for connection, model, blocked in (({}, {}, True), ({flag: "0"}, {}, False),
+                                               ({flag: "0"}, {flag: "1"}, True), ({flag: "1"}, {flag: "0"}, False)):
+                api.claude.env = connection
+                api.claude.models["external-small"]["env"] = model
+                issues = workflow.candidate_preflight_issues(config)
+                if blocked:
+                    issue, = issues
+                    self.assertIn("claude@deepseek:external-small:high speed=fast", issue["candidate"])
+                    self.assertIn("Claude fast is unsupported with " + flag, issue["reason"])
+                else:
+                    self.assertEqual(issues, [])
+            api.codex.models["external-small"]["metadata"]["service_tiers"] = ["priority"]
+            issue, = workflow.candidate_preflight_issues(config)
+            self.assertIn("codex@deepseek:external-small:high speed=fast", issue["candidate"])
+            self.assertIn("Codex service_tiers metadata must be a list of objects", issue["reason"])
+            key.assert_not_called()
+            probe.assert_not_called()
+            load.assert_not_called()
+
+    def test_named_claude_fast_rechecks_the_prepared_environment_before_launch(self):
+        """A successful preflight cannot authorize Fast if the launch environment now disables it."""
+        route = dict(candidate('claude'), speed='fast')
+        with (tempfile.TemporaryDirectory() as tmp, patch('agent_box.config.effective_config', return_value=external_config()),
+              patch.object(provider_runner, 'WORKFLOW_STATE', Path(tmp) / 'state'),
+              patch.object(provider_runner.shutil, 'which', return_value='/bin/claude'),
+              patch.dict(os.environ, {'CLAUDE_CODE_USE_VERTEX': '1'})):
+            provider_runner.preflight(route)
+            with (patch.dict(os.environ, {'CLAUDE_CODE_DISABLE_FAST_MODE': '1'}),
+                  patch.object(provider_runner.subprocess, 'Popen') as process,
+                  self.assertRaisesRegex(provider_runner.ProviderFailure, 'CLAUDE_CODE_DISABLE_FAST_MODE')):
+                provider_runner.run(route, 'worker', Path(tmp), 'work')
+            process.assert_not_called()
+
+    def test_external_speed_reaches_only_the_selected_model_and_keeps_connection_settings(self):
+        """Codex filters unadvertised tiers. Claude must receive a single merged settings file."""
+        config = external_config()
+        with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}):
+            for provider in ('claude', 'codex'):
+                for speed in ('fast', 'standard', 'inherit'):
+                    with self.subTest(provider=provider, speed=speed), tempfile.TemporaryDirectory() as tmp:
+                        route = dict(candidate(provider), speed=speed)
+                        command = provider_runner.build_command(route, 'worker', Path(tmp), None)
+                        command, env = external_launch.prepare(command, 'deepseek', provider, config, tmp,
+                                                               os.environ, model=route['model'], speed=speed)
+                        if provider == 'claude':
+                            self.assertEqual(command.count('--settings'), 1)
+                            settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())
+                            self.assertEqual(settings.get('fastMode'), None if speed == 'inherit' else speed == 'fast')
+                            self.assertEqual(settings['env']['ANTHROPIC_MODEL'], route['model'])
+                            self.assertFalse(env.get('CLAUDE_CODE_USE_BEDROCK'))
+                        else:
+                            entries = json.loads((Path(tmp) / 'models.json').read_text())['models']
+                            for entry in entries:
+                                tiers = [t['id'] for t in entry.get('service_tiers', [])]
+                                self.assertEqual('priority' in tiers, speed == 'fast' and entry['slug'] == route['model'])
+
+    def test_named_codex_fast_preserves_existing_tiers_without_editing_other_models(self):
+        """A private catalog may add priority once and must preserve the endpoint's tier descriptions."""
+        config = external_config()
+        models = config.agents.external_apis["deepseek"].codex.models
+        tiers = [{"id": "flex", "name": "Flexible"}, {"id": "priority", "name": "Custom Fast"}]
+        models["external-small"]["metadata"]["service_tiers"] = tiers
+        models["external-large"]["metadata"]["service_tiers"] = tiers[:1]
+        with tempfile.TemporaryDirectory() as tmp:
+            for selected in models:
+                external_launch.prepare(["codex"], "deepseek", "codex", config, tmp, {},
+                                        model=selected, speed="fast")
+                entries = json.loads((Path(tmp) / "models.json").read_text())["models"]
+                saved = {entry["slug"]: entry["service_tiers"] for entry in entries}
+                self.assertEqual(saved["external-small"], tiers)
+                self.assertEqual([tier["id"] for tier in saved["external-large"]],
+                                 ["flex", "priority"] if selected == "external-large" else ["flex"])
+                self.assertEqual(models["external-large"]["metadata"]["service_tiers"], tiers[:1])
+
+    def test_named_codex_worker_keeps_speed_and_trusted_hooks_in_one_config_scope(self):
+        """Exec-local overrides can discard the global connection and speed settings at process creation."""
+        def launch(command, **kwargs):
+            before, after = command[:command.index('exec')], command[command.index('exec') + 1:]
+            self.assertNotIn('-c', after)
+            self.assertNotIn('--dangerously-bypass-hook-trust', command)
+            values = [before[i + 1] for i, arg in enumerate(before) if arg == '-c']
+            for option in ('model_provider="agent_box_external"', 'service_tier="fast"', 'features.fast_mode=true',
+                           'model_reasoning_effort="high"', 'hooks.PostToolUse=', 'hooks.state='):
+                self.assertTrue(any(value.startswith(option) for value in values), option)
+            workflow_fixtures.codex_reply(kwargs['stdout'], 'Done')
+            return Mock(returncode=0, pid=None)
+
+        with (tempfile.TemporaryDirectory() as tmp, patch('agent_box.config.effective_config', return_value=external_config()),
+              patch.object(provider_runner, 'WORKFLOW_STATE', Path(tmp) / 'state'),
+              patch.object(provider_runner.subprocess, 'Popen', side_effect=launch)):
+            for writes in ([], ['change.py']):
+                with self.subTest(writes=writes):
+                    route = dict(candidate(), speed='fast', assignment={'writes': writes})
+                    self.assertEqual(provider_runner.run(route, 'worker', Path(tmp), 'work'), 'Done')
 
     def test_owned_native_profiles_are_removed_for_external_candidates(self):
         """Applying a configured API must not leave an owned profile pointing at a built-in endpoint."""
@@ -251,7 +396,7 @@ class ExternalRoutingTests(unittest.TestCase):
             agent_profiles.sync(config, codex, claude)
             self.assertFalse(path.exists())
         config.workflow.worker.tiers['1'][0]['speed'] = 'fast'
-        self.assertTrue(any('external API' in e for e in config.workflow.validate()))
+        self.assertEqual(config.workflow.validate(), [])
 
     def test_a_named_external_model_says_why_it_cannot_run_natively(self):
         """A bare "no matching profile" sends the user to profiles that could never carry the API."""

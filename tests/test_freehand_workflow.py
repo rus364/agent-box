@@ -69,6 +69,12 @@ if sys.argv[1:] == ["--version"]:
     print("freehand", VERSION)
     sys.exit()
 settings = json.loads((profile / "config.json").read_text())
+speed_file = Path(__file__).resolve().with_name("speed")
+if speed_file.exists():
+    tier = {"service_tier": speed_file.read_text()}
+    expected = tier if issuer else {"provider": "openai-chat", "request_extra": tier}
+    for key, value in expected.items():
+        assert settings.pop(key) == value
 assert set(settings) == {"hooks", "mcp_servers", "notify"} and settings["notify"] == "off"
 assert list(settings["hooks"]) == ["pre_bash"] and list(settings["mcp_servers"]) == ["scope"]
 server = settings["mcp_servers"]["scope"]
@@ -98,7 +104,7 @@ prompt = sys.stdin.read()
 assert prompt.startswith("Freehand Bash") and "freehand mcp call scope" in prompt and r"\u0027" in prompt
 action = prompt.partition("\nHistory tool. ")[0].splitlines()[-1]
 model = "role-model"
-anthropic = action == "anthropic"
+anthropic = action.startswith("anthropic")
 if issuer:
     from http.client import HTTPConnection
     from urllib.parse import urlencode, urlsplit
@@ -129,7 +135,7 @@ else:
     assert sys.argv[1:] == ["--provider", "anthropic" if anthropic else "openai-chat",
                             "--api-base", "https://messages.invalid/tenant" if anthropic else "https://chat.invalid/tenant/v1",
                             "--api-key-env", variable, "--model", model,
-                            *([] if anthropic else ["--effort", "high"]), "-p", "-", "--json"]
+                            *([] if action == "anthropic" else ["--effort", "high"]), "-p", "-", "--json"]
     secret = os.environ[variable]
     assert secret == "fixture-named-key" and secret not in str(settings) + str(sys.argv)
 print("private activity " + secret, file=sys.stderr)
@@ -357,6 +363,54 @@ class FreehandManagedTests(unittest.TestCase):
 
     def launch(self, role, prompt, *, route=None, timeout=10, **kwargs):
         return provider_runner.run(route or self.route, role, self.repo, prompt, timeout=timeout, **kwargs)
+
+    def test_freehand_sends_speed_only_through_a_transport_that_can_apply_it(self):
+        """Responses reads service_tier directly while Chat reads per-provider request_extra."""
+        self.sign_in()
+        for speed, tier in (("fast", "priority"), ("standard", "default")):
+            (self.base / "speed").write_text(tier)
+            for route in (PLAN, ROUTE):
+                with self.subTest(route=route, speed=speed):
+                    self.launch("scout", "read", route=dict(route, speed=speed))
+
+    def test_anthropic_speed_keeps_the_endpoint_effort_and_private_profile(self):
+        """The stand-in checks the entire argv and rejects any tier, provider override or Chat settings."""
+        self.settings.agents.external_apis["team-a"].mcode.api_format = "openai-responses"
+        for speed in ("fast", "standard", "inherit"):
+            with self.subTest(speed=speed):
+                route = dict(ROUTE, speed=speed)
+                provider_runner.preflight(route)
+                diagnostics = {}
+                self.assertEqual(self.launch("scout", "anthropic-high", route=route, diagnostics=diagnostics),
+                                 "complete <redacted credential>")
+                self.assertEqual(route["speed"], speed)
+                if speed == "inherit":
+                    self.assertNotIn("warnings", diagnostics)
+                else:
+                    self.assertRegex(diagnostics["warnings"][0], f"Freehand Anthropic.*{speed}.*default speed")
+
+    def test_freehand_speed_warnings_use_the_supplied_transport_without_credentials_or_probes(self):
+        """Inspection can flag Anthropic in a rendered snapshot while Chat and the plan remain usable."""
+        settings = named_settings()
+        settings.workflow.enabled = True
+        api = settings.agents.external_apis["team-a"]
+        api.api_key = ""
+        settings.workflow.scout.models = [dict(ROUTE, speed=speed) for speed in ("inherit", "standard", "fast")]
+        settings.workflow.pins["worker"] = [dict(PLAN, speed="fast")]
+        with (patch.object(freehand, "keyed_connection") as key, patch.object(workflow, "preflight") as probe,
+              patch.object(config, "effective_config") as load):
+            self.assertEqual(workflow.candidate_warnings(settings), [])
+            api.mcode.api_format = "openai-responses"
+            self.assertEqual(workflow.candidate_preflight_issues(settings), [])
+            warnings = workflow.candidate_warnings(settings)
+            self.assertEqual(len(warnings), 2)
+            for warning, speed in zip(warnings, ("standard", "fast")):
+                self.assertIn(f"freehand@team-a:role-model:high speed={speed}", warning)
+                self.assertRegex(warning, f"Freehand Anthropic.*{speed}.*default speed")
+                self.assertNotIn("cannot run", warning)
+            key.assert_not_called()
+            probe.assert_not_called()
+            load.assert_not_called()
 
     def test_named_pins_tiers_and_saved_models_share_validation_and_billing_identity(self):
         """Freehand shares the selected endpoint's catalog without a separate subscription usage lookup."""

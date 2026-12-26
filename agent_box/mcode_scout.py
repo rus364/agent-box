@@ -57,7 +57,7 @@ def profile(config, candidate):
     models = getattr(config, "_project_base", config).workflow.scout.models
     spec = agent_profiles.mcode_scout(models)
     require(spec and config.workflow.enabled and not candidate.get("api_provider")
-            and all(spec.get(k) == candidate.get(k) for k in ("model", "effort", "speed")))
+            and all(spec.get(k) == candidate.get(k) for k in ("model", "effort")))
     home = mcode_account.profile_directory(os.environ)
     require(home == mcode_account.profile_directory(mcode_account.configured_environment(config)))
     require(agent_profiles.installed_profile_matches(home.resolve(strict=True), "mcode", "scout", None, spec, models))

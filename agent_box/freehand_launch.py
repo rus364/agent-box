@@ -11,6 +11,7 @@ from .errors import AgentBoxError
 from .external_launch import prepare, tracker_transport
 from .freehand_auth import plan_broker
 from .provider_runner import ProviderFailure, role_binary
+from .speed import service_tier
 
 
 def binary_name():
@@ -154,8 +155,15 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     package = Path(script).parent
     python = [server["command"], *flags]
     gate = shlex.join([*python, str(package / "freehand_gate.py"), str(private), *sorted(allowed)])
+    settings = {}
+    if tier := service_tier(route.get("speed", "inherit")):
+        # Named connections can also use Anthropic, which must keep its own transport.
+        if not name:
+            settings = {"service_tier": tier}
+        elif route.get("transport") == "openai-chat":
+            settings = {"provider": "openai-chat", "request_extra": {"service_tier": tier}}
     atomic_write_json(profile / "config.json", {
-        "hooks": {"pre_bash": [gate]}, "mcp_servers": {"scope": server}, "notify": "off",
+        **settings, "hooks": {"pre_bash": [gate]}, "mcp_servers": {"scope": server}, "notify": "off",
     }, 0o600)
     supervised = [*python, str(package / "freehand_supervisor.py"), str(os.getpid()), *command]
     return supervised, env, cwd, model, allowed, failed

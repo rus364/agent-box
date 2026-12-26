@@ -2232,7 +2232,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         settings = config.Config()
         settings.agents.external_apis = connection()
         settings.box.env.set = {"SSL_CERT_FILE": "trust/saved.pem", "UNRELATED_SETTING": "private"}
-        route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
+        route = parse_spec("--scout", "mcode@fixture:org/model:high:standard")[0]
         model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
                      protocol="openai-completions", providerSource="custom_provider", variant="thinking")
 
@@ -2247,6 +2247,8 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
 
         def start(command, *, env, stdout, **kwargs):
             verify(env)
+            self.assertEqual(command[command.index("--effort") + 1], "high")
+            self.assertNotIn("--speed", command)
             stdout.buffer.write(stream(events(model, "Done")))
             return Mock(returncode=0)
 
@@ -2260,7 +2262,9 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
               patch("agent_box.repo_binding.command_root", return_value=Path(root)),
               patch.object(provider_runner.subprocess, "Popen", side_effect=start) as launch):
             provider_runner.preflight(route)
-            self.assertEqual(provider_runner.run(route, "scout", root, "brief"), "Done")
+            diagnostics = {}
+            self.assertEqual(provider_runner.run(route, "scout", root, "brief", diagnostics=diagnostics), "Done")
+            self.assertRegex(diagnostics["warnings"][0], "MiniMax Code.*standard.*default speed")
             self.assertEqual(probe.call_count, 2)
             launch.assert_called_once()
 

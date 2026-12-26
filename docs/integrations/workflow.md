@@ -354,7 +354,7 @@ stops the launch.
   literal suffix in the ID, append `:default` (`mcode@lab:org/model:max:default`
   or `codex@lab:org/model:fast:default`). Other
   suffixes such as `:free` stay in the ID, except for Antigravity, where any
-  suffix must be a supported effort. Antigravity Gateway connections ignore a
+  suffix left after speed must be a supported effort. Antigravity Gateway connections ignore a
   pinned effort.
 - **Task tiers:** with `workflow.use_tiers` on, a task labelled `ab:tier:1`-`3`
   uses the non-empty `tiers.N` list for worker, sync and reviewer. Scouts have
@@ -363,10 +363,14 @@ stops the launch.
   authors' vendors to the end of configured lists. Balance among usable
   non-authors first. Name the authors with `--author VENDOR...` (`unknown` if
   unsure). Pins, empty lists and cloud review bypass this ordering.
-- **Speed:** `inherit` (default), `standard` or `fast`. Built-in Codex and Claude
-  run managed for `fast` and `standard` with any model ID. The provider determines
-  Fast availability and cost. MiniMax, Antigravity, Freehand and external APIs
-  take only `inherit`.
+- **Speed** defaults to `inherit`. Choose `standard` to turn Fast off or `fast`
+  to request it. Every model and provider accepts all three choices, including
+  named APIs. Changing the model keeps speed. If the CLI or adapter lacks a
+  speed control, agent-box warns at launch and runs the same model at its
+  default speed. The endpoint, effort and saved or session choice stay the
+  same. The route shows `requested_speed` and `speed: inherit` in this case.
+  Use `inherit` to accept the default without a warning. The provider determines
+  availability and cost.
 - **Scouts** share `workflow.scout.limit` (1–16, default 3) with automatic
   summaries. Count native and managed scouts until completion. Native handoffs
   only check capacity at issue. To enforce the limit across sessions sharing
@@ -376,19 +380,31 @@ stops the launch.
   defaults to `enabled: true` and `interval_seconds: 1680` (10–3600). V2 uses
   that default timeout for `wait_agent`. Existing sessions keep their settings.
 
+| CLI | Explicit speed for a role |
+| --- | --- |
+| Codex | A native child can run Fast under a standard coordinator or standard under a Fast coordinator. New interactive workflow launches expose `spawn_agent.service_tier`. Managed runs also support speed, including named APIs. |
+| Claude Code | Children inherit the session setting. An explicit speed uses a managed run with `fastMode`, including named APIs. [Bedrock, Foundry and Claude Platform on AWS](https://code.claude.com/docs/en/fast-mode) use their default speed with a warning for Fast. |
+| Freehand | The private role profile passes a tier for ChatGPT and named OpenAI Chat endpoints. The Anthropic API key route warns and uses its default speed. |
+| MiniMax Code and Antigravity | Both warn and use their default speed. Antigravity's Flash and Pro options select models. |
+
 **Native or managed.** The plain command (`delegate`, `review`, `sync` without
 `--native` or `--managed`) chooses after reserve and balancing, and returns a
 `launch: native` [handoff](#text-delivery) when the session's CLI can run the
-chosen built-in candidate on a verified profile (same model and effort,
-inherited speed); otherwise it runs managed. Only the chosen candidate matters,
+chosen built-in candidate on a verified profile with the requested model,
+effort and speed. Other candidates run managed. Only the chosen candidate matters,
 including a reserve fallback. Configured native reviewers and sync need explicit
 effort. Codex workers and scouts prefer a matching pinned profile, then an
 unpinned one with explicit effort. A handoff gives `message` and
 `result_command`. Configured picks add `profile` and `managed_retry`. Pass only
-`message` in fresh context (Codex `fork_turns="none"`), with both `model` and
-`reasoning_effort` when `spawn_options` is present. If the tool lacks an
+`message` in fresh context (Codex `fork_turns="none"`). Pass every field of
+`spawn_options` as a tool argument, including `service_tier` when supplied. If the tool lacks an
 argument or spawning fails before work starts, use the printed `managed_retry`
-if available. Picks also run managed for Claude Code plan sync, undetected or
+if available. For configured lists, its `--managed --retry-model SPEC` keeps
+the selected model, effort and speed without spending another balancing turn.
+The candidate must still be in the list. CLI availability, usage reserve and
+ordered fallbacks still apply. A plain `--managed` makes a new selection.
+
+Picks also run managed for Claude Code plan sync, undetected or
 `ext` sessions, Claude sessions with nonempty `CLAUDE_CODE_EFFORT_LEVEL` or
 `CLAUDE_CODE_SUBAGENT_MODEL`, sessions in `--safe-mode`, and missing, edited or
 stale profiles. For a configured native route outside a detected session pass
@@ -411,7 +427,9 @@ For example, “Use gpt-6.3-astra with xhigh and Fast for reviews” translates 
 `workflow review TASK --model codex:gpt-6.3-astra:xhigh:fast`. The coordinator
 repeats the choice on matching launches until you change it. Asking for standard
 speed keeps that model and effort. “A, then B when A runs out” works too.
-Nothing is saved.
+Chat choices leave the saved configuration alone. If a launch reports a
+speed warning, tell the user which speed was requested and that the CLI used
+its default. Keep the choice for subsequent launches.
 
 | Role | Command |
 | --- | --- |
@@ -448,7 +466,8 @@ picker uses levels from `agy models` (all if unknown). Native aliases are not
 available to managed runs, so use a named `agy@NAME` route with the underlying
 ID. Orchestrator models are refused. For an ID with the effort in its name use
 `default`. Explicit efforts are `none`, `low`, `medium`, `high`, `xhigh`, `max`
-if the model supports them. Speed is `inherit`; `--mode` is unavailable.
+if the model supports them. Explicit speed requests produce a warning and the
+CLI uses its default speed. `--mode` is unavailable.
 
 - **Google sign-in:** `agent-box --host agy login` or `agent-box agy login`.
   The subscription reserve applies to the model's quota pool.
@@ -480,13 +499,13 @@ counters do not confirm billing.
 
 ### Managed Freehand roles
 
-`freehand:MODEL[:EFFORT]` or `freehand@NAME:MODEL[:EFFORT]`, for any role.
+`freehand[@NAME]:MODEL[:EFFORT][:SPEED]` works for any role.
 Requires exactly Freehand 0.2.0 on the host or in the
 [image](../usage.md#freehand). Install it outside the checkout, or preflight
 skips it for a worker whose grants cover the executable, symlink target,
 script directory or installation prefix. Efforts as for Antigravity. Omit
 effort or use `default` to leave it unset. Managed roles exclude `persistent`
-and its hosted clock. Speed is `inherit`.
+and its hosted clock.
 
 - **ChatGPT plan:** `agent-box --host freehand login` or
   `agent-box freehand login` (in a box start with `freehand` or
@@ -515,16 +534,17 @@ JSON-escape apostrophes, shell operators, dollar signs and backticks. In a
 here-document only JSON escaping applies. The delimiter matches
 `[A-Za-z_][A-Za-z0-9_]*`. Quote it as shown and put it alone, unquoted, on
 the closing line and never earlier. Only one optional newline may follow. Other
-commands are refused (counted as `refused_commands`) without failing the run;
-a request for another server or an out-of-scope tool fails a worker or sync.
-A scout or reviewer can continue after a confirmed refusal. Unconfirmed
-operations fail every role. The private profile leaves compaction off by
-default. If a context overflow triggers a summary call missing from the
-event stream, the usage mismatch prevents accepting the report.
+commands are refused and counted as `refused_commands`. Requesting another
+server or an out-of-scope tool invalidates worker and sync evidence. A scout
+or reviewer can continue after a confirmed refusal. Unconfirmed operations
+invalidate evidence for every role. The private profile leaves compaction off
+by default. If a context overflow triggers a summary call missing from the
+event stream, the usage counts disagree and invalidate the report.
 A worker without `--write-path` uses scoped tools for the whole checkout.
-Invalid evidence or malformed output fails the run and the next candidate
-continues unless edits were left. Cancellation stops Bash, MCP and tracker
-descendants and the broker.
+A worker or plain scout can still return a [completed answer with
+warnings](#text-delivery). Otherwise, invalid evidence or malformed output
+fails the run and the next candidate continues unless edits were left.
+Cancellation stops Bash, MCP and tracker descendants and the broker.
 
 ### Delegation approvals
 

@@ -95,12 +95,13 @@ changes preserve the registration.
   the rest of its list. Only explicit grants force managed scoped execution for
   every candidate.
 - A native handoff needs a pick that the detected CLI runs with that model and
-  effort, inherited speed and built-in API, on a profile matching its ownership
+  effort, speed and built-in API, on a profile matching its ownership
   digest and current rendering. The list position is ignored, since a running
   session keeps the list it started with. Configured handoffs provide
-  `managed_retry`. A reviewer's `fallback_command` checks the pending scope
-  without consuming a balancing turn. Empty-list reviews have no candidate
-  to retry as a managed CLI.
+  `managed_retry`. Its `--retry-model` moves the exact configured candidate
+  first before CLI and reserve checks. A started reviewer's `fallback_command`
+  checks the pending scope and skips that candidate. Neither spends another
+  balancing turn. Empty-list reviews have no candidate to retry as a managed CLI.
 - With workflow enabled, interactive `agent-box codex` launches (also `--host`)
   derive capacity from `scout.limit`: V1 gets that many subagent threads and V2
   one more for the coordinator, as launch overrides only (`~/.codex/config.toml`
@@ -396,18 +397,42 @@ These are local fixtures; token savings need matched reviewer runs.
 
 ## Model speed
 
-- `standard` and `fast` always run managed: Codex 0.155.1 overwrites a native
-  child's service tier with the root's, and Claude profiles inherit speed.
-- Managed Codex sets `service_tier` and `features.fast_mode`; Claude passes
-  `--settings '{"fastMode":...}'`.
-- Built-in Codex and Claude receive the requested model ID unchanged. A local
-  allowlist would block newly available models. The provider decides whether
-  it can honor the request.
-- Session pins and one-launch `--model` use the same parser. It consumes speed
-  before effort so a final `:default` can protect either literal suffix in an ID.
-- Sources checked 2026-09-22:
-  [Codex schema](https://learn.chatgpt.com/docs/config-schema.json),
-  [Codex 0.155.1 native spawn](https://github.com/openai/codex/blob/rust-v0.155.1/codex-rs/core/src/agent/control/spawn.rs),
-  [Codex speed](https://learn.chatgpt.com/docs/agent-configuration/speed),
-  [Claude Fast mode](https://code.claude.com/docs/en/fast-mode). Tests prove
-  request construction, not entitlement or billing.
+- The menu, session pins and one-launch `--model` accept the same choices.
+  Parse speed before effort so a final `:default` protects a literal suffix.
+  `inherit` adds no override. Keep CLI and endpoint checks at launch.
+- Interactive Codex workflow launches expose
+  `features.multi_agent_v2.expose_spawn_agent_service_tier`. Pass `priority`
+  for Fast and `default` for standard in the fresh child's `spawn_options`.
+  The profile cannot override the root speed. A missing tool field can silently
+  inherit the root setting, so use `managed_retry` before spawning in that case.
+  Codex itself checks the selected model and tier.
+- Managed Codex sets `service_tier` and `features.fast_mode`. For named APIs,
+  include priority only for the selected Fast model in the temporary catalog.
+  Otherwise Codex filters the field out of the outgoing request. Keep all
+  `-c` options together before `exec`, including worker timeout hooks, because
+  exec-level overrides can discard global settings.
+- Claude Code's Agent tool has no speed argument. Managed launches merge
+  `fastMode` into the single `--settings` object. For named APIs, preflight
+  checks Fast after clearing ambient cloud selectors and applying connection
+  and model overrides. Check the launch environment again before execution.
+  A transport without Fast support (Bedrock, Foundry or Claude Platform
+  on AWS) takes the default-speed path with a warning. An explicit
+  `CLAUDE_CODE_DISABLE_FAST_MODE` setting still prevents a Fast launch.
+- Freehand reads `service_tier` for OpenAI Responses. Chat needs
+  `provider: openai-chat` and `request_extra.service_tier` in the private profile.
+  Freehand's Anthropic adapter, MiniMax Code 0.9.2 and Antigravity 1.6.4
+  lack a corresponding control. Keep the requested speed for later launches,
+  warn and run the same candidate with its default. A missing speed control
+  alone must never consume a fallback or switch the Freehand transport.
+- To recheck with a loopback endpoint, return a synthetic native spawn from
+  the coordinator's first response. Compare child and parent requests in
+  both directions and with the field omitted. On Codex 0.180.0 the Fast
+  request carried `priority` and standard omitted the tier. On Claude Code
+  2.1.358 a same-model child followed its parent's `speed` in both directions.
+  These checks cover requests only. Availability and billing depend on the provider.
+
+See [Codex spawn options](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/features/src/feature_configs.rs),
+[child tier validation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/agent/child_config.rs),
+[Claude Fast mode](https://code.claude.com/docs/en/fast-mode),
+[Antigravity subagents](https://antigravity.google/docs/subagents/?tab=cli)
+and [Freehand providers](https://github.com/microsoft/FreeHand/blob/main/docs/usage.md).

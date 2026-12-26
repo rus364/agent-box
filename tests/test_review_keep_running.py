@@ -223,6 +223,8 @@ class KeepRunningReviewTests(WorkflowCase):
                     self.assertEqual(command.count("--keep-running"), 1)
                     retry = workflow.parser().parse_args(command[2:])
                     self.assertTrue(retry.managed and retry.whole_diff)
+                    pinned = retry.retry_model and workflow.model_spec(retry.retry_model)
+                    self.assertEqual(pinned, "claude:m:high" if key == "managed_retry" else None)
                     self.assertEqual((retry.brief, retry.author, retry.round), (str(self.review_brief), ["codex"], pending))
                 self.native_result(round_id=opened["round"])
 

@@ -361,9 +361,9 @@ EFFORT_HELP = {
     "ultra": "Codex's highest reasoning level; the slowest and most expensive.",
 }
 SPEED_HELP = {
-    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, Antigravity CLI, Freehand, external APIs and native agents.",
-    "standard": "Explicitly turn fast mode off; runs as a managed CLI.",
-    "fast": "Request faster output at higher provider usage or cost; runs as a managed CLI.",
+    "inherit": "Keep the session's or provider's speed.",
+    "standard": "Explicitly turn fast mode off.",
+    "fast": "Request faster output at higher provider usage or cost.",
 }
 MODALITY_HELP = {
     "text": "Text prompts.",
@@ -555,7 +555,8 @@ def help_for(path):
     dotted = ".".join(path)
     if path[0] == "workflow" and path[-1] == "speed":
         return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher provider usage/cost. "
-                "Explicit speed uses managed CLI and is independent of effort.")
+                "Speed is independent of effort. Without a speed control, agent-box warns and runs the same model "
+                "at its default speed.")
     if dotted in HELP:
         return HELP[dotted]
     rel = external(path)
@@ -1422,8 +1423,6 @@ def edit(config, *, project=None, personal=None):
                 if chosen is not None and chosen != current:
                     provider, api, model = chosen
                     spec.update(provider=provider, api_provider=api, model=model)
-                    if speed.configuration_error(provider, {**spec, "speed": "standard"}):
-                        spec["speed"] = "inherit"
                     # Antigravity lists levels per model; keep a compatible old effort and
                     # reset the rest so the new candidate cannot carry a conflicting level.
                     if provider == "agy" and not api:
@@ -1441,13 +1440,12 @@ def edit(config, *, project=None, personal=None):
                 if chosen_effort is not None:
                     spec["effort"], changed = options[chosen_effort], True
             elif action == "speed":
-                restriction = speed.configuration_error(spec["provider"], {**spec, "speed": "standard"})
-                options = ("inherit",) if restriction else speed.SPEEDS
+                options = speed.SPEEDS
                 current = spec.get("speed", "inherit")
                 chosen_speed = choose(screen, list(options), f"{title} / {index + 1} / speed",
                                       options.index(current) if current in options else 0,
-                                      explanation=f"{restriction}." if restriction else help_for(("workflow", "speed")),
-                                      details=None if restriction else [SPEED_HELP[option] for option in options])
+                                      explanation=help_for(("workflow", "speed")),
+                                      details=[SPEED_HELP[option] for option in options])
                 if chosen_speed is not None:
                     spec["speed"], changed = options[chosen_speed], True
             elif action == "remove":

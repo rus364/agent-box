@@ -26,7 +26,7 @@ _AUTH_NAMES = {
     'MCODE_AUTH_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
     'OPENAI_PROJECT_ID', 'CODEX_API_KEY', API_ENV,
     'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_ANTHROPIC_AWS',
     'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_EFFORT_LEVEL',
     'CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL_FORCE', 'CLAUDECODE',
 }
@@ -142,13 +142,41 @@ def route_identity(config, name, cli):
     if cli == 'agy' and (gateway := spec.agy_gateway):
         definition['gateway'] = gateway
     payload = json.dumps([name, cli, definition], sort_keys=True).encode()
-    return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest()}
+    return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest(),
+            **({'transport': endpoint.provider} if cli == 'freehand' else {})}
 
 
-def check_route(config, route):
+def check_route(config, route, *, environment=None):
     identity = route_identity(config, route['api_provider'], route['provider'])
     if route.get('api_fingerprint') and route['api_fingerprint'] != identity['api_fingerprint']:
         raise AgentBoxError('External API definition changed after prepare; prepare a new route before execution')
+    check_external_speed(config, route, environment=environment)
+    return identity
+
+
+def check_external_speed(config, route, *, environment=None):
+    """Inspection and preflight share launch settings even when the snapshot omits the key."""
+    if route.get('speed') != 'fast' or not valid_name(route.get('api_provider')):
+        return
+    spec = config.agents.external_apis.get(route['api_provider'])
+    if not spec or not spec.enabled:
+        return
+    if route['provider'] == 'codex':
+        settings = model_settings(spec.codex.models, route['model'], spec.codex.fallback)
+        codex_service_tiers(settings['metadata'])
+    elif route['provider'] == 'claude':
+        from .provider_runner import check_claude_fast
+        env = builtin_environment(os.environ) if environment is None else environment
+        _, overrides = model_environment(spec.claude, route['model'], env, managed=True)
+        # Named launches clear ambient cloud selectors before applying the model's settings.
+        return check_claude_fast({k: v for k, v in env.items() if not auth_name(k)} | overrides)
+
+
+def codex_service_tiers(metadata):
+    tiers = metadata.get('service_tiers', [])
+    if not isinstance(tiers, list) or not all(isinstance(tier, dict) for tier in tiers):
+        raise AgentBoxError('Codex service_tiers metadata must be a list of objects')
+    return tiers
 
 
 def check_model_effort(config, route):
@@ -328,8 +356,25 @@ def catalog(models):
     } for i, (model, spec) in enumerate(models.items())]}
 
 
+def model_environment(endpoint, model, original, *, managed):
+    """Resolve the same connection and model overrides for preflight and execution."""
+    settings = model_settings(endpoint.models, model, endpoint.fallback)
+    custom_env = {**endpoint.env, **settings['env']}
+    if original.get(AGENT_PROXY_ACTIVE) == "1":
+        for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
+            custom_env.pop(key, None)
+    if managed:
+        # Claude reapplies --settings env to helpers after the process starts.
+        from .provider_runner import managed_environment
+        custom_env = managed_environment(custom_env)
+        # Keep the coordinator's CLI and helper lookup, including in
+        # Claude's settings file which can override the process environment.
+        custom_env = {k: v for k, v in custom_env.items() if k != "PATH" and not k.startswith("GIT_")}
+    return settings, custom_env
+
+
 def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False,
-            private_names=None):
+            private_names=None, speed="inherit"):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     wrapper = []
@@ -368,19 +413,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if call.effort:
             flags.extend(['--effort', call.effort])
         return [command[0], *flags, *freehand.resume_arguments(call, name=name, route=endpoint)], env
-    settings = model_settings(endpoint.models, model, endpoint.fallback)
+    settings, custom_env = model_environment(endpoint, model, original, managed=managed)
     default_effort = model_default_effort(endpoint, settings, cli, model)
-    custom_env = {**endpoint.env, **settings['env']}
-    if original.get(AGENT_PROXY_ACTIVE) == "1":
-        for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
-            custom_env.pop(key, None)
-    if managed:
-        # Claude reapplies --settings env to helpers after the process starts.
-        from .provider_runner import managed_environment
-        custom_env = managed_environment(custom_env)
-        # Keep the coordinator's CLI and helper lookup, including in
-        # Claude's settings file which can override the process environment.
-        custom_env = {k: v for k, v in custom_env.items() if k != "PATH" and not k.startswith("GIT_")}
     if private_names is not None:
         # Only explicit endpoint/model settings can carry custom credentials.
         private_names.update(custom_env)
@@ -459,7 +493,16 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     if cli == 'codex':
         env[API_ENV] = spec.api_key
         path = directory / 'models.json'
-        atomic_write_json(path, catalog(models), 0o600)
+        entries = catalog(models)
+        if managed and speed == 'fast':
+            # Codex silently drops a tier missing from the selected catalog entry.
+            # Limit the opt-in to this request and preserve user-supplied tier metadata.
+            selected = next(entry for entry in entries['models'] if entry['slug'] == model)
+            tiers = codex_service_tiers(selected)
+            if not any(tier.get('id') == 'priority' for tier in tiers):
+                selected['service_tiers'] = [*tiers, {'id': 'priority', 'name': 'Fast',
+                                                      'description': 'Request priority processing'}]
+        atomic_write_json(path, entries, 0o600)
         table = {'name': name, 'wire_api': 'responses', 'supports_websockets': False,
                  **endpoint.provider_options, 'base_url': endpoint.url,
                  'env_key': API_ENV, 'requires_openai_auth': False}
@@ -511,6 +554,10 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         i = before.index('--settings')
         settings = {**json.loads(before[i + 1]), **settings}
         del before[i:i + 2]
+    if managed and settings.get('fastMode'):
+        from .provider_runner import check_claude_fast
+        if check_claude_fast(env):
+            settings.pop('fastMode')
     path = directory / 'claude-settings.json'
     atomic_write_json(path, settings, 0o600)
     return [command[0], *before, '--settings', str(path),

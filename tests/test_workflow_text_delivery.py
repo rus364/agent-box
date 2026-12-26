@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 from unittest.mock import patch
 
@@ -199,6 +200,61 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertGreater(result["response_text"]["pages"], 1)
         self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
         self.assertEqual(Path(result["response_path"]).read_text(), report)
+
+    def test_summary_scout_retains_speed_diagnostics_outside_the_text_budget(self):
+        """Skip a disabled Fast model and keep the next scout's default-speed warning beside its answer."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.config.workflow.scout.models[:0] = [
+            dict(candidate(cli, "external-small", "high"), api_provider="deepseek", speed="fast")
+            for cli in ("claude", "freehand")]
+        report = "x" * 70000
+        prefix = f"Scout summary of worker report ({len(report)} source UTF-8 bytes; original retained):\n\n"
+        answer = "y" * (self.config.workflow.text_max_bytes - len(prefix))
+
+        def run(route, role, *args, **kwargs):
+            if role == "worker":
+                return report
+            if route["provider"] == "claude":
+                return provider_runner.run(route, role, *args, **kwargs)
+            return answer
+
+        with (patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", side_effect=run)):
+            result = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                       "--managed", "--output", "inline")
+        self.assertEqual(result["response"], prefix + answer)
+        self.assertEqual(result["summary"]["route"]["provider"], "freehand")
+        self.assertEqual(result["summary"]["route"]["speed"], "inherit")
+        self.assertRegex(result["summary"]["warnings"][0], "Freehand Anthropic.*fast.*default speed")
+        failure, = result["summary"]["failures"]
+        self.assertEqual((failure["provider"], failure["api_provider"], failure["category"], failure["stage"]),
+                         ("claude", "deepseek", "unsupported", "preflight"))
+        self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", failure["reason"])
+        self.assertNotIn("private-api-key", json.dumps(failure))
+        self.assertNotIn("artifact", failure)
+
+    def test_failed_report_delivery_keeps_worker_and_summary_speed_warnings(self):
+        """The CLI must explain both launches and recover the archived answer without printing either report."""
+        self.config.workflow.worker.models = [dict(candidate("mcode", "minimax/MiniMax-M4", "low"), speed="standard")]
+        self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
+        report = "private worker report " * 4000
+        failure = provider_runner.ProviderFailure("private provider error", "quota")
+        failure.diagnostic = {"raw": "private stream"}
+        for summary in (failure, None, "", "\ud800", "private summary " * 5000, "Verdict: PASS\nprivate summary"):
+            with (self.subTest(summary=str(summary)[:20]), contextlib.redirect_stdout(io.StringIO()) as stdout,
+                  patch.object(workflow, "run", side_effect=[report, summary]) as run):
+                self.assertEqual(workflow.main(["delegate", "1", "--role", "worker", "--brief", str(self.review_brief)]), 2)
+                self.assertEqual(run.call_count, 2)
+                error = json.loads(stdout.getvalue())["error"]
+                self.assertIn("TEXT_SUMMARY_FAILED", error)
+                self.assertRegex(error, "MiniMax Code.*standard.*default speed")
+                self.assertRegex(error, "Antigravity.*fast.*default speed")
+                self.assertNotIn("private ", error)
+                path, = shlex.split(error.split("less -- ")[1])
+                self.assertEqual(Path(path).read_text(), report)
 
     def test_oversized_worker_answer_without_a_scout_is_paged_once_in_both_output_modes(self):
         """A completed worker's last byte must be recoverable without another paid run."""
@@ -854,6 +910,52 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
             run.assert_not_called()
 
+    def test_review_notes_keep_scout_fallback_diagnostics_outside_the_reviewer_prompt(self):
+        """A skipped scout's public reason belongs in both handoffs, without its private diagnostic."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models.insert(0, candidate("agy", "gemini-helium", "high"))
+        failure = provider_runner.ProviderFailure("Unavailable", "authentication", stage="preflight")
+        failure.diagnostic = {"stage": "preflight", "reason": "Login required", "private": "sensitive"}
+        for flag in ("--managed", "--native"):
+            with self.subTest(flag=flag), patch.object(workflow, "run", side_effect=[failure, "Notes.", answer()]) as run:
+                result = self.run_workflow("review", "1", flag, "--brief", str(self.review_brief))
+                prompt = delivered_bytes(result["input"]).decode() if flag == "--native" else run.call_args.args[3]
+                self.assertIn("Notes.", prompt)
+                self.assertNotIn("Login required", prompt)
+                self.assertEqual(result["assignment_summary"]["failures"], [
+                    {"provider": "agy", "category": "authentication", "stage": "preflight", "reason": "Login required"}])
+
+    def test_review_notes_keep_scout_speed_warnings_outside_the_reviewer_prompt(self):
+        """Both handoffs and managed results must surface a summary warning even without a fallback."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
+        for flag in ("--managed", "--native"):
+            with self.subTest(flag=flag), patch.object(workflow, "run", side_effect=["Notes.", answer()]) as run:
+                result = self.run_workflow("review", "1", flag, "--brief", str(self.review_brief))
+                prompt = delivered_bytes(result["input"]).decode() if flag == "--native" else run.call_args.args[3]
+                self.assertIn("Notes.", prompt)
+                self.assertNotIn("default speed", prompt)
+                self.assertNotIn("failures", result["assignment_summary"])
+                self.assertRegex(result["assignment_summary"]["warnings"][0], "Antigravity.*fast.*default speed")
+                if flag == "--native":
+                    self.native_result()
+                replay = self.run_workflow("review-result", "1")
+                self.assertEqual(replay["assignment_summary"], result["assignment_summary"])
+
+    def test_failed_launch_keeps_speed_warnings_from_the_scout_and_worker(self):
+        """Even when no answer arrives, preserve separate diagnostics for each provider that ran."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
+        self.config.workflow.worker.models = [dict(candidate("mcode", "minimax/MiniMax-M4", "low"), speed="standard")]
+        failure = provider_runner.ProviderFailure("Unavailable", "quota", stage="initial-rejection")
+        with (patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+              patch.object(workflow, "run", side_effect=["Notes.", failure]),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(workflow.main(["delegate", "1", "--role", "worker", "--brief", str(self.review_brief)]), 2)
+        result = json.loads(stdout.getvalue())
+        self.assertRegex(result["assignment_summary"]["warnings"][0], "Antigravity.*fast.*default speed")
+        self.assertRegex(result["failures"][0]["warnings"][0], "MiniMax Code.*standard.*default speed")
+
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""
         directory = self.root / "fixture-evidence"
@@ -922,6 +1024,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
     def test_oversized_review_summary_preserves_coverage_disclosure(self):
         """A scout summary preserves standalone Coverage: disclosures while ignoring fenced logs and surfacing missing coverage."""
         self.config.workflow.review.max_rounds = 5
+        self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
         finding = "- [HIGH] change.py:1 — Preserve the boundary."
         coverage = "Coverage: inspected change.py; uninspected: cleanup path."
         fenced_log = "```text\nCoverage: 82%\n```\n"
@@ -936,8 +1039,9 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertIn(receipt["receipt"]["id"] + ".json", str(failed.exception))
         self.assertIn(f"workflow review-result 1 --round={receipt['round']} --reconcile", str(failed.exception))
         with patch.object(workflow, "run", return_value=commented):
-            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED") as invalid:
                 self.run_workflow("review-result", "1", "--reconcile")
+            self.assertRegex(str(invalid.exception), "Antigravity.*fast.*default speed")
         with patch.object(workflow, "run", return_value=kept):
             result = self.run_workflow("review-result", "1", "--reconcile")
         self.assertIn(coverage, result["report"])
@@ -1116,6 +1220,20 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         run.assert_called_once()
         self.assertIn("Short verified summary.", summary)
 
+    def test_failed_sync_summary_keeps_both_speed_advisories_and_the_original(self):
+        """A valid marker inside a code block still fails sync delivery after the scout returns."""
+        self.config.workflow.sync.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
+        self.config.workflow.scout.models = [dict(candidate("mcode", "minimax/MiniMax-M4", "low"), speed="standard")]
+        report = "private report " * 5000 + "\nSync: UNCHANGED"
+        with (patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+              patch.object(workflow, "run", side_effect=[report, "```\nSync: UNCHANGED\n```"]),
+              self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED") as failed):
+            self.run_workflow("sync", "1", "--managed")
+        self.assertRegex(str(failed.exception), "MiniMax Code.*standard.*default speed")
+        self.assertRegex(str(failed.exception), "Antigravity.*fast.*default speed")
+        self.assertNotIn("private report", str(failed.exception))
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], report)
+
     def test_sync_summaries_preserve_formatted_outcomes_without_requiring_terminal_position(self):
         """Summaries may move an explicit outcome, but cannot hide or invent another marker."""
         marker = " \t`Sync: UPDATED` \t"
@@ -1138,6 +1256,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
     def test_oversized_read_only_sync_failure_keeps_the_original_and_a_bounded_retry(self):
         """Inspection can reuse the scout's answer and safe diagnostics without repeating either run."""
         original = "private source " * 5000 + "\nSync: ERROR"
+        scout_answer = "Unable to finish reading.\nSync: ERROR"
         issues = [{"category": "permission_denied", "tool": "grep", "arguments": "private argument"}]
         issues += [{"category": "out_of_scope", "tool": f"extra-{i}"} for i in range(25)]
 
@@ -1149,7 +1268,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 raise error
             self.assertEqual(role, "scout")
             kwargs["diagnostics"].update(usage={"total_tokens": 7}, provider_tool_issues=issues)
-            return "Unable to finish reading.\nSync: ERROR"
+            return scout_answer
 
         with patch.object(workflow, "run", side_effect=run) as launch:
             with self.assertRaises(workflow.NoSyncProvider):
@@ -1167,6 +1286,22 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(summary["usage"], {"total_tokens": 7})
         self.assertEqual(len(summary["provider_tool_issues"]), 20)
         self.assertEqual(summary["provider_tool_issues"][0], {"category": "permission_denied", "tool": "grep"})
+
+        self.config.workflow.scout.models = [dict(candidate("agy", "gemini-helium", "high"), speed="fast")]
+        for scout_answer in ("private summary\nSync: ERROR", ""):
+            with (self.subTest(valid=bool(scout_answer)), patch.object(workflow, "run", side_effect=run),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                self.assertNotIn("private", stdout.getvalue())
+                error = json.loads(stdout.getvalue())
+                if scout_answer:
+                    self.assertNotIn("report_delivery_error", error)
+                    self.assertEqual(error["summary"]["route"]["speed"], "inherit")
+                    warning, = error["summary"]["warnings"]
+                else:
+                    self.assertNotIn("summary", error)
+                    warning = error["report_delivery_error"]
+                self.assertRegex(warning, "Antigravity.*fast.*default speed")
 
         self.config.workflow.scout.models = []
         with patch.object(workflow, "run", side_effect=run) as launch:

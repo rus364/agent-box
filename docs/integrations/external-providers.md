@@ -258,8 +258,10 @@ Candidates naming an API and configured candidates in external sessions always
 run managed, as do Antigravity and Freehand candidates. Changed or disabled
 endpoints and missing keys block launch. With an empty reviewer list only Codex and
 Claude can start a fresh native reviewer on their own API; MiniMax, Antigravity and
-Freehand coordinators need a configured managed reviewer. External candidates ignore
-subscription usage and fast mode. See
+Freehand coordinators need a configured managed reviewer. External candidates skip
+subscription usage checks. A requested speed travels through the selected CLI
+when supported. Otherwise agent-box warns and runs the same model on that
+endpoint at its default speed. The endpoint controls availability and cost. See
 [workflow models](workflow.md#models-and-routing),
 [Antigravity roles](workflow.md#managed-antigravity-roles) and
 [Freehand roles](workflow.md#managed-freehand-roles).

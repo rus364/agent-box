@@ -16,11 +16,12 @@ from . import agy
 from .config import AGENT_EFFORTS, AGENT_PROVIDERS, API_EFFORTS, TrackerConnection, model_entry, parse_env_spec, valid_name
 from .errors import AgentBoxError
 from .external_config import EFFORTS
-from .speed import SPEEDS, configuration_error
+from .speed import SPEEDS
 
 SPEC = "PROVIDER[@API]:MODEL[:EFFORT][:SPEED]"
-SPEED_HELP = ("Speed defaults to inherit. Append :fast or :standard for managed Codex or Claude "
-              "without @API. For IDs that allow colons, :default preserves a literal suffix. "
+SPEED_HELP = ("Speed defaults to inherit. Append :fast or :standard to any model, including @API. "
+              "Without a speed control, agent-box warns and runs the same model at its default speed. "
+              "For IDs that allow colons, :default preserves a literal suffix. "
               "In chat the coordinator repeats your choice until you change it. Changing speed alone "
               "keeps the model and effort.")
 LITERAL_SUFFIX = "If the suffix is part of the model ID, append :default"
@@ -149,10 +150,6 @@ def parse_spec(flag, text):
         detail = f"Use {', '.join(allowed)}" if provider == "agy" else LITERAL_SUFFIX
         raise AgentBoxError(f"{flag}: {head} does not support effort {effort or '(empty)'}. {detail}")
     spec = model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api, "speed": speed})
-    if reason := configuration_error(provider, spec):
-        if provider != "agy" and (provider != "mcode" or api):
-            reason += ". " + LITERAL_SUFFIX
-        raise AgentBoxError(f"{flag}: {reason}")
     return [spec]
 
 

@@ -135,6 +135,43 @@ class InspectTests(unittest.TestCase):
         c.balance.mode = "off"
         self.assertEqual(workflow.execution(self.config, "worker", None, "1")["native"], {"claude": "ab-worker"})
 
+    def test_speed_warning_does_not_skip_a_candidate_or_hide_an_independent_blocker(self):
+        """Only the login blocks this candidate. Inspect should still explain the speed choice."""
+        self.config.workflow.worker.models = [model_entry(dict(provider="mcode", model="minimax/MiniMax-M4",
+                                                               effort="low", speed="standard"))]
+        with patch.object(workflow, "_check_mcode_login") as login:
+            inspected = self.inspect_readonly()
+            self.assertNotIn("skipped_candidates", inspected["execution"]["worker"])
+            warning, = inspected["warnings"]
+            self.assertRegex(warning, "MiniMax Code.*standard.*default speed")
+            self.assertNotIn("cannot run", warning)
+            login.side_effect = AgentBoxError("missing login")
+            blocked = self.inspect_readonly()
+            skipped, = blocked["execution"]["worker"]["skipped_candidates"]
+            self.assertIn("No MiniMax login", skipped["reason"])
+            self.assertIn(warning, blocked["warnings"])
+
+    def test_skipped_reviewers_follow_the_effective_tier_and_ignore_transport_advisories(self):
+        """Only disabled Fast in the active list should be reported as a skipped reviewer."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.task.labels = ["ab:tier:1"]
+        self.config.workflow.use_tiers = True
+        review = self.config.workflow.review
+        disabled = model_entry(dict(provider="claude", api_provider="deepseek", model="external-small", speed="fast"))
+        available = model_entry(dict(provider="claude", model="opus", speed="fast"))
+        with patch.dict(os.environ, {"CLAUDE_CODE_USE_FOUNDRY": "1"}):
+            review.models, review.tiers["1"] = [disabled], [available]
+            inspected = self.inspect_readonly()
+            self.assertNotIn("skipped_candidates", inspected["execution"]["reviewer"])
+            self.assertTrue(any("Foundry" in line and "default speed" in line for line in inspected["warnings"]))
+            review.models, review.tiers["1"] = [available], [disabled]
+            skipped, = self.inspect_readonly()["execution"]["reviewer"]["skipped_candidates"]
+            self.assertIn("claude@deepseek:external-small", skipped["candidate"])
+            self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", skipped["reason"])
+
     def test_native_profile_inspection_never_reads_usage_or_consumes_a_turn(self):
         """The native reserve is a launch check; inspecting ordered lists must stay static and read-only."""
         for role in ("worker", "scout", "reviewer", "sync"):

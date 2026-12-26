@@ -929,6 +929,7 @@ class HostModeTests(IsolatedRuntimeTest):
                 "/usr/bin/codex", "-c",
                 "agents.max_concurrent_threads_per_session=6", "-c",
                 "features.multi_agent_v2.max_concurrent_threads_per_session=7", "-c",
+                "features.multi_agent_v2.expose_spawn_agent_service_tier=true", "-c",
                 "features.multi_agent_v2.default_wait_timeout_ms=1680000",
             ])
 
