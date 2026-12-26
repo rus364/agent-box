@@ -1,5 +1,52 @@
 # Release notes
 
+## 0.6.5
+
+- **Work continues when a model fails.** The next model in the list takes over the
+  worker, scout, review or plan sync, keeping edits and tracker updates already
+  made. This works with every provider. A model you name yourself and the final
+  reviewer still have no substitute.
+- **Fewer refusals, more next steps.** agent-box now does the obvious thing itself:
+  - `workflow begin` starts a task from Backlog, continues your own In progress
+    task and moves to a separate worktree when the checkout has other edits.
+  - `workflow validate` merges a moved base branch in a managed worktree when there
+    are no conflicts.
+  - A launch retries when a box, cluster or host session is just starting or
+    stopping. `config apply`, MiniMax Code and Antigravity launches retry when
+    another program saves the same settings file, and keep that edit.
+  - Optional parts such as link forwarding, notifications or a locked `glab`
+    keyring no longer stop a launch. A warning says what is missing.
+  - `workspaces rm` skips a workspace in use and removes the others.
+  - Setup for another tracker provider works in a repository that is already bound.
+  - `--links` in a running box without link forwarding warns and joins it.
+  - `--help` works for every command and starts nothing.
+- **Reviews, scouts and plan sync use your session's own subagent more often.**
+  Antigravity or Freehand elsewhere in the model list no longer forces a separate
+  process: only the selected model matters. A model you name for a review or plan
+  sync, or set at launch with `--reviewer` and similar options, runs on the
+  subagent too when it is set up for that model. Reordering a list no longer turns the
+  subagent off in open sessions.
+  [Models and routing](docs/integrations/workflow.md#models-and-routing)
+- **Commands are faster.** Tracker and workflow commands ask the server and Git
+  fewer questions: `workflow inspect` took 1.9 seconds instead of 3.4 on our
+  machine, `config show` 0.4 instead of 0.7.
+- **A new workspace box starts sooner.** It was ready in 4.4 seconds instead of 7.2
+  on our machine, mostly because agent-box now asks Podman for host details once.
+- **Searching finished tasks on GitHub is faster.** On a slow connection it took 21
+  to 28 seconds instead of 41 to 81.
+- **A failed tracker search no longer discards a finished plan sync.** The result is
+  accepted with a warning. Failed reads of tasks and comments still reject it. A
+  tracker call may now take 10 minutes instead of 90 seconds; Freehand allows
+  only about 2.
+- **Shorter documentation and agent instructions.** The pages, skills and role rules
+  are about half as long, match the code and no longer contradict each other.
+- An exhausted Antigravity limit is reported as a limit, so other models can take
+  over where that is safe. A refused Freehand request shows the HTTP status.
+
+- The workspace image is rebuilt once after the update.
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions.
+
 ## 0.6.4
 
 - **MiniMax and Antigravity logins from the host work in every new box.** Sign in
