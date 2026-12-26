@@ -944,8 +944,8 @@ class ScopedImportTests(unittest.TestCase):
             original = json.loads(json.dumps(service.tasks[0]))
             importer = vikunja.Importer(service, plan, Path(tmp), project='2')
             result = importer.apply()
-            # One tree for target resolution and planning, one fresh tree after the writes.
-            self.assertEqual(service.project_reads, 2)
+            # One tree resolves the target and plans the import; without relations nothing is reread.
+            self.assertEqual(service.project_reads, 1)
             self.assertEqual(result['tasks_created'], 1)
             self.assertEqual(service.tasks[0], original)
             self.assertEqual(service.tasks[1]['project_id'], 2)

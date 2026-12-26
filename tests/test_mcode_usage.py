@@ -68,8 +68,8 @@ class MiniMaxUsageTests(unittest.TestCase):
             file.write_text(json.dumps(data))
         return directory
 
-    def test_interrupt_reaps_a_parallel_login_renewal(self):
-        """A renewal left running after Ctrl-C could still replace the account's credentials."""
+    def test_a_stopped_command_reaps_a_parallel_login_renewal(self):
+        """A renewal left running after Ctrl-C or a shell timeout could still replace the account's credentials."""
         from agent_box.config import Config, save_config
         from agent_box.external_launch import BASELINE_ENV
 
@@ -84,7 +84,7 @@ class MiniMaxUsageTests(unittest.TestCase):
 import os, signal, time
 from pathlib import Path
 Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
-os.kill(int(os.environ["USAGE_TEST_PID"]), signal.SIGINT)
+os.kill(int(os.environ["USAGE_TEST_PID"]), int(os.environ["USAGE_TEST_SIGNAL"]))
 time.sleep(30)
 """)
         executable.chmod(0o700)
@@ -101,17 +101,20 @@ agent_box.__path__.insert(0, os.getcwd())
 runtime.inside_box = lambda: False
 paths.HOST_HOME = Path.cwd()
 signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 os.environ.setdefault("USAGE_TEST_PID", str(os.getpid()))
 cli.main()
 """)
         record = executable.with_suffix(".pid")
-        for extra in ({}, {BASELINE_ENV: str(baseline)}):
-            with self.subTest(environment=extra):
+        for extra, stop in (({}, signal.SIGINT), ({BASELINE_ENV: str(baseline)}, signal.SIGINT),
+                            ({BASELINE_ENV: str(baseline)}, signal.SIGTERM)):
+            with self.subTest(environment=extra, signal=stop):
                 record.unlink(missing_ok=True)
                 try:
-                    result = subprocess.run([sys.executable, launcher, "usage", "all", "--json"],
-                                            cwd=self.root, env=env | extra, capture_output=True, timeout=5)
-                    self.assertEqual(result.returncode, 130, result.stderr)
+                    result = subprocess.run([sys.executable, launcher, "usage", "all", "--json"], cwd=self.root,
+                                            env=env | extra | {"USAGE_TEST_SIGNAL": str(int(stop))},
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 128 + stop, result.stderr)
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int(record.read_text()), 0)
                 except BaseException:

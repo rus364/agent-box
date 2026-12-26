@@ -42,6 +42,18 @@ def _shutdown():
             _stop(process, group, interrupt)
 
 
+def stop_with_command():
+    """A reader in its own session misses the signal that ends its command, such as a shell timeout."""
+    def end(number, _frame):
+        signal.signal(number, signal.SIG_IGN)
+        raise SystemExit(128 + number)
+
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        # nohup and a supervisor's own choice stay in force.
+        if signal.getsignal(number) is signal.SIG_DFL:
+            signal.signal(number, end)
+
+
 @contextmanager
 def child(command, *, start_new_session=False, interrupt=False, **kwargs):
     """Keep the child registered until its reader has reaped it, even on timeout."""

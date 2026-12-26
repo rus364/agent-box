@@ -173,6 +173,8 @@ def usage_command(args: list[str]) -> None:
         die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, agy, or all")
     if set(rest) - {"--no-cache", "--json"}:
         die("usage accepts --no-cache and --json, or --panel on its own")
+    from .usage_process import stop_with_command
+    stop_with_command()
     if rest:
         import json
         providers = usage_module.PROVIDERS if provider == "all" else (provider,)

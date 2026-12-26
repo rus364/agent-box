@@ -1253,10 +1253,14 @@ class Importer:
             place_in_bucket(self.client, *placements[action.key], task_ids[action.key])
             report["buckets_set"] += 1
 
+        edges = list(self.plan.relation_edges())
+        if not edges:
+            return report
+        # An earlier run can already have linked some of them.
         refreshed = import_inventory(self.client, self.plan, self.project)
         resolved = {**{ref: int(ref) for ref in self.plan.tracker_references()}, **task_ids}
         relations = existing_relation_keys(refreshed.tasks)
-        for base, kind, other in self.plan.relation_edges():
+        for base, kind, other in edges:
             key = f"{base}:{kind}:{other}"
             numeric_key = (resolved[base], kind, resolved[other])
             if numeric_key in relations:
