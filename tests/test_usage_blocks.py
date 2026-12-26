@@ -4,6 +4,8 @@ import io
 import itertools
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -61,6 +63,43 @@ class UsageBlockTests(unittest.TestCase):
         with mock.patch.object(usage, 'usage_snapshot', snapshot):
             found = usage.usage_snapshots(("codex", "claude"), no_cache=True)
         self.assertEqual(found, [{"provider": "codex", "no_cache": True}, {"provider": "claude", "no_cache": True}])
+
+    def test_interrupt_exits_with_a_stalled_provider_and_releases_refresh_locks(self):
+        """The interpreter must not join a stalled reader or abandon Claude's credential locks."""
+        script = """
+import os, signal, threading
+from pathlib import Path
+from agent_box import cli, usage, usage_auth
+
+refreshing = threading.Event()
+stalled = threading.Event()
+
+def request(url, body):
+    refreshing.set()
+    stalled.wait()
+
+def snapshot(provider, **options):
+    if provider == "claude":
+        path = Path("credentials.json")
+        return usage_auth.refresh(path, usage_auth.credentials(path)["claudeAiOauth"], request)
+    refreshing.wait()
+    os.kill(os.getpid(), signal.SIGINT)
+    stalled.wait()
+
+usage.usage_snapshot = snapshot
+usage.configured_usage_layout = lambda: usage.Layout({"enabled": ["claude", "codex"]})
+cli.main()
+"""
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "credentials.json"
+                original = '{"claudeAiOauth":{"accessToken":"old","refreshToken":"refresh","expiresAt":1}}'
+                path.write_text(original)
+                result = subprocess.run([sys.executable, "-c", script, "usage", "all", *flags],
+                                        cwd=tmp, timeout=4, capture_output=True)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_each_switch_gates_collection_in_both_displays(self):
         """All combinations keep enabled blocks and never touch disabled sources."""

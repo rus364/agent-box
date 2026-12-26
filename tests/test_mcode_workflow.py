@@ -906,11 +906,17 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                     adapter.writable = Mock(return_value=({}, {}, {}))
                     adapter.normalize = Mock(return_value=changed)
                 elif kind is JiraAdapter:
-                    adapter.writable = Mock(return_value=changed)
+                    adapter.binding = Mock(project="p", recursive=False)
+                    adapter.raw = Mock(return_value={})
+                    adapter.normalize = Mock(return_value=changed)
+                else:
+                    adapter.require_project = Mock()
                 with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                     role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
                     refused = role_tools.tracker(root, settings, dict(action="update", task="1", revision="r", text="new"))
                     self.assertIn("before dispatch", refused)
+                if kind is JiraAdapter:
+                    adapter.raw.assert_called_once_with(task.id)
                 self.assertEqual(client.mock_calls, [])
                 self.assertFalse((root / "tracker-pending").exists())
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from contextlib import nullcontext
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
@@ -68,8 +67,8 @@ class VikunjaAdapter:
             raise TrackerError(f"Project {project} is the root of the binding. Only a subproject can be deleted",
                                "conflict")
 
-    def writable(self, task_id):
-        raw = self.client.get(f"/tasks/{int(task_id)}")
+    def writable(self, task_id, *, expanded=False):
+        raw = self._raw_task(task_id) if expanded else self.client.get(f"/tasks/{int(task_id)}")
         self.require_project(raw["project_id"])
         return raw
 
@@ -261,7 +260,11 @@ class VikunjaAdapter:
 
     def clone_project_tree(self, source, title, progress, checkpoint, apply=False):
         from .vikunja_clone import clone
-        return clone(self, source, title, progress, checkpoint, apply)
+        try:
+            return clone(self, source, title, progress, checkpoint, apply)
+        finally:
+            # A separate apply must never inherit an earlier preview's project permissions or tree.
+            self.invalidate_projects()
 
     def inspect_staging(self, source, title, progress, target):
         """Use verified copies for the first audit only when they cover the whole staging tree."""
@@ -330,9 +333,12 @@ class VikunjaAdapter:
             raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
                                                 "run tracker resolve for user references") from None
 
-    def get(self, task_id):
+    def _raw_task(self, task_id):
         task_id = self.task_key(task_id)
-        return self.normalize(self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks"))
+        return self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks")
+
+    def get(self, task_id):
+        return self.normalize(self._raw_task(task_id))
 
     def context_neighbor(self, task_id):
         try:
@@ -477,8 +483,8 @@ class VikunjaAdapter:
             self.client.revisions[f"/tasks/{task.id}"] = task.revision
             self.client.patch(f"/tasks/{task.id}", fields, markdown="description" in fields)
         if assignments is not None:
-            # An assignment-only update has not written anything until the bulk PUT.
-            with nullcontext() if fields else write_preflight():
+            # A separate PATCH gives another writer time to change ownership.
+            if fields:
                 current = self.get(task.id)
                 self.require_project(current.project)
                 if current.assignees != task.assignees:
@@ -661,24 +667,31 @@ class VikunjaAdapter:
         return confirmed_comment(result)
 
     def relate(self, task_id, kind, other, remove=False):
-        self.writable(other)
-        raw = self.writable(task_id)
-        return self._relate(raw, kind, str(int(other)), remove)
+        other = str(int(other))
+        peer = self.writable(other, expanded=True)
+        raw = peer if str(int(task_id)) == other else self.writable(task_id, expanded=True)
+        endpoints = {str(raw["id"]): raw, other: peer}
 
-    def _relate(self, raw, kind, other, remove=False):
-        task_id = str(raw["id"])
+        def get(ident):
+            return self.normalize(endpoints[ident]) if ident in endpoints else self.get(ident)
+
+        return self._relate(raw, kind, other, remove, get=get)
+
+    def _relate(self, raw, kind, other, remove=False, *, get):
+        from .vikunja_relations import contains
+
+        task_id, other = str(raw["id"]), str(other)
         mapping = api.TASK_RELATION_KINDS
-        if kind not in mapping or str(task_id) == str(other):
+        if kind not in mapping or task_id == other:
             raise TrackerError("Invalid relation")
         relation = mapping[kind]
-        present = str(other) in {str(t["id"]) for t in (raw.get("related_tasks") or {}).get(relation, [])}
-        if present == (not remove):
-            return self.get(task_id)
+        if contains(raw, relation, other) == (not remove):
+            return get(task_id)
         if not remove and kind in ("parent", "child", "blocks", "blocked-by"):
-            origin, target = (str(other), str(task_id)) if kind in ("child", "blocks") else (str(task_id), str(other))
+            origin, target = (other, task_id) if kind in ("child", "blocks") else (task_id, other)
             parent_link = kind in ("parent", "child")
             if parent_link:
-                existing = self.get(origin)
+                existing = get(origin)
                 if existing.parent and existing.parent != target:
                     raise TrackerError("Task already has a different parent", "conflict")
             pending, seen = [target], set()
@@ -689,7 +702,7 @@ class VikunjaAdapter:
                 if node in seen:
                     continue
                 seen.add(node)
-                task = self.get(node)
+                task = get(node)
                 if parent_link and node == target and existing.project != task.project:
                     raise TrackerError("Parent and child must belong to the same project")
                 pending.extend(([task.parent] if task.parent else []) if parent_link else task.blockers)
@@ -697,11 +710,10 @@ class VikunjaAdapter:
             self.client.delete(f"/tasks/{int(task_id)}/relations/{relation}/{int(other)}")
         else:
             self.client.post(f"/tasks/{int(task_id)}/relations", {"other_task_id": int(other), "relation_kind": relation})
-        raw = self.client.get(f"/tasks/{int(task_id)}")
-        present = str(other) in {str(t["id"]) for t in (raw.get("related_tasks") or {}).get(relation, [])}
-        if present != (not remove):
+        raw = self._raw_task(task_id)
+        if contains(raw, relation, other) != (not remove):
             raise TrackerError("Relation change was not confirmed", "conflict")
-        return self.get(task_id)
+        return self.normalize(raw)
 
     def set_tier(self, task_id, tier):
         if tier not in (1, 2, 3):

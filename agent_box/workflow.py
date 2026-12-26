@@ -5826,7 +5826,8 @@ def _approve(root, binding, config, adapter, task_id, reason):
     with (lock(root, "review-budget", task=task_id),
           lock(root, "work", operation="approve", work_task=task_id)):
         task = adapter.get(task_id)
-        parent, info, current, base = resolve(root, adapter, task, config=config)
+        get = cache(adapter.get)
+        parent, info, current, base = resolve(root, adapter, task, config=config, get=get)
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
             raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before recording human acceptance")
@@ -5837,7 +5838,7 @@ def _approve(root, binding, config, adapter, task_id, reason):
         fingerprint = scope(root, base)
         reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]),
                                      states=("In progress", "In review"), checklist=False)
-        reasons += blocking_reasons(task, adapter.get)
+        reasons += blocking_reasons(task, get, known=tasks)
         if reasons:
             raise AgentBoxError("Cannot accept: " + "; ".join(reasons))
         saved = evidence(root, task, fingerprint, base)

@@ -241,13 +241,7 @@ def start(root, project, path=None, provider=None, apply=False):
         receipt["clone"] = progress
         save(path, receipt)
 
-    # Preview includes provider checks before either a receipt or tracker write.
-    result = adapter.clone_project_tree(source.project, receipt["staging_title"], receipt["clone"], checkpoint)
-    if apply:
-        if result["errors"]:
-            raise TrackerError("; ".join(result["errors"]), "conflict")
-        checkpoint(receipt["clone"])
-        result = adapter.clone_project_tree(source.project, receipt["staging_title"], receipt["clone"], checkpoint, True)
+    result = adapter.clone_project_tree(source.project, receipt["staging_title"], receipt["clone"], checkpoint, apply)
     return {**result, "receipt": str(path), "source": source.project,
             "staging_title": receipt["staging_title"], "backup_title": receipt["backup_title"]}
 

@@ -1,6 +1,7 @@
 """Subscription usage reporting for the current account."""
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import http.client
@@ -15,10 +16,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
@@ -271,18 +273,32 @@ def configured_usage_layout():
         return Layout({})
 
 
+def _read_together(reads, *, foreground=0):
+    """Leave Ctrl-C free to unwind Claude's credential locks and exit during other reads."""
+    if len(reads) < 2:
+        return [read() for read in reads]
+    results = [Future() for _ in reads]
+
+    def run(read, result):
+        try:
+            result.set_result(read())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # ThreadPoolExecutor joins even at interpreter shutdown, including stalled HTTP requests.
+    for index, read in enumerate(reads):
+        if index != foreground:
+            Thread(target=run, args=(read, results[index]), daemon=True).start()
+    results[foreground].set_result(reads[foreground]())
+    return [result.result() for result in results]
+
+
 def _read_sources(reads, report, *, concurrently):
     """Each read's result; their diagnostics follow in display order, not in order of arrival."""
     messages = [[] for _ in reads]
 
-    def run(read, found):
-        return read(found.append if report is not None else None)
-
-    if concurrently and len(reads) > 1:
-        with ThreadPoolExecutor(max_workers=len(reads)) as pool:
-            results = list(pool.map(run, reads, messages))
-    else:
-        results = [run(read, found) for read, found in zip(reads, messages)]
+    calls = [partial(read, found.append if report is not None else None) for read, found in zip(reads, messages)]
+    results = _read_together(calls) if concurrently else [call() for call in calls]
     for found in messages:
         for message in found:
             report(message)
@@ -291,10 +307,9 @@ def _read_sources(reads, report, *, concurrently):
 
 def usage_snapshots(providers, **options):
     """Each provider's snapshot in the given order, read at the same time."""
-    if len(providers) < 2:
-        return [usage_snapshot(provider, **options) for provider in providers]
-    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
-        return list(pool.map(lambda provider: usage_snapshot(provider, **options), providers))
+    providers = tuple(providers)
+    reads = [partial(usage_snapshot, provider, **options) for provider in providers]
+    return _read_together(reads, foreground=providers.index("claude") if "claude" in providers else 0)
 
 
 def collect_usage_blocks(payload=None, *, report=None):
@@ -325,6 +340,7 @@ def collect_usage_blocks(payload=None, *, report=None):
         return {key: Segment(observed[key].text if observed.get(key) else PLACEHOLDER_USAGE,
                              layout.color(key), POOLS[key]) for key in pools}
 
+    # Claude goes first so its refresh runs on the calling thread.
     reads = [partial(subscription, provider, collect) for provider, collect in (
         ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
     ) if layout.enabled(provider)]
@@ -386,11 +402,8 @@ def _command_blocks(layout, *, report, redraw):
         return Block(key, {key: segment}), diagnostic
 
     selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
-    if not redraw and len(selected) > 1:
-        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-            results = list(pool.map(named, selected))
-    else:
-        results = [named(key) for key in selected]
+    results = ([named(key) for key in selected] if redraw else
+               _read_together([partial(named, key) for key in selected]))
     if report is not None:
         for _, diagnostic in results:
             if diagnostic:
@@ -568,9 +581,20 @@ def run_usage_command(command, *, structured=True):
                                    stderr=subprocess.DEVNULL, start_new_session=True)
     except (OSError, ValueError):
         return None
+
+    # A script has its own session, so Ctrl-C can end its reader without reaching the script.
+    def stop():
+        if process.returncode is not None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
     with process, selectors.DefaultSelector() as selector:
         deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
         output = bytearray()
+        atexit.register(stop)
         try:
             selector.register(process.stdout, selectors.EVENT_READ)
             while selector.select(max(0, deadline - time.monotonic())):
@@ -583,12 +607,14 @@ def run_usage_command(command, *, structured=True):
                     raise ValueError
             else:
                 raise ValueError
+        except KeyboardInterrupt:
+            stop()
+            raise
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            stop()
             return None
+        finally:
+            atexit.unregister(stop)
     if process.returncode:
         return None
     # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.

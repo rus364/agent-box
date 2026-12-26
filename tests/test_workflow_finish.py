@@ -160,6 +160,15 @@ class ChildFinishTests(LandingCase):
         self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
         self.assertEqual(gw.local_branch_head(self.root, "ab/10-other-parent"), other_head)
 
+    def test_approval_checks_blockers_against_the_locked_tree_and_ancestors(self):
+        """A completed descendant can also be a dependency of the submitted task."""
+        done = Task("9", "1", "Done", state="Done", parent="8")
+        self.child.children = self.child.blockers = [done.id]
+        self.adapter.get.side_effect = {task.id: task for task in (self.parent, self.child, done)}.__getitem__
+        self.dispatch(["approve", "8", "--reason", "User accepted child"])
+        reads = [call.args[0] for call in self.adapter.get.call_args_list]
+        self.assertEqual((reads.count("7"), reads.count("9")), (1, 1))
+
     def test_user_acceptance_replaces_required_review_of_a_subtask(self):
         """A subtask the reviewer keeps looping on is closed by the user's explicit decision, also after a retry."""
         self.config.workflow.review.policy = "always"

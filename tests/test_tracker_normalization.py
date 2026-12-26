@@ -140,6 +140,17 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(after['description'], before['description'])
         self.assertEqual(after['labels'], before['labels'])
 
+    def test_relation_cycles_use_the_same_endpoints_as_write_authorization(self):
+        """Parent and dependency checks need one fresh pair even when refusing the inverse edge."""
+        for kind, inverse in (("parent", "child"), ("blocks", "blocked-by")):
+            with self.subTest(kind=kind):
+                self.client.reads.clear()
+                self.adapter.relate("6", kind, "8")
+                reads = [path.split("?")[0] for path in self.client.reads if path.startswith("/tasks/")]
+                self.assertCountEqual(reads, ["/tasks/6", "/tasks/8", "/tasks/6"])
+                with self.assertRaisesRegex(TrackerError, "cycle"):
+                    self.adapter.relate("6", inverse, "8")
+
     def test_mark_repeat_and_undo_preserve_backlog_and_other_labels(self):
         """The marker is processing state, not readiness or permission to replace labels."""
         before = copy.deepcopy(self.client.tasks[5])

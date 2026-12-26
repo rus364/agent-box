@@ -117,7 +117,19 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
 
     def test_native_tree_clone_preserves_source_and_repairs_only_staging_edges_and_assignments(self):
-        report = self.clone()
+        """Inspect each source once before duplication and again to verify the new copies."""
+        scans = []
+        paginate = self.client.paginate
+
+        def pages(path, params=None):
+            if path == '/tasks':
+                scans.append((self.client.duplicates, params['filter']))
+            return paginate(path, params)
+
+        with patch.object(self.client, 'paginate', pages):
+            report = self.clone()
+        for source in ('1', '2'):
+            self.assertEqual([count for count, query in scans if query == 'project_id in ' + source], [0, 2])
         self.assertEqual(self.client.duplicates, 2)
         self.assertFalse((self.root / BINDING_FILE).exists())
         for ident, original in self.source.items():
@@ -132,6 +144,16 @@ class StagingTests(unittest.TestCase):
         self.assertTrue(all(body['duplicate_shares'] for path, body in self.client.writes if path.endswith('/duplicate')))
         self.assertEqual(adoption.start(self.root, '1', self.receipt, apply=True)['project'], str(root_copy))
         self.assertEqual(self.client.duplicates, 2)
+
+    def test_a_separate_apply_rechecks_the_source_after_preview(self):
+        """An archived project must be refused before the first duplicate, even on the same adapter."""
+        adapter = self.make()
+        args = ('1', 'Staging', {'projects': {}}, lambda _: None)
+        adapter.clone_project_tree(*args)
+        self.client.projects[0]['is_archived'] = True
+        with self.assertRaisesRegex(TrackerError, 'unarchived'):
+            adapter.clone_project_tree(*args, apply=True)
+        self.assertFalse(self.client.writes)
 
     def test_a_lost_duplicate_response_is_never_retried_automatically(self):
         self.client.lose_response = True
