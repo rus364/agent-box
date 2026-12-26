@@ -84,12 +84,12 @@ class FreehandCommandTests(TestCase):
         self.assertIn("if has_group freehand", runtime.DOCTOR_SCRIPT)
         with (mock.patch.object(freehand, "check_local_mounts"),
               mock.patch.object(image_build, "probe_cli") as probe):
-            probe.return_value = (b"freehand 0.1.6\n", 0, {"BASE": "clean"})
+            probe.return_value = (b"freehand 0.2.0\n", 0, {"BASE": "clean"})
             self.assertEqual(freehand.check_image(), {"BASE": "clean"})
             probe.return_value = (b"0.1.5", 0, {})
-            with self.assertRaisesRegex(AgentBoxError, r"drift.*0\.1\.5.*0\.1\.6"):
+            with self.assertRaisesRegex(AgentBoxError, r"drift.*0\.1\.5.*0\.2\.0"):
                 freehand.check_image()
-            probe.return_value = (b"0.1.6\nsecret", 0, {})
+            probe.return_value = (b"0.2.0\nsecret", 0, {})
             with self.assertRaises(AgentBoxError) as error:
                 freehand.check_image()
             self.assertNotIn("secret", str(error.exception))
@@ -815,7 +815,7 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         self.assertIs(json.loads(snapshot.read_text())["freehand_state"], True)
         with (mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
-              mock.patch.object(image_build, "probe_cli", return_value=(b"0.1.6", 0, {})),
+              mock.patch.object(image_build, "probe_cli", return_value=(b"0.2.0", 0, {})),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as native,
               mock.patch.object(Path, "read_bytes", return_value=b"") as mounts,
               contextlib.redirect_stderr(io.StringIO()) as notices):
@@ -848,7 +848,7 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "launch_config", return_value=runtime.runtime_config_base()),
               mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
-              mock.patch.object(image_build, "probe_cli", return_value=(b"0.1.6", 0, {})),
+              mock.patch.object(image_build, "probe_cli", return_value=(b"0.2.0", 0, {})),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as native,
               mock.patch.object(Path, "read_bytes", return_value=mounted),
               contextlib.redirect_stderr(io.StringIO())):

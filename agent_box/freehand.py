@@ -17,7 +17,7 @@ from .mounts import inspected_bind_mounts, verify_mounted_object
 
 BINARY = "/usr/local/bin/freehand"
 INSTALL_ROOT = Path("/opt/agent-box-freehand")
-IMAGE_VERSION = "0.1.6"
+IMAGE_VERSION = "0.2.0"
 STATE_UNAVAILABLE = ("This box has no persistent Freehand state. Save active sessions, run agent-box stop "
                      "on the host, then start agent-box freehand or agent-box --freehand-state shell.")
 ENABLE_HINT = ("Enable box.tools.freehand in agent-box config, run agent-box build, "
@@ -25,7 +25,7 @@ ENABLE_HINT = ("Enable box.tools.freehand in agent-box config, run agent-box bui
 HOST_NOTICE = "Freehand has no sandbox. Its commands run with the caller's permissions."
 BOX_NOTICE = "Freehand commands run inside the workspace box."
 
-# freehand-ai 0.1.6 KEY_SERVICES: each one makes Freehand bill that provider's key.
+# Each entry in freehand-ai 0.2.0 KEY_SERVICES can select a provider's billing key.
 API_KEY_ENV = (
     "AIMLAPI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "AWS_BEARER_TOKEN_BEDROCK",
     "AZURE_OPENAI_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY",

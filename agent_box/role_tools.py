@@ -407,8 +407,8 @@ PAGE_RANGE_HELP = f"Use start >= 1, limit 1..{PAGE_MAX_LINES}, and offset >= 0."
 # tracker call and give managed CLIs a small margin so our own diagnostic wins.
 TRACKER_CALL_TIMEOUT_SECONDS = 600
 CLIENT_TOOL_TIMEOUT_SECONDS = TRACKER_CALL_TIMEOUT_SECONDS + 30
-# Freehand 0.1.6 stops an MCP call after a fixed 120 seconds. Its own timeout
-# leaves no receipt, which rejects the whole report, so answer before it.
+# The gate keeps Freehand 0.2.0's default 120-second MCP timeout. Answer
+# before it expires or the missing receipt will invalidate the report.
 FREEHAND_TRACKER_CALL_TIMEOUT_SECONDS = 110
 
 
