@@ -236,7 +236,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
             # The box is already gone. Keep state for a retry if a resource still needs it.
             left.append(f"{pending} ({exc})")
         return left + [str(directory) for directory in runtime.workspace_state_dirs(item.id)
-                       if directory.exists() and _has_state(directory) and directory not in keep]
+                       if directory not in keep and directory.exists() and _has_state(directory)]
 
 
 def _resolve(targets: list[str], items: list[Entry]) -> list[Entry]:

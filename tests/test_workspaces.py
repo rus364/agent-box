@@ -236,7 +236,15 @@ class RemovalTests(WorkspacesTestCase):
         entry.parent.mkdir(parents=True)
         entry.touch()
         self.removed.links.side_effect = PermissionError("denied")
-        with (mock.patch.object(links, "foreign_root", return_value=True), contextlib.redirect_stderr(io.StringIO()) as err):
+        exists = Path.exists
+
+        def denied(path, **kwargs):
+            # Python 3.11 raises here for a child of a directory it may not search.
+            if path.is_relative_to(links.LINKS_RUNTIME_DIR):
+                raise PermissionError("denied")
+            return exists(path, **kwargs)
+
+        with (mock.patch.object(links, "foreign_root", return_value=True), mock.patch.object(Path, "exists", denied), contextlib.redirect_stderr(io.StringIO()) as err):
             self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 0)
         self.assertNotIn("link", err.getvalue())
         self.assertTrue(entry.exists())
