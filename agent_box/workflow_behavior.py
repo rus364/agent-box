@@ -1,5 +1,6 @@
 """Maintained engineering guidance for each workflow role."""
 from .errors import AgentBoxError
+from .launch_options import SPEC
 
 ROLES = ("coordinator", "worker", "reviewer", "scout", "sync")
 
@@ -39,10 +40,12 @@ DELEGATION_APPROVAL = (
 )
 
 COORDINATOR_MODELS = (
-    "A model the user names for a role holds for this session until they change it: pass `--model PROVIDER[@API]:MODEL[:EFFORT]` "
-    "without `--native` on matching `workflow delegate`, `review` and `sync` launches, including an order such as \"A, then B when A "
-    "runs out\". Add `--final` to a review when it should also be the final reviewer. Never edit configuration "
-    "for this.\n"
+    "Keep each user-named role model, effort and speed for this session until changed, including an order such as "
+    "\"A, then B when A runs out\". "
+    f"Pass `--model {SPEC}` without `--native` on matching `workflow delegate`, `review` and `sync` launches. "
+    "For built-in Codex or Claude append `:fast` or `:standard` when requested, e.g. `--model codex:gpt-6.3-astra:xhigh:fast`. "
+    "Both run managed. Omit speed to inherit. A speed-only change keeps the chosen model and effort. "
+    "Add `--final` to a review when it should also be the final reviewer. Never edit configuration for this.\n"
 )
 
 ROLE_RULES = {

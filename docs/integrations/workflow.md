@@ -349,9 +349,10 @@ stops the launch.
   `for_this_session: balanced`: then run the shown `managed` command without
   `--native`.
 - **Session pins** `--worker`, `--scout`, `--sync`, `--reviewer`
-  `PROVIDER[@API]:MODEL[:EFFORT]` override the lists for a session and bypass
-  balancing. A last segment matching an effort is the effort; for a model ID
-  ending in one, append `:default` (`mcode@lab:org/model:max:default`). Other
+  `PROVIDER[@API]:MODEL[:EFFORT][:SPEED]` override the lists for a session and bypass
+  balancing. The parser reads a trailing speed first, then an effort. To keep a
+  literal suffix in the ID, append `:default` (`mcode@lab:org/model:max:default`
+  or `codex@lab:org/model:fast:default`). Other
   suffixes such as `:free` stay in the ID, except for Antigravity, where any
   suffix must be a supported effort. Antigravity Gateway connections ignore a
   pinned effort.
@@ -362,9 +363,10 @@ stops the launch.
   authors' vendors to the end of configured lists. Balance among usable
   non-authors first. Name the authors with `--author VENDOR...` (`unknown` if
   unsure). Pins, empty lists and cloud review bypass this ordering.
-- **Speed:** `inherit` (default), `standard` or `fast`. An explicit speed runs
-  managed. `fast` is accepted only for models known to support it; MiniMax,
-  Antigravity, Freehand and external APIs take only `inherit`.
+- **Speed:** `inherit` (default), `standard` or `fast`. Built-in Codex and Claude
+  run managed for `fast` and `standard` with any model ID. The provider determines
+  Fast availability and cost. MiniMax, Antigravity, Freehand and external APIs
+  take only `inherit`.
 - **Scouts** share `workflow.scout.limit` (1–16, default 3) with automatic
   summaries. Count native and managed scouts until completion. Native handoffs
   only check capacity at issue. To enforce the limit across sessions sharing
@@ -404,9 +406,12 @@ and restart Codex, or use configured candidates with `review TASK --managed`.
 
 ### Switching models during a session
 
-Ask in the conversation for a model for any role; the coordinator passes it on
-every matching launch until you change it ("A, then B when A runs out" works
-too). Nothing is saved.
+Ask in the conversation for a model, effort and optionally speed for any role.
+For example, “Use gpt-6.3-astra with xhigh and Fast for reviews” translates to
+`workflow review TASK --model codex:gpt-6.3-astra:xhigh:fast`. The coordinator
+repeats the choice on matching launches until you change it. Asking for standard
+speed keeps that model and effort. “A, then B when A runs out” works too.
+Nothing is saved.
 
 | Role | Command |
 | --- | --- |
@@ -414,7 +419,8 @@ too). Nothing is saved.
 | Reviewer | `workflow review TASK --model SPEC [--final] [--managed]` |
 | Plan sync | `workflow sync TASK --model SPEC [--managed]` |
 
-`SPEC` is `PROVIDER[@API]:MODEL[:EFFORT]`, for example `codex:gpt-6.1-sol:high`.
+`SPEC` is `PROVIDER[@API]:MODEL[:EFFORT][:SPEED]`. Effort and speed are
+independent, so `claude:opus:fast` uses the default effort.
 It replaces the role's candidates for that launch, overriding pins and tiers,
 skipping balancing, reserve and author ordering, with no fallback, even with an
 empty list. If it cannot run, correct the reported model, effort or API problem.

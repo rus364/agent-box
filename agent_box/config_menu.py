@@ -1422,7 +1422,6 @@ def edit(config, *, project=None, personal=None):
                 if chosen is not None and chosen != current:
                     provider, api, model = chosen
                     spec.update(provider=provider, api_provider=api, model=model)
-                    # Standard tests CLI and API support without imposing the fast model allowlist.
                     if speed.configuration_error(provider, {**spec, "speed": "standard"}):
                         spec["speed"] = "inherit"
                     # Antigravity lists levels per model; keep a compatible old effort and

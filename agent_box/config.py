@@ -941,7 +941,7 @@ def vendor(spec):
 
 
 def candidate_label(spec):
-    """Candidate identity and explicit speed; CLI pins accept the identity alone."""
+    """Display the speed even when the candidate inherits it."""
     api = f"@{spec['api_provider']}" if spec.get("api_provider") else ""
     return f"{spec['provider']}{api}:{spec['model']}:{spec['effort']}" + f" speed={spec.get('speed', 'inherit')}"
 

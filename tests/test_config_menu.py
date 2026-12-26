@@ -1275,10 +1275,10 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(saved.config.workflow.review.final_reviewer, final)
 
     def test_scout_speed_selects_standard_inherit_and_can_cancel(self):
-        """The speed picker has three distinct choices and cancellation preserves the candidate."""
+        """All speeds can be saved for a new model ID and cancellation preserves the candidate."""
         import curses
         config = Config()
-        config.workflow.scout.models = [{"provider": "codex", "model": "gpt-6-astra", "effort": "high",
+        config.workflow.scout.models = [{"provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh",
                                          "speed": "fast", "api_provider": ""}]
         opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
                   *select("models", ("workflow", "scout")), "\n", "\n",

@@ -211,11 +211,13 @@ configuration, travel with the session to nested launches, and appear in
 | Tracker | `--tracker URL`, `--project ID` ([details](configuration.md#session-tracker-override)) |
 | Access | `--[no-]gh-token`, `--[no-]gh-config`, `--[no-]glab-config`, `--[no-]git-config`, `--[no-]registries`, `--[no-]kubeconfigs`, `--[no-]cloud-profiles`, `--[no-]k3s`, `--[no-]links`, `--[no-]api-keys`, `--[no-]personal-browser`, `--personal-browser-profile`, `--no-browser`, `--[no-]remote-control`, `--[no-]notify` |
 
-`SPEC` is `PROVIDER[@API]:MODEL[:EFFORT]`, for example `codex:gpt-5.5:high` or
+`SPEC` is `PROVIDER[@API]:MODEL[:EFFORT][:SPEED]`, for example `codex:gpt-6.3-astra:xhigh:fast` or
 `agy@lab:gemini-test:low`. `--worker`, `--reviewer`, `--scout` and `--sync` pin
 that model outright: candidate lists and tiers choose no other. `--[no-]tiers`
 decides whether a task's tier picks the worker, sync and reviewer lists.
-Append `:default` if a model ID ends with an effort suffix. `--rounds` takes a
+Built-in Codex and Claude accept `:fast` and `:standard` with or without effort.
+Omitting speed inherits the default. Append `:default` if a model ID ends with
+a literal effort or speed suffix, as in `codex@lab:org/model:fast:default`. `--rounds` takes a
 positive integer. `--no-workflow` disables both workflow and tracker. Other
 workflow options need workflow enabled. Box-only options are refused with `--host`.
 
@@ -234,7 +236,7 @@ agent-box --host --no-tmux codex exec "run the tests"
 To pick a model for one worker or scout only:
 
 ```bash
-agent-box workflow delegate TASK --role worker --brief FILE --model codex:gpt-6.1-sol:high
+agent-box workflow delegate TASK --role worker --brief FILE --model codex:gpt-6.3-astra:xhigh:fast
 ```
 
 It overrides session pins for that call and saves nothing. See

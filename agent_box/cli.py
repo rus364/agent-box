@@ -37,7 +37,7 @@ def die(message: str) -> NoReturn:
 
 
 def usage_text() -> None:
-    from .launch_options import SPEC, help_text
+    from .launch_options import SPEC, SPEED_HELP, help_text
     agents = "|".join(LAUNCH_AGENTS)
     external = "|".join(EXTERNAL_AGENTS)
     print(f"""Usage:
@@ -69,7 +69,8 @@ and '--' ends them early. Without an agent name the default agent starts
 so an unknown word is refused as a command instead of becoming a prompt. Launch options shape only this launch. Options in the
 "for this session" groups travel with the session, are never saved, and
 'agent-box config show' inside the session lists them.
-SPEC is {SPEC}, for example claude:opus:high or agy@lab:gemini-test:low.
+SPEC is {SPEC}, for example codex:gpt-6.3-astra:xhigh:fast or agy@lab:gemini-test:low.
+{SPEED_HELP}
 Antigravity workflow roles always run managed and need CLI 1.5.30 or newer.
 Host MiniMax and Antigravity logins are forwarded into every new box while
 keeping databases, sessions and settings per workspace.

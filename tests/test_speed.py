@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_box import agent_profiles, provider_runner, routing, runtime, workflow
+from agent_box import agent_profiles, launch_options, provider_runner, routing, runtime, workflow
 from agent_box.config import Config, load_config, model_entry, save_config
+from agent_box.errors import AgentBoxError
 
 
 class SpeedTests(unittest.TestCase):
@@ -66,13 +67,8 @@ class SpeedTests(unittest.TestCase):
              self.assertRaisesRegex(provider_runner.ProviderFailure, 'BEDROCK'):
             provider_runner.check_settings(route)
 
-    def test_invalid_speed_and_unknown_models_are_rejected_before_launch(self):
-        """Malformed speed and unverified fast models must fail before launch."""
-        for provider, model in [('codex', 'gpt-5.3-codex-spark'), ('claude', 'sonnet'),
-                                ('claude', 'opus'), ('claude', 'claude-opus-4-7')]:
-            spec = dict(provider=provider, model=model, effort='high', speed='fast')
-            with self.subTest(provider=provider, model=model), self.assertRaisesRegex(provider_runner.ProviderFailure, 'supported model'):
-                provider_runner.build_command(spec, 'worker', Path('/tmp'), Path('/tmp/result'))
+    def test_invalid_speed_is_rejected_before_launch(self):
+        """A malformed speed must not silently disable Fast."""
         for value in ('true', True, False, 1, None, [], {}, ''):
             config = Config.from_dict({'workflow': {'worker': {'tiers': {'1': [
                 {'provider': 'codex', 'model': 'gpt-6-astra', 'speed': value}]}}}})
@@ -80,12 +76,15 @@ class SpeedTests(unittest.TestCase):
 
     def test_cli_roles_only_override_speed_when_requested_without_changing_effort(self):
         """Explicit speed reaches every CLI role without replacing model or effort."""
-        for provider, model in [('codex', 'gpt-6-astra'), ('claude', 'claude-opus-5')]:
-            for role in ('worker', 'scout', 'reviewer'):
+        for provider, model in [('codex', 'gpt-6.3-astra'), ('claude', 'opus')]:
+            for role in ('worker', 'scout', 'reviewer', 'sync'):
                 for speed in ('inherit', 'standard', 'fast'):
                     with self.subTest(provider=provider, role=role, speed=speed):
-                        cmd = provider_runner.build_command(dict(provider=provider, model=model, effort='high', speed=speed),
-                            role, Path('/tmp'), Path('/tmp/result'))
+                        spec = model_entry(dict(provider=provider, model=model, effort='high', speed=speed))
+                        config = Config()
+                        config.workflow.role(role).models = [spec]
+                        self.assertEqual(config.workflow.validate(), [])
+                        cmd = provider_runner.build_command(spec, role, Path('/tmp'), Path('/tmp/result'))
                         self.assertEqual(cmd[cmd.index('--model') + 1], model)
                         if provider == 'codex':
                             self.assertEqual('service_tier="fast"' in cmd, speed == 'fast')
@@ -101,6 +100,32 @@ class SpeedTests(unittest.TestCase):
                             else:
                                 self.assertNotIn('--settings', cmd)
                             self.assertEqual(cmd[cmd.index('--effort') + 1], 'high')
+
+    def test_session_pins_and_retry_specs_keep_speed_separate_from_effort_and_model(self):
+        """A copied retry must request the same tier, including for a literal model suffix."""
+        config = Config()
+        config.workflow.enabled = True
+        options, _ = launch_options.parse(['--worker', 'codex:gpt-6.3-astra:xhigh:fast',
+                                           '--reviewer', 'claude:opus:standard',
+                                           '--sync', 'codex:gpt-6.2-sol:medium:fast',
+                                           '--scout', 'codex:org/model:fast:default'])
+        launch_options.apply(config, options.overrides)
+        for role, expected in [('worker', ('gpt-6.3-astra', 'xhigh', 'fast')),
+                               ('reviewer', ('opus', 'default', 'standard')),
+                               ('sync', ('gpt-6.2-sol', 'medium', 'fast')),
+                               ('scout', ('org/model:fast', 'default', 'inherit'))]:
+            with self.subTest(role=role):
+                spec, = config.workflow.pins[role]
+                self.assertEqual((spec['model'], spec['effort'], spec['speed']), expected)
+                self.assertEqual(launch_options.parse_spec('--model', workflow.model_spec(spec)), [spec])
+
+    def test_unsupported_speed_is_not_sent_as_part_of_the_model_id(self):
+        """Reject explicit speed on an unsupported route before selecting any CLI."""
+        for text in ('codex@lab:org/model:high:fast', 'mcode:model:standard', 'freehand:model:fast'):
+            with self.subTest(text=text), self.assertRaisesRegex(AgentBoxError, 'inherit'):
+                launch_options.parse_spec('--model', text)
+        literal, = launch_options.parse_spec('--model', 'codex@lab:org/model:fast:default')
+        self.assertEqual(literal['model'], 'org/model:fast')
 
     def test_routing_and_failed_primary_keep_fallback_speed(self):
         """A fallback uses its own candidate rather than inheriting primary fast."""
@@ -151,9 +176,9 @@ class SpeedTests(unittest.TestCase):
                         agent_profiles.sync(config, codex, claude)
                         self.assertTrue(profile.exists())
 
-    def test_apply_invalid_fast_removes_only_intact_owned_profiles(self):
-        """Hand-edited config must not install invalid fast before warnings are printed."""
-        for invalid in ({'model': 'unsupported-model', 'speed': 'fast'},
+    def test_apply_non_native_speed_removes_only_intact_owned_profiles(self):
+        """Neither explicit nor malformed speed may leave a stale native profile."""
+        for invalid in ({'model': 'new-model', 'speed': 'fast'},
                         {'model': 'gpt-6-astra', 'speed': 'true'}):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
                 config = Config()

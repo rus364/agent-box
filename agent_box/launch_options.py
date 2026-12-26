@@ -16,8 +16,11 @@ from . import agy
 from .config import AGENT_EFFORTS, AGENT_PROVIDERS, API_EFFORTS, TrackerConnection, model_entry, parse_env_spec, valid_name
 from .errors import AgentBoxError
 from .external_config import EFFORTS
+from .speed import SPEEDS, configuration_error
 
-SPEC = "PROVIDER[@API]:MODEL[:EFFORT]"
+SPEC = "PROVIDER[@API]:MODEL[:EFFORT][:SPEED]"
+SPEED_HELP = ("Speed defaults to inherit. Append :fast or :standard for managed Codex or Claude "
+              "without @API. Use :default after a literal effort or speed suffix in a model ID.")
 
 
 @dataclass(frozen=True)
@@ -122,9 +125,14 @@ def spelling(option):
 
 
 def parse_spec(flag, text):
-    """Parse ``PROVIDER[@API]:MODEL[:EFFORT]`` without losing colon-bearing model IDs."""
+    """Read speed before effort so :default can escape either suffix in a model ID."""
     head, _, rest = text.partition(":")
     provider, at, api = head.partition("@")
+    prefix, colon, speed = rest.rpartition(":")
+    if colon and speed in SPEEDS:
+        rest = prefix
+    else:
+        speed = "inherit"
     model, colon, effort = rest.rpartition(":")
     if not colon or (provider != "agy" and effort not in EFFORTS):
         model, effort = rest, "default"
@@ -138,7 +146,10 @@ def parse_spec(flag, text):
         detail = (f"Use {', '.join(allowed)}" if provider == "agy"
                   else "If the suffix is part of the model ID, append :default")
         raise AgentBoxError(f"{flag}: {head} does not support effort {effort or '(empty)'}. {detail}")
-    return [model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api})]
+    spec = model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api, "speed": speed})
+    if reason := configuration_error(provider, spec):
+        raise AgentBoxError(f"{flag}: {reason}. If the suffix is part of the model ID, append :default")
+    return [spec]
 
 
 def convert(option, flag, text):

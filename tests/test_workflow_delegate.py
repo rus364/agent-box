@@ -262,6 +262,18 @@ class DelegateCommandTests(WorkflowCase):
                     run.assert_called_once()
                     run.reset_mock()
 
+    def test_fast_override_runs_managed_even_with_a_matching_native_profile(self):
+        """Native Codex would inherit the coordinator's speed and lose the user's request."""
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [candidate("codex", "gpt-6.3-astra", "xhigh")]
+            install_profiles(self.config)
+            with (self.subTest(role=role), routing_session("codex"),
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
+                result = self.delegate(role, "--model", "codex:gpt-6.3-astra:xhigh:fast")
+                run.assert_called_once()
+                route = result["route"]
+                self.assertEqual((route["model"], route["effort"], route["speed"]), ("gpt-6.3-astra", "xhigh", "fast"))
+
     def test_codex_unpinned_role_runs_a_session_pin_but_cannot_supply_default_effort(self):
         """Omitting effort can inherit the parent's override; a pinned model and effort travel as spawn options."""
         for role in ("worker", "scout"):

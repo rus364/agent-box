@@ -391,10 +391,11 @@ These are local fixtures; token savings need matched reviewer runs.
   child's service tier with the root's, and Claude profiles inherit speed.
 - Managed Codex sets `service_tier` and `features.fast_mode`; Claude passes
   `--settings '{"fastMode":...}'`.
-- Fast is accepted only for Codex `gpt-6-astra`, `gpt-5.6-sol`,
-  `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6`, `gpt-5.5`, `gpt-5.4` and Claude
-  `claude-opus-5`, `claude-opus-4-8`; unknown models are refused to avoid a
-  silent switch.
+- Built-in Codex and Claude receive the requested model ID unchanged. A local
+  allowlist would block newly available models. The provider decides whether
+  it can honor the request.
+- Session pins and one-launch `--model` use the same parser. It consumes speed
+  before effort so a final `:default` can protect either literal suffix in an ID.
 - Sources checked 2026-09-22:
   [Codex schema](https://learn.chatgpt.com/docs/config-schema.json),
   [Codex 0.155.1 native spawn](https://github.com/openai/codex/blob/rust-v0.155.1/codex-rs/core/src/agent/control/spawn.rs),

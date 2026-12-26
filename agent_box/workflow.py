@@ -43,7 +43,7 @@ from .config import AGENT_PROVIDERS, REVIEW_DISMISS, candidate_label, effective_
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
-from .launch_options import SPEC, parse_spec
+from .launch_options import SPEC, SPEED_HELP, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
                               format_limit, preflight, require_sync_coordinator, review_report, run, save_last_answer, save_private)
@@ -2647,10 +2647,12 @@ def available_providers():
 
 
 def model_spec(candidate):
-    """Format a candidate as a round-trippable ``PROVIDER[@API]:MODEL[:EFFORT]`` CLI spec."""
+    """Format a candidate for reuse with --model, preserving literal model suffixes."""
     api = f"@{candidate['api_provider']}" if candidate.get("api_provider") else ""
     effort = candidate.get("effort") or "default"
     suffix = f":{effort}" if effort != "default" or ":" in candidate["model"] else ""
+    if (speed := candidate.get("speed", "inherit")) != "inherit":
+        suffix += f":{speed}"
     return f"{candidate['provider']}{api}:{candidate['model']}{suffix}"
 
 
@@ -4113,7 +4115,7 @@ def parser():
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
             cmd.add_argument("--model", metavar=SPEC,
                              help="Run one sync with only this model: overrides pins and tiers; no fallback, "
-                                  "balancing, reserve or config change. Native needs a matching session CLI profile")
+                                  "balancing, reserve or config change. Native needs a matching session CLI profile. " + SPEED_HELP)
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
                               "record evidence with one standalone line Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED. "
                               "A managed recovery may use a scout only for an oversized FILE; the earlier report is kept")
@@ -4143,7 +4145,8 @@ def parser():
                                   "with /; repeat; . for the project). Forces managed file tools without commands. "
                                   "Omit for ordinary file and command tools (Freehand keeps scoped file tools)")
             cmd.add_argument("--model", metavar=SPEC,
-                             help="Use only this model for one launch, overriding session pins and task tiers; native only when an installed profile of this session's CLI can run it; never saved")
+                             help="Use only this model for one launch, overriding session pins and task tiers. Native needs "
+                                  "a matching session CLI profile. Never saved. " + SPEED_HELP)
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true",
                               help="Prepare the same assignment as generated file pages for the configured native profile")
@@ -4172,7 +4175,8 @@ def parser():
             cmd.add_argument("--model", metavar=SPEC,
                              help="Run one local round with only this model, at any stage: overrides pins and tiers; "
                                   "no fallback, balancing, reserve or config change; native only if an installed "
-                                  "profile of this session runs it. With --result, the model that ran the native reviewer")
+                                  "profile of this session runs it. " + SPEED_HELP +
+                                  " With --result, supply only the model ID of the native reviewer that ran.")
             cmd.add_argument("--final", action="store_true",
                              help="With final review enabled and --model SPEC, let its PASS complete the final stage")
             cmd.add_argument("--round", help="With --result, default to the pending native round. With --managed, "

@@ -20,7 +20,7 @@ Polling a cloud request, reusing an unchanged native assignment and reconciling 
 
 Read `execution.reviewer` for every round. For configured routes with `authors-required`, rerun inspect with `--author VENDOR...` for every vendor that wrote the code, including you and every worker (`codex`, `claude`, `mcode`, `agy`, `freehand` or an external API name, `@`-prefixed if it matches a CLI name or `unknown`; `unknown` if you cannot tell).
 
-- For a user-named model run `workflow review ID --model SPEC [--final]` locally without `--native`. Follow the returned route. Report failures without substitution.
+- For a user-named model run `workflow review ID --model SPEC [--final]` locally without `--native`. Include any requested speed in the launch spec, e.g. `codex:gpt-6.3-astra:xhigh:fast`. Follow the returned route. Report failures without substitution.
 - `cloud`: see Cloud.
 - `for_this_session: native`: see Native, with `native.<your provider>`.
 - For configured `managed`, `balanced` or no matching `native` key, run the `managed` command without `--native`. Any launch returning `launch: native` continues at Native step 2.

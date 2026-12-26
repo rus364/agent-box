@@ -92,7 +92,7 @@ class LaunchOptionParsingTests(unittest.TestCase):
         self.assertEqual(parse_spec("--worker", "codex@lab:org/model:minimal")[0]["effort"], "minimal")
 
     def test_an_effort_suffix_is_optional_and_a_model_may_contain_colons(self):
-        """Only a known effort is split off, so provider model IDs such as `name:free` survive."""
+        """Unreserved suffixes such as `name:free` stay in provider model IDs."""
         self.assertEqual(parse_spec("--reviewer", "claude:opus:high"),
                          [{"provider": "claude", "model": "opus", "effort": "high", "speed": "inherit", "api_provider": ""}])
         self.assertEqual(parse_spec("--worker", "codex@openrouter:deepseek/v4:free"),
