@@ -505,7 +505,7 @@ def prepare(workspace_id: str) -> None:
 def _kill(broker: int, path: Path) -> None:
     """End a broker stuck in a request, along with its callback routes. The box can also bind this socket path."""
     try:
-        if os.fsencode(path) in Path(f"/proc/{broker}/cmdline").read_bytes().split(b"\0"):
+        if {b"agent_box.links", os.fsencode(path)} <= set(Path(f"/proc/{broker}/cmdline").read_bytes().split(b"\0")):
             os.kill(broker, signal.SIGKILL)
             path.unlink(missing_ok=True)
     except (FileNotFoundError, ProcessLookupError):

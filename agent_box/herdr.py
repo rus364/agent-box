@@ -715,12 +715,15 @@ def check_admitted_access(config):
 
 
 def restrict_recovery_snapshots(config):
-    """A new box must not gain a login that was unavailable at admission."""
+    """A new box must not gain a login or link forwarding that was unavailable at admission."""
+    from . import runtime
     from .launch_options import CREDENTIAL_SNAPSHOTS
     previous = _replacing.get()
     if previous and (missing := previous.get("missing_snapshots")):
         config._missing_snapshots = list(missing)
-        for key in missing:
+        if "links" in missing:
+            runtime.withhold_box_features(config, ("links",))
+        for key in CREDENTIAL_SNAPSHOTS.keys() & missing:
             section, setting = CREDENTIAL_SNAPSHOTS[key]
             for layer in (config, config._project_base):
                 setattr(getattr(layer.credentials, section), setting, False)

@@ -404,7 +404,7 @@ class LinkPolicyTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(links, "LINKS_RUNTIME_DIR", Path(tmp))):
             links.prepare("ws")
             links.context_file("ws").write_text('{"desktop": true}')
-            with subprocess.Popen([sys.executable, "-c", stuck, str(links.endpoint("ws"))], stdout=subprocess.PIPE) as broker:
+            with subprocess.Popen([sys.executable, "-c", stuck, str(links.endpoint("ws")), "agent_box.links"], stdout=subprocess.PIPE) as broker:
                 self.addCleanup(broker.kill)
                 broker.stdout.readline()
                 with (mock.patch.object(links.time, "monotonic", side_effect=[0, 7]),

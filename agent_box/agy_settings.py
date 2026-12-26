@@ -275,9 +275,10 @@ def _ownership(path, primary, contents, *, validate=_string_list, empty=None, se
     if pending is not None:
         recorded, added = added, _published_ownership(path, added, pending, contents, validate)
         if added is None and unchanged is not None:
-            if not unchanged(validate(pending["added"], path, "pending.added")).keys() - recorded.keys():
-                # The saved file has nothing this update could have added.
-                added = recorded
+            exact = unchanged(validate(pending["added"], path, "pending.added"))
+            if exact.keys() <= recorded.keys():
+                # The saved file has nothing this update could have added, only entries it refreshed.
+                added = {**recorded, **exact}
         if added is None:
             raise AgentBoxError(f"Interrupted {provider} update in {path}. Compare ownership with {primary} before retrying.")
         if settle:

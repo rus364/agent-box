@@ -1442,14 +1442,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.assertTrue(context["host_network"])
 
     def test_stale_broker_cleanup_does_not_block_a_box_with_links_off(self):
-        """A box without forwarding has no way to reach an old broker, even when that broker stays busy."""
-        with (mock.patch.object(runtime.links, "stop", side_effect=ValueError("old broker busy")),
+        """An unusable link directory cannot hold a broker of this user, so an unrelated launch must not fail."""
+        with (mock.patch.object(runtime.links, "stop", side_effect=PermissionError("foreign directory")),
               mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
               mock.patch.object(runtime, "seed_git_config", return_value=False),
               mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
               mock.patch.object(runtime, "warn") as warn):
             runtime.ensure_workspace_container(self.spec)
-        self.assertIn("old broker busy", str(warn.call_args_list))
+        self.assertIn("foreign directory", str(warn.call_args_list))
         self.assertTrue(any(call.args[0][:2] == ["podman", "start"] for call in run.call_args_list))
 
     def test_asking_for_links_in_a_box_without_them_warns_and_joins(self):

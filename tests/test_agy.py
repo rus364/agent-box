@@ -338,6 +338,20 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertNotIn(runtime.links.SOCKET_ENV, str(launch.args[0].create_argv))
         self.assertFalse(runtime.workspace_box_policy(launch.args[0])["box"]["links"]["enabled"])
         self.assertFalse(self.config._project_base.box.links.enabled or self.config._launch["links"])
+        # A replacement for a lost box keeps that access even if the directory works by then.
+        spec = launch.args[0]
+        shared = runtime.herdr.shared_policy(spec)
+        previous = {"missing_snapshots": runtime.workspace_box_policy(spec)["missing_snapshots"],
+                    "admitted_access": runtime.herdr.admitted_access(self.config)}
+        self.config._project_base.box.links.enabled = self.config.box.links.enabled = True
+        del self.config._missing_snapshots
+        token = runtime.herdr._replacing.set(previous)
+        self.addCleanup(runtime.herdr._replacing.reset, token)
+        with (mock.patch.object(runtime.herdr, "require_recovery_terminal"),
+              mock.patch.object(runtime.herdr, "replacement_available", return_value=True)):
+            replacement = self.plan_launch(["agy", "login"]).args[0]
+        self.assertEqual((replacement.recovery_config_hash, runtime.herdr.shared_policy(replacement)),
+                         (spec.recovery_config_hash, shared))
 
     def test_state_always_mounted_and_old_box_rejected(self):
         """Every new box mounts workspace state and an old box gives stop and relaunch commands."""

@@ -1086,7 +1086,7 @@ def prepare_container_lifetime_state(
             path.mkdir(parents=True, exist_ok=True)
     # Recovery can already have withheld copies missing from the original box.
     if not herdr.recovering() or not hasattr(config, "_missing_snapshots"):
-        config._missing_snapshots = []
+        config._missing_snapshots = [key for key in getattr(config, "_missing_snapshots", ()) if key == "links"]
     git = seed_git_config(runtime_state.git, config)
     gh = seed_state_dir(
         runtime_state.gh,
@@ -1131,10 +1131,10 @@ def prepare_container_lifetime_state(
         links.prepare(runtime_state.root.name)
     else:
         # The name can be reused before the old broker's liveness check.
-        # One that cannot be ended has lost its settings and serves no link of this box.
+        # A directory this user cannot reach holds none of our brokers.
         try:
             links.stop(runtime_state.root.name)
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             warn(f"could not stop the previous link broker: {exc}")
     if config.tracker.enabled or config.workflow.enabled:
         if workflow_seed is not None:
@@ -3191,7 +3191,7 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     }
     if missing := getattr(config, "_missing_snapshots", ()):
         policy["missing_snapshots"] = missing
-        for key in missing:
+        for key in CREDENTIAL_SNAPSHOTS.keys() & missing:
             section, setting = CREDENTIAL_SNAPSHOTS[key]
             policy["credentials"][section][setting] = False
     return policy
@@ -4910,6 +4910,7 @@ def _runtime_main(
                 links.prepare_directory(workspace_identity(workspace))
             except (OSError, ValueError) as exc:
                 withhold_box_features(config, ("links",))
+                config._missing_snapshots = ["links"]
                 nested.append(f"this box starts without host link forwarding: {exc}; open displayed links manually")
         # Creation repeats this under its lock; an unreadable record is known now.
         last_box_config(runtime_state, config, require_readable=True)

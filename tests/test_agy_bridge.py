@@ -220,6 +220,21 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": own})
         self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
 
+    def test_a_save_after_a_client_refresh_keeps_the_refreshed_entry_ours(self):
+        """An update replaces last release's entry. The editor's save must not leave the new one behind for good."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        refreshed = agy_bridge.server_entry(self.isolated)
+        python, *args = agy_bridge.client_command("--agy-client", self.isolated, source="# previous release")
+        previous = {"command": python, "args": args, "disabled": False}
+        self.registry.write_text(json.dumps({"editor": True, "mcpServers": {self.isolated: refreshed}}))
+        agy_bridge.pending_registration(self.registry).write_text(json.dumps(
+            {"added": {self.isolated: previous},
+             "pending": {"before": "0", "after": "1", "added": {self.isolated: refreshed}}}))
+        self.assertEqual(agy_bridge.cleanup(self.root), [])
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"editor": True, "mcpServers": {}})
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+
     def test_editor_winning_exclusive_creation_keeps_its_identical_browser(self):
         """An editor's identical first save must never count as our successful publication."""
         write = agy_settings.write_shared_text
