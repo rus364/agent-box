@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+from . import repo_binding
 from .atomicio import atomic_write_json, read_json
 from .config import ScoutConfig
 from .errors import AgentBoxError
@@ -27,43 +28,14 @@ CHECKOUT_HASH = r"[0-9a-f]{24}"
 CHECKOUT_KEY = rf"(?:{CHECKOUT_HASH}\.)?{CHECKOUT_HASH}"
 _CHECKOUT_CONTEXT = ContextVar("workflow_checkout", default=None)
 _WORK_LOCK_NOTE = ContextVar("workflow_work_lock_note", default=None)
-_COMMON_DIRS = ContextVar("workflow_common_dirs", default=None)
 
 
 def repository_key(root):
     return hashlib.sha256(str(Path(root).resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:24]
 
 
-@contextmanager
-def one_command():
-    """Ask Git once per command which repository a checkout belongs to.
-
-    Every record, lock and receipt path starts with that answer, and heads and
-    branches move while a checkout's shared Git directory does not. The memory
-    ends with the command: a later one may find another repository at the path.
-    """
-    token = _COMMON_DIRS.set({})
-    try:
-        yield
-    finally:
-        _COMMON_DIRS.reset(token)
-
-
-def common_git_dir(root, *, environ=None):
-    from .repo_binding import git_dir
-
-    # A caller's own environment can point Git elsewhere, so only the process's is remembered.
-    known = None if environ is not None else _COMMON_DIRS.get()
-    if known is None:
-        return git_dir(root, common=True, environ=environ)
-    path = os.path.abspath(root)
-    if path not in known:
-        known[path] = git_dir(root, common=True)
-    return known[path]
-
-
 def repository_family_key(root, *, common_dir=None, environ=None):
-    return repository_key(common_dir if common_dir is not None else common_git_dir(root, environ=environ))
+    return repository_key(common_dir if common_dir is not None else repo_binding.common_git_dir(root, environ=environ))
 
 
 def family_directory(root, *, common_dir=None, environ=None):
@@ -72,8 +44,7 @@ def family_directory(root, *, common_dir=None, environ=None):
 
 @lru_cache(maxsize=8)
 def _cwd_key(cwd):
-    from .repo_binding import repository_root
-    return repository_key(repository_root(cwd, fallback=True, require_inside=True))
+    return repository_key(repo_binding.repository_root(cwd, fallback=True, require_inside=True))
 
 
 def _in_worktree_directory(path):
@@ -111,7 +82,9 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
     """Put only registered task worktrees inside the family grant."""
     if managed_main_checkout(root, environ=environ) is None:
         return None
-    return managed_checkout_key(root, common_dir if common_dir is not None else common_git_dir(root, environ=environ))
+    if common_dir is None:
+        common_dir = repo_binding.common_git_dir(root, environ=environ)
+    return managed_checkout_key(root, common_dir)
 
 
 def checkout_storage_key(root, *, common_dir=None, environ=None):
@@ -134,8 +107,7 @@ def checkout_key():
     # Resolve the current checkout because a coordinator can change directories after launch.
     cwd = Path.cwd()
     if _in_worktree_directory(cwd):
-        from .repo_binding import repository_root
-        if key := managed_storage_key(repository_root(cwd, fallback=True, require_inside=True)):
+        if key := managed_storage_key(repo_binding.repository_root(cwd, fallback=True, require_inside=True)):
             return key
     return _cwd_key(cwd) if os.environ.get(HANDOFF_DIR_ENV) else ""
 

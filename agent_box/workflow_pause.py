@@ -5,8 +5,9 @@ import subprocess
 
 from . import git_workflow as gw
 from .errors import AgentBoxError
+from .repo_binding import common_git_dir
 from .tracker.core import blocking_reasons, root_task
-from .workflow_state import common_git_dir, managed_storage_key, work_lock_holder
+from .workflow_state import managed_storage_key, work_lock_holder
 
 
 def owned_tasks(adapter, task):

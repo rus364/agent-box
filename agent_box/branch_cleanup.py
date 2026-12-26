@@ -15,8 +15,8 @@ from . import git_workflow as gw
 from .config import ScoutConfig
 from .errors import AgentBoxError
 from .git_workflow import remote_task_refs
-from .repo_binding import BINDING_FILE
-from .workflow_state import BusyWorkflowLock, common_git_dir, lock, managed_checkout_key, task_lock
+from .repo_binding import BINDING_FILE, common_git_dir
+from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_lock
 
 
 # Common generated paths can be recreated by the tools that produced them.

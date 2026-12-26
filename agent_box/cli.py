@@ -1259,14 +1259,24 @@ def main() -> None:
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return
+    from . import launch_options
+    try:
+        options, args = launch_options.parse(sys.argv[1:])
+    except AgentBoxError as exc:
+        die(str(exc))
+    if args[:1] in (["tracker"], ["workflow"]):
+        # A host session checks the invoking checkout before either command starts.
+        from .repo_binding import one_command
+        with one_command():
+            return _run_command(options, args)
+    return _run_command(options, args)
+
+
+def _run_command(options, args) -> None:
     from . import launch_options, mcode, personal_config
     try:
         personal_config.leave_session()
-    except AgentBoxError as exc:
-        die(str(exc))
-    mcode.restore_account(os.environ)
-    try:
-        options, args = launch_options.parse(sys.argv[1:])
+        mcode.restore_account(os.environ)
         if args[:2] == ["workflow", "sync"]:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
