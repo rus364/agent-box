@@ -5990,7 +5990,6 @@ def _dispatch(args, *, resolved_binding=None):
                          or args.command == "land" and args.action in ("merge", "cleanup"))
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
-    routed = root != invocation
     if root is None:
         # Outside a checkout the switches below answer first; the lookup after them names the reason.
         with contextlib.suppress(AgentBoxError):
@@ -6022,7 +6021,7 @@ def _dispatch(args, *, resolved_binding=None):
         if not reply.strip():
             raise AgentBoxError("Pass the native worker or scout reply on stdin")
         return report_checkout({"response_path": archive_delegate_reply(root, reply)}, root, invocation)
-    adapter = make_adapter(binding, config=config) if routed else make_adapter(binding)
+    adapter = make_adapter(binding, config=config)
     if args.command in ("review-result", "review-dismiss", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)

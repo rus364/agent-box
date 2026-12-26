@@ -1271,16 +1271,11 @@ def main() -> None:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
         # A redraw has its own Git budget and reads usage settings without project overrides.
-        # A version query works in a broken project. Live attach uses its admitted policy. Role guidance comes from the package.
-        if args[:1] not in (["attach"], ["statusline"], ["version"]) and args[:2] != ["workflow", "behavior"]:
+        # A version query works in a broken project. Live attach uses its admitted policy.
+        # Tracker and workflow commands follow Git to another checkout and check that one's settings themselves.
+        if args[:1] not in (["attach"], ["statusline"], ["version"], ["tracker"], ["workflow"]):
             from . import project_config
-            from .repo_binding import command_root
-
-            if args[:1] in (["tracker"], ["workflow"]) and (root := command_root()):
-                # They follow Git to another checkout and use that one's settings.
-                project_config.load(project_config.effective_path(root))
-            else:
-                project_config.load()
+            project_config.load()
     except AgentBoxError as exc:
         die(str(exc))
     from .paths import PACKAGE_ROOT
