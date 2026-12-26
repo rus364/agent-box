@@ -14,20 +14,19 @@ image; this needs no change to existing box runtimes.
 
 ## Credential copies
 
-Git, `gh`, `glab`, registry, kubeconfig and cloud credentials reach a box as
-filtered private copies, never bind mounts of host files: the host stays the source
-of truth and box changes are discarded. Git, `gh` and `glab` copies are writable;
-the others are read-only unless a tool must write refreshed tokens. A box keeps its creation-time selection, and copies that
-expire quickly (registries, kubeconfigs, cloud) are re-rendered at every launch.
+Private copies keep changes off the host. Git, `gh` and `glab` get writable
+snapshots at creation. Short-lived registry, kubeconfig and cloud credentials
+refresh on launch with the box's original selection. Only the cloud tools need
+writable copies for renewal.
 
-- **GitHub token** is forwarded by name, so it never appears in argv. An earlier
-  design forwarded it whenever `gh` was authenticated, which gave every box a
-  credential nobody asked for.
+- **GitHub token** forwarding requires opt-in to avoid granting every box access
+  just because `gh` is signed in. Passing it by name keeps it out of argv.
 - **GitLab.** Keyring tokens are read with the host `glab` against a minimal
   private config. Refresh tokens never enter a box, because sharing a rotating one
   could invalidate the host or another box.
-- **Registries** and **kubeconfigs** are never merged: merged lookups silently take
-  the first match and can reach the wrong registry or cluster.
+- **Registries** preserve each client's lookup order to avoid changing which
+  login wins. **Kubeconfigs** stay separate because identical context names
+  could otherwise route commands to another cluster.
 - **AWS.** Cache file names follow AWS CLI v2 internals (`SSOTokenLoader`,
   `generate_login_cache_key`), which are private conventions; revalidate them when
   the CLI changes. Live SSO, refresh, role assumption and EKS need a separately
@@ -64,8 +63,8 @@ mounted directory, so the box cannot change it. Callbacks reach the box through
 ## External API providers
 
 Routes and records carry the API name and an endpoint fingerprint, never keys or
-key fingerprints. A native child runs on the session's endpoint and key, so a
-candidate on another API runs managed. A native review is recorded on trust.
+key fingerprints. For candidate selection see the
+[native launch contract](native-launch.md).
 Claude's Agent tool accepts only model aliases and the session effort variable
 overrides profile effort, which is why `ext` maps aliases to the session model.
 
@@ -80,8 +79,9 @@ The image gives Codex's bundled `bwrap` an empty file-capability set when the
 `podman` group is on, so ambient capabilities clear when it runs and its sandbox
 starts; clearing them around the whole Codex process would break nested user
 namespaces under `no-new-privileges`. `python3 tests/smoke_codex_sandbox.py
---podman on|off` checks it without a model. `sh tests/smoke_nested_podman.sh` in an
-enabled box checks a real build, run, ports and volumes (it downloads Alpine).
+--podman on` checks it inside an enabled box without a model (use `off` for a
+disabled box). `sh tests/smoke_nested_podman.sh` in an enabled box checks a real
+build, run, ports and volumes (it downloads Alpine).
 
 ## Developing agent-box inside agent-box
 
@@ -105,10 +105,24 @@ path isolation, because agent directories mounted from the host are the host's f
 
 ## Real CLI checks
 
-These are opt-in and run disposable fixtures, not real accounts:
+These opt-in checks use disposable fixtures and synthetic accounts.
 
-- `python3 tests/smoke_mixed_workflow.py --help` drives a tracked task through the
-  installed CLIs.
+- With Codex and `agy` on PATH, run the mixed workflow from the host checkout.
+  Codex and MiniMax coordinators test MCP transport. Claude and Antigravity
+  exercise the launcher. `--landing github` simulates a PR.
+
+  ```sh
+  python3 tests/smoke_mixed_workflow.py --run --mode host --coordinator codex --landing local
+  ```
+
+  In a disposable box, `--mode box` requires `--work-store` pointing to an empty
+  private bind outside home. For `--coordinator agy` also pass `--agy-home
+  /tmp/ab-flow-agy`. Set that path as the fixture user's home in `/etc/passwd`.
+  It must contain only an empty writable `.gemini` bind. Use mode 0700 for both
+  directories. Only that coordinator accepts `--reviewer mcode`.
+- With Node and `mcode` on PATH, `python3 tools/mcode_memory_fixture.py`
+  compares parent and child memory policies. Separate IDs alone cannot prove
+  independent review.
 - `AGY_GATEWAY_TEST_BINARY=/path/to/agy PYTHONPATH=tests python3 -m unittest
   test_agy_gateway.GatewayStreamTests.test_native_gateway_streams_to_the_same_loopback_routes`
   checks Gateway requests with the real binary.

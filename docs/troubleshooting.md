@@ -15,8 +15,8 @@ install command for your distribution, the required version, or the `usermod`
 line that adds a subordinate UID/GID range. See
 [requirements](installation.md#requirements).
 
-**Claude or Codex is not signed in.** Log in with the CLI on the host. The box
-uses the same agent state.
+**Claude or Codex is not signed in.** Check `claude auth status` or
+`codex login status` on the host and sign in there. The box shares that state.
 
 **MiniMax Code has no login.** Run `mcode login` on the host or in the box. If a
 launch warns that an `auth/` directory was not forwarded, such as a dangling
@@ -26,7 +26,8 @@ symlink or a file in its place, fix that host path. See
 **Antigravity has no account in a box.** Run `agent-box agy login --status` in
 the same workspace. A locked system keyring is not unlocked for you: unlock it
 and relaunch, or run `agent-box agy login` in the box. Gemini API-key billing
-needs `--env GEMINI_API_KEY`. See [Antigravity CLI](usage.md#antigravity-cli).
+needs an [environment grant](usage.md#extra-environment-variables) for
+`GEMINI_API_KEY`. Named endpoints use their connection key.
 
 **A box has no MiniMax or Antigravity login although the host has one.** A box
 created before login forwarding lacks the mounts. Save your sessions, run
@@ -37,9 +38,11 @@ created before login forwarding lacks the mounts. Save your sessions, run
 then run `agent-box config apply` on the host. If a running box still has the old
 directory mounted, restart it.
 
-**An Antigravity workflow role stops although `agy` exited zero.** A denied tool,
-an incompatible model or an incomplete answer invalidates the role. Read the
-attempt diagnostics, supply explicit worker write paths and pick a single model.
+**An Antigravity role stops although `agy` exited zero.** A clean tool refusal
+can leave a reviewer or scout answer usable. A completed or still-open
+unauthorized call, unconfirmed write or incomplete answer invalidates it.
+Check the attempt diagnostics and model. Omit `--write-path` for workers
+that need project commands.
 See [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles).
 
 **`gh` is unauthenticated in the box.** That is the default. See

@@ -1,10 +1,9 @@
 # Integrations
 
-Each integration is independent and agent-box works without any of them. What
-exposes a credential or widens what an agent can reach starts off, except agent
-logins from the host, Git identity and the provider transport variables. Also on
-by default are the status line, Claude skill links, tool skills and Herdr Desktop
-setup. Set them in `agent-box config`; some can also be set
+Boxes share [agent state and logins](../security.md#what-a-box-can-reach) and
+forward Git identity and provider transport variables by default. Claude's
+status line, skill links, tool skills and Herdr Desktop setup also start on.
+Use `agent-box config`. Some options can also be set
 [per repository](../configuration.md#project-configuration) or in
 [personal settings](../configuration.md#personal-project-settings).
 

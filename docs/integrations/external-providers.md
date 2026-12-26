@@ -2,16 +2,17 @@
 
 Use your own API keys and endpoints, for launches and workflow roles. In
 `agent-box config` → **Agents** → **External APIs** → **Add provider**, choose a
-name such as `deepseek`, enter the key and set the URL of each CLI you use
+name such as `deepseek` (`[a-z][a-z0-9_-]{0,47}`), enter the key and set URLs
 (HTTP(S), without credentials, queries or fragments). Add models under **Models**,
 enable the connection and save; new connections start disabled. All CLIs of a
 connection share its key and model list. Antigravity Gateway uses the MiniMax
 Chat Completions URL; Freehand uses that or the Claude URL.
 
 Keys are stored in the global `config.json` (mode 0600), masked in the menu and
-`config show`, and passed by environment or private files. Only enabled connections
-enter session snapshots. Projects may pick `api_provider` in workflow candidates but
-cannot define connections, URLs or keys.
+`config show`, and passed by environment or private files. Session snapshots
+include all enabled connections and keys. An `ext NAME freehand` snapshot omits
+the selected key wherever reused and passes it by environment. Projects can pick
+`api_provider` in workflow candidates but cannot define connections, URLs or keys.
 
 ## Provider model lists
 
@@ -19,17 +20,18 @@ Opening a provider or its models asks the provider for its list: `GET {Codex
 URL}/models`, then `GET {Claude URL}/v1/models`, then the MiniMax format
 (Antigravity Gateway shares it); only an explicit Gemini URL adds
 `GET {agy URL}/v1beta/models`, keeping models that support `generateContent`. The
-first successful list is used. The key travels only in request headers and further pages
-are followed only on the configured host; a failure
-leaves manual entry. A listed model is a suggestion, not proof your account may use
-it.
+first successful list is cached in the menu. Requests send the key in headers.
+Pagination stays on the same scheme and host (20 pages, five seconds each).
+If discovery fails, use **Add model**. **Use as default** sets the ID for
+each CLI whose syntax accepts it.
 
 - **Add from provider list** adds chosen models with the published name, efforts,
   context window, output limit and input modalities.
-- **Sync all models from API** (**S**) makes the draft's IDs match the complete
-  response: adds, refreshes, and removes absent IDs, including manual ones and
-  defaults pointing at them. An incomplete or invalid response, or an incompatible
-  workflow effort, changes nothing.
+- **Sync all models from API** (**S**) fetches again. Only an initial 404, 405
+  or 501 tries the next endpoint. Sync replaces published fields, preserves
+  surviving overrides and defaults, and removes absent IDs (even manual ones)
+  and their defaults. A complete empty list clears the catalog. Incomplete or
+  invalid data or an incompatible workflow effort changes nothing.
 - **Update from API** replaces one model's published fields, including your edits
   to them.
 
@@ -38,7 +40,8 @@ values. Check that a chosen model supports the client's API. Routers
 `openrouter/free` and `openrouter/auto` import only their labels, because their
 limits describe no fixed model. Published limits are advertised values, not
 guarantees; missing or invalid limits stay unknown, and a reasoning flag alone gives
-no effort levels.
+no effort levels. Published mandatory reasoning excludes `none` unless
+overridden manually. No compatible published levels means client default only.
 
 **Model defaults** on the connection set a context window, output limit,
 modalities, efforts or preferred effort once. Priority per field: your manual model
@@ -63,9 +66,11 @@ agent-box --host ext deepseek claude -p 'Inspect this repository'
 
 The connection must set an endpoint for the CLI. Without `--model` the CLI's
 `default_model` is used, otherwise the first ID it accepts; set a default to be
-explicit. A manual, unlisted ID uses the connection defaults. Codex gets its own
-model catalog and Claude a model picker whose Default is your model. In a box,
-host-local API addresses map to `host.containers.internal`. Fresh Codex
+explicit. An empty catalog needs `--model`. Unlisted IDs use connection defaults.
+On the default box network, host-local addresses map to
+`host.containers.internal` and local DNS names keep their spelling for TLS.
+
+**Codex** gets a model catalog. **Claude** gets a replacement picker. Fresh Codex
 `exec`/`review` and Claude `-p` work; service, auth, resume, cloud and background
 commands, conflicting profiles or API overrides and Claude `--settings` are refused.
 Put a literal prompt after `--` if it looks like an option.
@@ -79,10 +84,11 @@ agent-box ext lab mcode --model org/model
 agent-box --host ext lab mcode exec --model org/model --effort high 'Read README.md'
 ```
 
-Each run uses a disposable profile with one model, the advisor off and no saved
-account or history. Attach still works. Efforts are low, medium, high, xhigh (Google
-up to high); `#thinking` or `#none-thinking` select the variant. Set limits and
-effort in model settings and leave the endpoint `env` empty.
+Only the TUI and `exec` work. Each disposable profile has one model, the advisor
+off and no saved account or history. Attach still works. Efforts are low,
+medium, high, xhigh (Google up to high). Append `#thinking` or `#none-thinking`
+only at launch. The latter suppresses inherited effort and conflicts with
+explicit effort or mandatory reasoning. Leave the endpoint `env` empty.
 
 **Freehand.** The connection's `mcode.url` with `openai-completions` selects the
 OpenAI Chat route (include the version, such as `/api/paas/v4`), otherwise
@@ -99,10 +105,11 @@ Effort is sent only when you ask for `none`, `low`, `medium`, `high`, `xhigh` or
 `max`. The launch notice names the connection that pays; check with the issuer
 whether the key is metered or a plan, quota is unknown. Inherited provider keys are
 removed and a failed request never switches accounts. Resume with the same
-connection; `--resume` needs an ID, and `-c` only when every session in the directory
-used the same connection and URL. OpenCode Go does not work with Freehand (it needs
-a header Freehand cannot send). Kimi Code and GitHub Copilot are unverified, and a
-Claude subscription cannot pay for the Anthropic API. For ChatGPT billing use
+connection, provider and URL. Use `--resume` with a unique ID prefix from
+`agent-box freehand sessions`, or `-c` only if every session in the directory
+matches. The saved model stays unless you pass `--model`. Freehand cannot send
+OpenCode Go's required `x-opencode-session`. Kimi Code and GitHub Copilot are
+unverified. A Claude subscription cannot pay for the Anthropic API. For ChatGPT use
 [`agent-box freehand`](../usage.md#freehand) and keep metered keys out of it.
 
 **Antigravity Gateway.** Leave `agy.url` empty, set **MiniMax Code** to
@@ -116,9 +123,9 @@ agent-box ext opencode agy --model subq-savant-1.4-free  # mcode.url https://ope
 
 <a id="gateway-effort"></a>
 
-Antigravity accepts only the first 32 Gateway models (agent-box sends your choice
-first) and rejects `--effort` for all of them, so the workflow picker offers only
-`default`, and managed launches omit it.
+Antigravity 1.6.0 accepts 32 Gateway models and rejects `--effort`. Agent-box
+sends your choice first, gives each launch its own `x-opencode-session` header,
+offers only `default` in workflow and omits effort on managed launches.
 
 **Antigravity with Gemini.** Set `agy.url` to a versionless Gemini-compatible base
 URL such as `https://gateway.example/gemini` (Antigravity appends `/v1beta`); it
@@ -131,17 +138,21 @@ agent-box --host ext lab agy --model gemini-test --effort low --output-format js
 
 A named Antigravity run uses temporary settings and your native history. In print
 mode put the prompt right after `-p`, `--print` or `--prompt`, or use
-`--print='text'`. Other standalone arguments, resume, Remote Control, custom
-settings and explicit modes are unavailable.
+`--print=--help` for a literal flag. Positional arguments, `--`, resume,
+Remote Control, custom settings and explicit modes are unavailable.
 
 ## Native Codex options
 
 The Codex endpoint has two JSON objects with native Codex names:
 `provider_options` extends `model_providers.<id>` (query parameters, headers,
 retries, timeouts, transport) and `config` sets session options such as
-`web_search`. **Save and apply** validates them. Put secret headers in
-`env_http_headers` and their values in the endpoint's masked `env`; there is no
-variable expansion. Use JSON objects for TOML tables, not dotted keys.
+`web_search`. **Save and apply** validates them. Use nested objects for TOML
+tables. There is no variable expansion.
+
+**Keep secrets out of `query_params` and session settings.** They appear in CLI
+arguments (`-c`). Literal `http_headers` values move into the environment at
+launch but remain visible in the editor. Use `env_http_headers` with values in
+the endpoint's masked `env`. Headers cannot override authentication.
 
 ```json
 {
@@ -163,8 +174,8 @@ effort, then `-c` or workflow effort. Managed Codex roles use `provider_options`
 from `config`, only `model_context_window`, `model_auto_compact_token_limit`,
 `model_reasoning_effort`, `model_reasoning_summary`, `model_verbosity` and
 `model_supports_reasoning_summaries`, so your tools, plugins and MCP commands stay
-out of role launches. Leave context and compaction overrides unset to use each
-model's values.
+out of role launches. Managed Codex also uses `--ignore-user-config`. Leave
+context and compaction overrides unset to use each model's values.
 
 Endpoint and model `env` cannot set XDG directories, `HERDR_APP_HOME`,
 `MINIMAX_DATA_DIR`, `MAVIS_DATA_DIR` or `MINIMAX_PROFILE`, API credentials, endpoint
@@ -192,14 +203,19 @@ Gemini accepts `default`, `low`, `medium`, `high`, `xhigh` and `max`.
 Per-CLI settings live in the entry's `codex` and `claude` objects. Both accept
 `auto_compact_token_limit` and `env`. `codex` also accepts
 `supports_parallel_tool_calls`, `supports_reasoning_summaries` and `metadata` (other
-native catalog fields; set `"apply_patch_tool_type": "freeform"` there if the
-endpoint supports Codex's patch tool). `ANTHROPIC_CUSTOM_HEADERS` is reserved. Claude's auxiliary model variables, such as
-`CLAUDE_CODE_SUBAGENT_MODEL` and `ANTHROPIC_SMALL_FAST_MODEL`, stay yours. `env`
-values are masked and apply to that CLI only; a model's `env` overrides the
-endpoint's.
+native fields only). In `metadata`, change `apply_patch_tool_type` from `null`
+to `"freeform"` only if supported. Codex ignores `max_output_tokens`. Claude
+has no input modality setting. `ANTHROPIC_CUSTOM_HEADERS` is reserved. You can
+set `CLAUDE_CODE_SUBAGENT_MODEL` and `ANTHROPIC_SMALL_FAST_MODEL` independently.
+
+For Codex and Claude, model `env` overrides endpoint `env`. Managed roles ignore
+both sources of `PATH` and `GIT_*`. Nested launches restore the original API
+environment. Freehand ignores endpoint and model `env` and strips inherited
+provider keys. Restart with `--model` to change model-specific variables.
 
 ```json
 {
+  "version": 4,
   "agents": {"external_apis": {"deepseek": {
     "enabled": false,
     "api_key": "",
@@ -216,12 +232,13 @@ endpoint's.
 ```
 
 Claude gets `context_window` as `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and the
-compaction limit (below the window) as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; known
-Claude model IDs keep their native rules, and a configured ID never carries `[1m]`
-(add it in `--model` to request it). Claude uses at most 32,000 output tokens for
-unknown models, so a larger published ceiling does not raise it. Its picker does not
-rerun agent-box, so **restart with `--model` to switch between models with different
-limits**. See [Claude context rules](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id).
+compaction limit (below the window) as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+Known Claude models retain native rules. Add `[1m]` only on `--model` to skip
+the generated context override. Generated `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+caps at 32,000. Existing context/output variables win over generated defaults.
+`/effort` can change an interactive default, but explicit `--effort` pins it.
+The native picker may offer unsupported levels. See
+[Claude context rules](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id).
 
 ## Workflow
 
@@ -229,18 +246,17 @@ Workflow candidates take their context, compaction and tool settings from the
 matching catalog entry; `config show`, `apply`, launch and `workflow inspect` warn
 when there is none. Pick a candidate under **Model** in any role list (and
 `tiers.N`), from built-in and enabled-API models; custom IDs are allowed for any
-enabled API. API and model are saved together.
+enabled API. Project overrides save and reset API and model together.
 
 ```json
-{"workflow": {"worker": {"models": [
+{"version": 2, "workflow": {"worker": {"models": [
   {"provider": "codex", "api_provider": "deepseek", "model": "your-model-id", "effort": "default", "speed": "inherit"}
 ]}}}
 ```
 
-A native subagent runs on its parent's API, so a candidate on another API runs as a
-managed CLI process; so do configured candidates from external sessions, and
-Antigravity and Freehand candidates always. A changed or disabled connection or a
-missing key fails before anything runs. With an empty reviewer list, only Codex and
+Candidates naming an API and configured candidates in external sessions always
+run managed, as do Antigravity and Freehand candidates. Changed or disabled
+endpoints and missing keys block launch. With an empty reviewer list only Codex and
 Claude can start a fresh native reviewer on their own API; MiniMax, Antigravity and
 Freehand coordinators need a configured managed reviewer. External candidates ignore
 subscription usage and fast mode. See

@@ -51,10 +51,10 @@ visible. The Codex **Provider options** and **Config** editors show all text,
 including literal header values, so put secret headers in `env_http_headers` (see
 [native Codex options](integrations/external-providers.md#native-codex-options)).
 
-Inside a box the saved file is not mounted. `agent-box config apply` there applies
-only skills and agent profiles from the session, and leaves host-only parts
-(delegation grant, notifications, hooks, status line, credentials and skill links)
-alone. The interactive menu refuses in a box.
+Inside a box or a host session without the saved file, `agent-box config apply`
+applies only skills and agent profiles from the snapshot. Host-only integrations
+stay untouched. With the file available in a host session, use the global menu's
+**Save and apply** or apply outside the session to update Antigravity too.
 
 **Usage** is described under
 [usage limits](usage.md#usage-limits-and-the-status-line); **R** on the root row
@@ -81,8 +81,9 @@ confirm access, quota or effort. See
 with configured providers and fallbacks for all four roles in all projects. Read
 [delegation approvals](integrations/workflow.md#delegation-approvals) first.
 
-**Text delivery.** `workflow.text_max_bytes` (65,536 bytes) limits one delivery
-and `workflow.text_retention_days` (7) sets how long it is kept. Both are global.
+**Text delivery.** `workflow.text_max_bytes` (65,536 UTF-8 bytes) limits one
+delivery. `workflow.text_retention_days` (7) fixes expiry at creation. Both are
+global and must be positive.
 See [text delivery](integrations/workflow.md#text-delivery).
 
 **Engineering guidance.** `agent-box workflow behavior --role
@@ -100,15 +101,18 @@ Workflow → Project text:
   inherits `workflow.language`; with both empty, new tasks use your interaction
   language and existing tasks keep their own.
 
+A minimal `.agent-box.json` can set both languages.
+
 ```json
-{"workflow": {"language": "English", "tracker_language": "Russian"}}
+{"version": 2, "workflow": {"language": "English", "tracker_language": "Russian"}}
 ```
 
 Global and project values merge per field. Resetting a project override inherits
 again; an explicit empty tracker override falls back to the engineering setting.
 Each value is one line of at most 40 characters. `agent-box tracker status` reports
 `language`; `workflow inspect` shows `configuration.tracker_language` and
-`configuration.engineering_language`. Tracker settings also apply without workflow.
+`configuration.engineering_language`. `configuration.language` shows the base
+value or null. Tracker settings also apply without workflow.
 A rewritten task description is saved wholly in the tracker language; nothing else
 is translated. Coordinators answer you in your language, and briefs, reports and
 CLI output stay in English.
@@ -124,16 +128,24 @@ terminal):
   toggles it, and applying again keeps that choice.
 - `agents.agy.workflow_permissions` adds the workflow and tracker commands, routine Git
   commands and the workflow state directory to Antigravity's allow list, so
-  its sandbox can work in an opted-in checkout. In a linked worktree it also adds
-  the common `.git` directory. A session with `--settings` keeps its own policy.
-  The workflow directory must be dedicated to agent-box. To use another, set
-  `AGENT_BOX_WORKFLOW_STATE` in the host shell before both `config apply` and
-  the launcher.
+  its sandbox can work in an opted-in checkout. At launch from the host, a
+  linked worktree gets the common `.git` grant only for ordinary Git metadata
+  you own, with a matching backlink and no group or other writes. In a box
+  keep the directory on a writable bind at the same host path. If verification
+  fails, launch can continue without the grant. Remove covering read-only
+  mounts and recreate the box.
+  A session with `--settings` keeps its own policy.
+  Choose a dedicated directory you own, outside personal configuration, without
+  links or shared writes. Use only ASCII letters, digits, spaces and `._-/`.
+  Set `AGENT_BOX_WORKFLOW_STATE` in the host shell before
+  both `config apply` and launch. Session overrides cannot change it. A missing,
+  stale or overlapping workflow bind drops file grants but keeps command rules.
 
 agent-box records what it adds and removes only unchanged entries on disable or
 uninstall. A rule you remove in Antigravity stays removed until
-`agent-box config apply`. A new conversation is refused when managed rules grant
-more than you saved; resolve what `agent-box config check agy` reports and apply.
+`agent-box config apply` or package refresh. Excess managed grants block new
+conversations. Login and listing still work. Repair conflicts reported by
+`agent-box config check agy` and apply again.
 After replacing a mounted directory, or for a box on an older runtime, run
 `agent-box stop` and relaunch. If local Podman cannot verify which boxes are live,
 profile changes stay pending: restore access and apply again.
@@ -165,11 +177,11 @@ agent-box config proposal apply   # in your own host terminal; review and confir
 | Tool skills | on | [Skills for enabled tools](integrations/skills.md#tool-skills) |
 | Herdr Desktop | on in a verified Desktop terminal | See the [Desktop guide](integrations/herdr.md) |
 | Image tool groups | `analysis`, `kubernetes` | What the [image](image.md) includes |
-| Everything else | off | Credentials, tracker, workflow, browser, k3s, kept Podman data, audio, notifications and other [integrations](integrations/README.md) |
+| Optional access | off | Credential forwarding switches, tracker, workflow, browser, k3s, persistent Podman data, audio and notifications |
 
 Host MiniMax and Antigravity logins are forwarded into every new box without a
-setting. In an enabled workflow, auto-push is on and `workflow.reserve_percent`
-is 5; see [model routing](integrations/workflow.md#models-and-routing).
+setting. In an enabled workflow, `workflow.auto_push` is on and
+`workflow.reserve_percent` is 5. See [model routing](integrations/workflow.md#models-and-routing).
 
 ## Environment variables
 
@@ -190,7 +202,8 @@ Choices for one launch are [session options](usage.md#session-options).
 worktree root, also from subdirectories; outside Git it uses the current
 directory. A task worktree without its own file reads the main checkout's, which
 `config describe` names; saving creates the task checkout's own file and leaves
-the main one unchanged. The global menu also opens it under **Project settings**.
+the main one unchanged. Save global edits before opening **Project settings**
+from the global menu or discard them when prompted.
 
 ```json
 {
@@ -315,8 +328,8 @@ works with any provider. Neither changes a file.
 Each launch renders an immutable snapshot of its settings, so a later global apply
 or another project cannot change an active session. A box mounts only its own
 workspace's snapshots. With tracker and workflow off it holds no tracker or GitHub
-account, but it does hold the keys of enabled
-[external APIs](integrations/external-providers.md) for that box's sessions.
+account. See [external APIs](integrations/external-providers.md) for which keys
+reach the snapshot.
 
 ## Set up a project with an agent
 
@@ -326,7 +339,7 @@ the repository and settings, recommends values and previews changes for your
 approval, including tracker binding and workflow instructions when enabled. It
 changes settings only through checked commands:
 
-```bash
+```text
 agent-box config describe [PATH]    # settings as JSON, secrets redacted
 agent-box config set --project [--dry-run] PATH=JSON... [--reset PATH]...
 agent-box config set --global [--dry-run] PATH=JSON... [--reset PATH]...
@@ -334,13 +347,15 @@ agent-box config proposal [apply | discard]
 ```
 
 For external APIs, `config describe agents.external_apis[.NAME[.models[.ID]]]`
-shows each level; describe an exact `default_model` path to see an endpoint's
-choices. For [personal settings](#personal-project-settings) the agent gives you
+shows each level. Keep dots in model IDs. Describe an exact path such as
+`agents.external_apis.NAME.codex.default_model` to see choices. For
+[personal settings](#personal-project-settings) the agent gives you
 the `config set --personal` command to run yourself.
 
 Project changes are validated as a whole and saved with a diff. An agent never
 writes global settings: `config set --global` records a proposal in the checkout's
-`.git/agent-box/`, showing `<unknown>` for values the session cannot see. You run
+`.git/agent-box/`. `<unknown>` means the saved value is hidden or the session
+already sees the proposed value. Run
 `agent-box config proposal apply` on the host; it rechecks, shows the changes and
 applies only after you answer yes. Credentials, tokens, API keys, environment,
 installation settings, tracker connections, proxy settings, external API switches,
@@ -352,4 +367,5 @@ use `agent-box config`.
 **Workspace box → Network** groups publications, host services and network mode,
 see [workspace networking](networking.md). Model and quota probes and managed
 roles use the session's proxy and CA variables, including those from `box.env.set`
-and `AGENT_BOX_ENV_*`; the configured agent proxy wins for HTTP(S) and bypass.
+and `AGENT_BOX_ENV_*`. Relative CA paths resolve from the calling directory.
+The configured agent proxy wins for HTTP(S) and bypass.

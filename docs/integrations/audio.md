@@ -12,9 +12,9 @@ agent-box claude
 
 `/voice` also needs a Claude.ai login, not an API key. The host needs PulseAudio
 or PipeWire's `pipewire-pulse`, serving `/run/user/<uid>/pulse/native`. If that
-socket is missing when a box is created, the box starts without sound and each
-launch warns. A running box refuses a launch after the switch or the socket
-changes: run `agent-box stop`.
+socket exists at creation, the box gets the socket directory and `PULSE_SERVER`.
+Otherwise the launch warns and starts without sound. Run `agent-box stop` and
+relaunch after changing the switch or to pick up a missing mount.
 
 ## What it exposes
 
@@ -25,15 +25,15 @@ passed through.
 
 ## Codex voice during a long turn
 
-Codex CLI can hide an active turn's commentary while voice is active and hold the
-final answer until the turn finishes. Close `/voice`, ask for a typed status and
-let the turn finish; use a fresh text turn if the answer is still missing. Silence
+Codex CLI 0.178.0 can hide commentary even after voice closes and hold a final
+answer while voice is active. Close `/voice`, ask for a typed status and let the
+turn finish. Use a fresh text turn if the answer is still missing. Silence
 does not mean a managed worker stopped: if its launcher exited, wait for the
 original run if possible and check the checkout before delegating again.
 
 ## Antigravity remote microphone
 
-`agy mic-serve` serves this machine's microphone to an Antigravity CLI on another
+`agy mic-serve` (1.5.30) serves this machine's microphone to Antigravity on another
 host and listens on loopback (`127.0.0.1:4713`) by default; see
 `agy mic-serve --help` on the microphone host. The **Audio** switch does not start
 it.

@@ -23,14 +23,16 @@ authentication use the ordinary launch.
 
 With the saved setting, agent-box checks your Codex configuration and ChatGPT
 login and starts a private app-server for the session. The TUI opens quickly while
-the connection is still retried (up to 30 seconds); a paired device can open the
-conversation once it connects. If it cannot connect, you can keep working locally.
+the connection retries for up to 30 seconds after a half-second initial check.
+A paired device can then open the conversation. If it cannot connect, you can
+keep working locally.
 
 **Pairing.** If no paired device is confirmed, a short-lived code appears before
 the TUI when the connection is ready. To wait for it, use
 `agent-box --remote-control codex` (or with `--host`), which waits up to 30 seconds,
-then falls back to the local CLI. Pairing issues are reported after you exit, and a
-tmux pane closes on exit, so use `--remote-control` or `--no-tmux` to see them.
+then falls back to the local CLI. Pairing request failures also fall back.
+Keep the session running while pairing. A tmux pane closes on exit. Use
+`--no-tmux` to read late connection warnings.
 
 - **Same conversation.** Send the first message in the terminal, then open that
   conversation on the phone; one started on the phone is a separate thread. Remote
@@ -38,7 +40,8 @@ tmux pane closes on exit, so use `--remote-control` or `--no-tmux` to see them.
 - **Same directory.** `/resume` lists only this directory's conversations. For
   another one, exit and run `agent-box codex resume` from there.
 - **One session per `CODEX_HOME`** across boxes and host; others start normally
-  with a notice. Detaching keeps the slot, exiting frees it.
+  with a notice. Detaching keeps the slot. After a crash, a surviving private
+  server can hold it until that server exits.
 - **Ordinary launch** for named profiles (`-p`), custom or local providers, explicit
   `--remote`, resume or fork, worktrees, `--add-dir`, unrecognized options, a missing
   ChatGPT login, or a server that fails or reports an ineligible connection.
@@ -54,10 +57,13 @@ host config apply runs `codex app-server daemon disable-remote-control`. To get 
 daemon back, turn the setting off and run
 `codex app-server daemon enable-remote-control`.
 
-**Notifications.** When Telegram notices are configured or opted out, local Codex
-launches use `--no-daemon`, so there is no phone connection through the shared
-daemon. For it, run `codex` directly, or turn off **Host → Notifications** and
-start `agent-box codex` with Remote Control off, outside Herdr Desktop and without
+**Notifications.** With Telegram notices configured or opted out, agent-box adds
+`--no-daemon` to local interactive Codex launches (including local fallback) only
+when the installed CLI advertises support. Without isolation the daemon can reuse
+another client's hook environment, so Telegram control is withheld. Isolation
+cuts off the shared daemon's phone connection. For that connection run `codex`
+directly, or turn off **Host → Notifications** and start `agent-box codex` with
+Remote Control off, outside Herdr Desktop and without
 notification flags or `AGENT_BOX_NOTIFY_OFF`. `--remote-control` instead starts a
 private server that keeps your notification settings. With
 [Telegram session control](telegram.md#session-control), a tmux session also takes

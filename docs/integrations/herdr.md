@@ -15,8 +15,10 @@ Box entries use normal rootless Podman admission, host entries your installed CL
 Finish edits to Herdr's `programs.json`, Codex's `hooks.json` and Claude's
 `settings.json` before the first Desktop launch, `agent-box config apply`, a package
 update or uninstall: agent-box stops and reports the file if it changed meanwhile,
-and may leave `.agent-box-edit-*` copies of displaced saves. A linked Claude
-`settings.json` or Codex `hooks.json` is kept, but recovery needs a regular file.
+and may leave displaced saves in `.agent-box-edit-*`. Check there and reopen
+the current file before editing. For separate provider homes set `CODEX_HOME`
+or `CLAUDE_CONFIG_DIR` in the host shell before launching. If linked hook files
+prevent registration, use regular files and run `agent-box config apply`.
 Automatic recovery also needs a system-owned Python 3.11 or newer; when the
 installer uses a private one, agent-box looks for `/usr/bin/python3`.
 
@@ -32,7 +34,8 @@ holding the hooks, you get live reattach and manual resume only.
 
 Codex may ask you to review the `agent-box _herdr-identity` hooks: accept them.
 Missing or disabled identity hooks mean no automatic cold recovery. For MiniMax,
-keep `tui.programStatus` and hooks enabled.
+keep `tui.programStatus` and hooks enabled. Antigravity needs `SessionStart`
+and `PreInvocation` in `agent-box-herdr`.
 
 ## Status and returning to a session
 
@@ -51,25 +54,36 @@ lost. A normal exit, explicit stop or workspace removal ends recovery.
 
 ## When recovery is manual
 
-Recovery is automatic only for ordinary launches whose settings agent-box can
-reproduce. Live reattach still works, but select the conversation yourself after:
+Direct launches (`--no-tmux` or a host without tmux) have no pane to reattach.
+After process loss, restart external launches with `agent-box [--host] ext NAME
+PROVIDER`. For native launches select the conversation manually after:
 
-- `--no-tmux`, a host without tmux, or `ext` launches (start a new `ext` session if
-  it ended);
 - session-only flags, Remote Control, one-off mounts or environment options;
 - a changed login, model or permission policy, account, endpoint, proxy, history
   directory, settings or worktree path, or an unverifiable Codex keyring;
 - Claude with Bedrock, Vertex AI, Foundry or a credential helper;
-- MiniMax with custom providers, ambiguous settings, or options other than none,
-  one prompt, `-- PROMPT`, `--session`, `--resume`, `--continue` or `-c`;
+- MiniMax with custom providers, ambiguous settings, or arguments beyond
+  an optional `--profile NAME` and one prompt, `-- PROMPT`, `--session [ID]`,
+  `--resume ID`, `--continue` or `-c`;
 - Claude or Antigravity with an OAuth login its CLI has refreshed since. Check that
   the account is the same, then use the resume command agent-box prints.
 
 ```bash
-codex resume                                       # or claude --resume
-agent-box mcode --profile NAME --session           # add --host before mcode on the host
-agent-box agy conversations list                   # then: agent-box agy --conversation ID
+agent-box --workspace PATH codex resume
+agent-box --workspace PATH claude --resume
+agent-box --workspace PATH mcode --profile NAME --session
+agent-box --workspace PATH agy conversations list
+agent-box --workspace PATH agy --conversation ID
 ```
+
+Run these from the original directory with the original workspace path.
+For host sessions add `--host` before `--workspace`. Restore the original endpoint,
+proxy and required mounts or environment options.
+
+For automatic MiniMax recovery, use a file login (`minimaxModelSource: token_plan`)
+or `minimax_api_key` with the same `minimax_api.apiKey`. Even a comment edit to
+`config.yaml` can invalidate confirmation. Send a message after picking or
+continuing a session to confirm its ID.
 
 A custom MiniMax directory needs its mount, for example `agent-box --mount
 /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode --session`; the
@@ -85,7 +99,8 @@ that directory, or Podman cannot verify its mounts, the session runs in ordinary
 tmux without Desktop recovery. Keep new App profiles and sockets outside folders you
 share with boxes. A parked host session reserves its launcher and dependencies, so
 a writable mount of a parent directory can block unrelated projects. If the project
-is gone, revoke the reservation with the ID from the error:
+and socket are permanently gone, inspect the ID from the error. Confirm the
+workspace and that the session has ended before revoking.
 
 ```bash
 agent-box workspaces revoke-recovery ID        # inspect
@@ -102,10 +117,11 @@ recovery and ends its agent on unpause.
 ## Troubleshooting
 
 - If Core cannot confirm the terminal, agent-box warns and launches normally.
-- If the box cannot run the identity collector, or a pane exits before confirming a
-  conversation, rerun the printed command with `--no-tmux` first.
+- If a mount exposes the box launcher for writing, remove it. If the identity
+  collector fails or a pane exits before confirmation, retry the original
+  command with `--no-tmux` first.
 - A full path or `python -m` launch can start and attach a session, but recovery and
-  host hooks need `agent-box` on PATH.
+  host hooks need `agent-box` on PATH (MiniMax hooks use an absolute path).
 - An unreadable recovery record or settings leaves the previous terminal as owner;
   live panes still attach.
 - If closing a pane in Desktop leaves its agent running, use `agent-box --host stop`

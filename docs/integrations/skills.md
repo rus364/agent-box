@@ -1,8 +1,7 @@
 # Shared skills
 
 agent-box installs its `ab-*` skills into `~/.agents/skills`
-(`AGENT_BOX_AGENTS_DIR` overrides). With **Host → Claude skill links** (on), they
-are also linked into `~/.claude/skills`, so host and box agents read one copy.
+(`AGENT_BOX_AGENTS_DIR` replaces the `~/.agents` root).
 
 | Skill | Installed when |
 | --- | --- |
@@ -25,8 +24,12 @@ message. Native agent profiles follow the same rule.
 
 ## Per CLI
 
-- **Claude, Codex, MiniMax and Antigravity** read `~/.agents/skills` and the
-  repository's `AGENTS.md`.
+- **Claude** reads `CLAUDE.md`. Workflow setup adds `@AGENTS.md` to an existing
+  file. If absent, create `CLAUDE.md` with that import. Keep **Host → Claude
+  skill links** on to link shared skills into `~/.claude/skills`. Turning it off
+  removes links into the shared tree.
+- **Codex, MiniMax and Antigravity** read `~/.agents/skills` and the repository's
+  `AGENTS.md`. Keep MiniMax external skill discovery enabled.
 - **MiniMax with a custom `AGENT_BOX_AGENTS_DIR`** gets temporary links in the
   profile during a session. Sessions sharing a profile must use the same skills
   directory, so use separate profiles for separate trees. Add each external tree
@@ -35,14 +38,17 @@ message. Native agent profiles follow the same rule.
   `~/.claude/skills` and `~/.codex/skills`; a linked profile skill wins over a
   home skill of the same name. To exclude the home `~/.agents/skills`, set
   `skills.external.sources.user-agents.enabled` to `false` in the profile's
-  `config.yaml`. Existing skills of the same name are kept.
+  `config.yaml`. Existing skills and symlinked profile skills directories are
+  kept. MiniMax 0.8 hooks can lose `AGENT_BOX_AGENTS_DIR` and `MINIMAX_DATA_DIR`.
 - **Antigravity with a custom directory** gets an entry in
-  `~/.gemini/config/skills.json`, removed when unchanged. A box keeps the tree it
-  was created with.
+  `~/.gemini/config/skills.json`. Reverting to the default or uninstalling
+  removes the unchanged entry. A box keeps its initial tree. Mount both a
+  symlink and its target at their host paths.
 - **Freehand** reads `~/.freehand/skills` and `~/.freehand/AGENTS.md`. Host apply
-  puts marked copies there when the profile exists or `box.tools.freehand` is on. Trust a
-  folder to load its `AGENTS.md` (or `CLAUDE.md`) and project skills. Check with
-  `agent-box freehand skills`.
+  puts marked copies there when the profile exists or `box.tools.freehand` is on.
+  Only trusted folders supply project skills (`.agents/skills`, `.freehand/skills`)
+  and instructions from Git root to cwd (`AGENTS.md`, falling back to `CLAUDE.md`
+  by default). Check with `agent-box freehand skills`.
 
 ## Tool skills
 

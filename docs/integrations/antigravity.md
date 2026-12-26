@@ -9,8 +9,10 @@ or `agent-box --host agy` with your installed CLI (managed roles and boxes need
 
 **Standalone conversation.** Run `agy`, or `agent-box [--host] agy` without a
 workflow assignment. Native features work with the CLI's own settings, history and
-permissions: `agy models`, `--model ID`, `/model` with Orchestrator, subagents,
-`/swarm`, `run_workflow` and `--agent`. See Google's
+permissions. `agy models` lists choices. Pin one with `--model ID` or choose
+Orchestrator with `/model` when available. Native helpers include
+`invoke_subagent`, `/swarm`, `run_workflow`, `agy agents` and `--agent`.
+See Google's
 [Orchestrator](https://antigravity.google/docs/models#orchestrator) and
 [subagents](https://antigravity.google/docs/subagents.md) docs.
 
@@ -41,14 +43,14 @@ candidates in the same list can still run as native subagents.
 
 ## Capability matrix
 
-The same commands, workflow, tracker, credential grants, k3s, mounts, proxy and
-`--host` work for every CLI, except as below.
+Use the command fragments below after `agent-box` (or `agent-box --host`).
+Resume in the original mode, directory and account.
 
 | | Claude Code | Codex CLI | MiniMax Code | Antigravity CLI | Freehand |
 | --- | --- | --- | --- | --- | --- |
 | Start | `claude` | `codex` | `mcode` | `agy` | `freehand`, needs `box.tools.freehand` in a box |
 | Login and state | Host `~/.claude` | Host `~/.codex` | Host `auth/` shared, other state per workspace | Host token copied, state per workspace | Host `~/.freehand` when granted |
-| Resume after a crash | `claude --resume ID` | `codex resume ID` | `mcode --session ID` | `agy --conversation ID` | `-c` or `--resume ID` |
+| Resume after a crash | `claude --resume ID` | `codex resume ID` | `mcode --session ID` | `agy --conversation ID` | `freehand -c` or `freehand --resume ID` |
 | Box permission bypass | Setting | Setting | `/permission full` or profile | Setting; workflow allow rules | Commands run with your permissions; the box isolates |
 | Named API | `ext NAME claude` | `ext NAME codex` | `ext NAME mcode` | `ext NAME agy` (Gateway or Gemini) | `ext NAME freehand` |
 | Workflow roles | Native or managed | Native or managed | Native scout, otherwise managed | Managed only | Managed only |
