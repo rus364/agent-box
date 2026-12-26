@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import (
-    git_workflow as gw, project_config, provider_runner, repo_binding, review_results, role_tools, text_delivery,
+    git_workflow as gw, plan_sync, project_config, provider_runner, repo_binding, review_results, role_tools, text_delivery,
     workflow, workflow_state,
 )
 from agent_box.config import Config, ScoutConfig, effective_config
@@ -667,7 +667,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIsNone(result["branch_start"])
 
     def test_resume_recovers_a_live_remote_branch_from_an_unrelated_checkout(self):
-        """Live resume recovers the verified commit even if the clone has no tracking ref yet."""
+        """A clone without a tracking ref or validation still keeps the user's review ceiling on resume."""
         other = clone(self.directory)
         branch = "ab/7-published"
         gw.git(self.root, "switch", "-c", branch)
@@ -678,8 +678,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         (other / "draft").write_text("unfinished")
         self.config.workflow.worktrees = True
         self.parent.state, self.parent.assignees = "In progress", ["1"]
+        self.dispatch("review-budget", "7", "--limit", "0", "--reason", "user stopped review", cwd=other)
         result = self.dispatch("resume", "7", "--worktree", cwd=other)
-        self.assertEqual(gw.head_sha(Path(result["worktree"]["path"])), tip)
+        target = Path(result["worktree"]["path"])
+        self.assertEqual(gw.head_sha(target), tip)
+        self.assertEqual(workflow.read_review_budget(target, BINDING, self.parent, 3)["limit"], 0)
         self.assertEqual(gw.current_branch(other), "unrelated")
         self.assertEqual((other / "draft").read_text(), "unfinished")
 
@@ -859,6 +862,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIsNone(gw.task_branch(self.root, self.parent))
 
         self.begin()
+        self.validate(self.parent, parent)
+        saved = workflow.read_evidence(self.root, self.parent)
         with workflow_state.lock(parent, "work"):
             shutil.rmtree(parent)
             with self.assertRaises(workflow_state.BusyWorkflowLock):
@@ -866,6 +871,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertFalse(parent.exists())
         self.assertIn(parent, gw.worktree_inventory(self.root)[1])
         self.assertEqual(child.state, "Ready")
+        self.begin(child.id)
+        self.assertEqual(workflow.read_evidence(parent, self.parent), saved)
 
     def test_child_forks_from_the_managed_parent_tip_while_a_worker_edits_it(self):
         """A parent's worker can keep editing while the child starts from committed files alone."""
@@ -1303,7 +1310,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIn(f"Read the task checkout at `{target}`.", assignment)
 
     def test_delegates_from_main_launch_and_archive_in_the_managed_checkout(self):
-        """Both managed roles use the task checkout instead of the coordinator's files and storage."""
+        """Workers and scouts must keep the task checkout reserved until the provider exits."""
         target = Path(self.begin()["worktree"]["path"])
         self.config.workflow.worktrees = False
         brief = self.directory / "brief.md"
@@ -1311,17 +1318,18 @@ class ManagedWorktreeTests(unittest.TestCase):
         route = candidate("codex", "task-model", "high")
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [route]
-        reply = {"report": "Delegated work", "route": route, "failures": [], "diagnostics": {"usage": None}}
         with (
             patch.object(provider_runner, "WORKFLOW_STATE", self.state),
+            patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"),
             patch.object(workflow, "candidates", return_value={**route, "fallbacks": []}),
-            patch.object(workflow, "execute", return_value=reply) as execute,
+            patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: "Delegated work")) as run,
         ):
             for role in ("worker", "scout"):
                 with self.subTest(role=role):
                     result = self.dispatch("delegate", "7", "--role", role, "--managed", "--brief", str(brief))
                     self.assertEqual(result["checkout"], str(target))
-                    self.assertEqual(execute.call_args.args[3], target)
+                    self.assertEqual(run.call_args.args[2], target)
+                    self.assertTrue(run.call_args.kwargs.get("work_fds"))
                     archive = Path(result["response_path"])
                     storage = self.state / workflow_state.checkout_directory(workflow_state.managed_storage_key(target))
                     self.assertEqual(archive.parent, storage / "delegate-responses")
@@ -1662,10 +1670,17 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_inspect_points_at_the_task_checkout_and_validation_stays_there(self):
         """An active task keeps its checkout and validation after the setting is disabled."""
         self.config.workflow.sync.policy = "always"
-        with patch("agent_box.plan_sync.schedule") as schedule:
-            target = Path(self.begin()["worktree"]["path"])
+        self.config.workflow.sync.events = ["before"]
+        with patch.object(plan_sync, "schedule", wraps=plan_sync.schedule) as schedule, \
+             patch.object(workflow, "execute") as execute:
+            started = self.begin()
+        execute.assert_not_called()
+        target = Path(started["worktree"]["path"])
         self.assertEqual(schedule.call_args.args[0], target)
-        self.assertEqual(schedule.call_args.kwargs["head"], gw.head_sha(target))
+        request = started["plan_sync"]
+        self.assertEqual(request["status"], "REQUIRED")
+        self.assertEqual((request["event"], request["head"]), ("before", gw.head_sha(target)))
+        self.assertEqual(request["command"], "agent-box workflow sync 7 --event before")
         self.config.workflow.sync.policy = "off"
         gw.git(target, "commit", "--allow-empty", "-m", "task work")
         self.dispatch("validate", "7", "--", sys.executable, "-c", "pass", cwd=target)
@@ -1826,6 +1841,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIn("workflow inspect 7", self.dispatch("inspect", "8")["next_step"])
         self.parent.state = "Done"
         self.assertIn("tracker ready", self.dispatch("inspect", "7")["next_step"])
+        shutil.rmtree(self.root / ".agent-box/worktrees/7-parent")
+        step = self.dispatch("inspect", "7")["next_step"]
+        self.assertIn("workflow land 7 cleanup", step)
+        self.assertNotIn("resume", step)
+        self.assertNotIn("git worktree remove", step)
 
     def test_missing_active_checkout_requires_recovery_before_finish_or_merge(self):
         """Only Done cleanup can fall back to the caller when the registered directory disappeared."""
@@ -2216,6 +2236,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         """Begin refuses under a running parent nobody owns, and a subtask outside the binding still runs."""
         foreign, free = self.child("8"), self.child("9")
         self.child("10", "Elsewhere").project = "99"
+        self.child("11", "Unbound").project = ""
         self.config.workflow.worktrees = True
         self.parent.state, self.parent.assignees = "In progress", []
         foreign.state, foreign.project = "In progress", ""

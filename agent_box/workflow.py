@@ -47,7 +47,7 @@ from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
                               format_limit, preflight, require_sync_coordinator, review_report, run, save_last_answer, save_private)
-from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
+from .repo_binding import Binding, command_root, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
@@ -59,7 +59,7 @@ from .tracker.core import (START_STATES, TrackerError, check_claim, claim, check
 from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, compact_time, finite, usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
-                             checkout_storage_key, family_directory, lock, managed_checkout_key,
+                             checkout_storage_key, common_git_dir, family_directory, lock, managed_checkout_key,
                              managed_storage_key, one_command, open_directory, repository_family_key, scout_slot,
                              scratch, target_lock, task_lock, work_lock_holder)
 from . import review_results
@@ -2198,7 +2198,7 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
         if location_id is None and not gw.is_managed_worktree(main, path, branch):
             continue
         if common is None:
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
         # Titles are mutable and some tracker IDs are lossy in a Git ref.
         match = re.match(r"ab/(\d+)-", branch or "")
         if provider == "jira":
@@ -3883,7 +3883,7 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                 del paths[branch]
             # _start holds the family task and budget locks. Reserve each
             # destination before Git creates or changes its checkout.
-            common = git_dir(root, common=True)
+            common = common_git_dir(root)
             for path in sorted(set(paths.values())):
                 key = managed_checkout_key(path, common)
                 operation = "resume" if resume else "begin"

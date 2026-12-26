@@ -1738,14 +1738,17 @@ class DelegateCommandTests(WorkflowCase):
         self.config.workflow.review.models[0]["api_provider"] = "deepseek"
         self.assertEqual(self.run_workflow("inspect", "1")["execution"]["reviewer"]["native"], {})
 
-    def test_default_effort_reviewer_stays_managed_to_avoid_inherited_effort(self):
+    def test_review_and_sync_with_default_effort_stay_managed_to_avoid_inherited_effort(self):
         """Omitting native effort can inherit the coordinator's override instead of the model default."""
-        for provider in ("codex", "claude"):
-            with self.subTest(provider=provider):
-                self.config.workflow.review.models = [candidate(provider, "review-model", "default")]
-                route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+        for role, provider in (("reviewer", "codex"), ("reviewer", "claude"), ("sync", "codex")):
+            with self.subTest(role=role, provider=provider), routing_session(provider):
+                self.config.workflow.role(role).models = [candidate(provider, "chosen", "default")]
+                install_profiles(self.config)
+                inspected = self.run_workflow("inspect", "1")
+                route = inspected["execution"][role] if role == "reviewer" else inspected["plan_sync"]["execution"]
                 self.assertEqual(route["native"], {})
-                self.assertEqual(route["managed"], "agent-box workflow review 1")
+                self.assertEqual(route["for_this_session"], "managed")
+                self.assertIn("workflow review 1" if role == "reviewer" else "workflow sync 1", route["managed"])
 
     def test_explicit_speed_requires_managed_for_every_role(self):
         """Native agents inherit speed; explicit requests require their own process."""
@@ -1763,7 +1766,8 @@ class DelegateCommandTests(WorkflowCase):
                         self.assertIn('agent-box workflow', route['managed'])
 
     def test_empty_reviewer_list_never_suggests_self_review_or_overrides_cloud(self):
-        """Independent native review remains required without candidates; cloud parents stay cloud."""
+        """An empty reviewer list must not borrow the worker's tier or override cloud review."""
+        self.config.workflow.worker.tiers["1"] = self.config.workflow.worker.models
         self.config.workflow.review.models = []
         self.assertEqual(self.run_workflow("inspect", "1")["execution"]["reviewer"],
                          {"mode": "native", "models": "workflow.review.models"})

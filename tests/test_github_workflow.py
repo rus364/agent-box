@@ -414,13 +414,15 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
 
     def test_github_pr_and_land_from_main_use_the_managed_parent_checkout(self):
-        """A dirty caller can open and land a PR using the managed parent's clean, validated head."""
+        """A dirty caller can open and land a PR, with sync due only on the landed task head."""
         from pathlib import Path
         from unittest.mock import patch
         from agent_box import github_workflow, git_workflow as gw
+        from workflow_fixtures import BINDING
 
         user_checkout = self.move_parent_to_managed_worktree()
         self.config.workflow.worktrees = False
+        self.config.workflow.sync.policy = "always"
         (user_checkout / "note.txt").write_text("user edit\n")
         body = Path(self.temporary.name) / "body.md"
         body.write_text("Accepted parent work.")
@@ -430,13 +432,15 @@ class LandingFreshnessTests(LandingCase):
             patch.object(github_workflow, "gh", side_effect=[[], None]) as gh,
             patch.object(github_workflow, "view", return_value=self.pr),
         ):
-            opened = workflow.landing(args, user_checkout, self.config, self.adapter)
+            opened = workflow.landing(args, user_checkout, self.config, self.adapter, binding=BINDING)
 
         self.assertEqual(opened, {**self.pr, "checkout": str(self.root)})
         self.assertTrue(all(call.args[0] == self.root for call in gh.call_args_list))
-        inspected = self.run_land(action="inspect", cwd=user_checkout)
+        inspected = self.run_land(action="inspect", cwd=user_checkout, binding=BINDING)
+        self.assertNotIn("plan_sync", inspected)
         self.assertEqual(inspected["checkout"], str(self.root))
-        landed = self.run_land(cwd=user_checkout)
+        landed = self.run_land(cwd=user_checkout, binding=BINDING)
+        self.assertEqual((landed["plan_sync"]["status"], landed["plan_sync"]["head"]), ("REQUIRED", self.saved["head"]))
         self.assertEqual((landed["checkout"], landed["integrated_head"]), (str(self.root), self.saved["head"]))
         self.assertIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
         self.assertTrue(all(call.args[0] == self.root for call in self.command.call_args_list))
@@ -579,7 +583,6 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
     def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False, cwd=None,
                  binding=None):
         from contextlib import ExitStack
-        from types import SimpleNamespace
         from unittest.mock import patch
         from agent_box import github_review, github_workflow as github, workflow
 
@@ -612,8 +615,8 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
                                             side_effect=lambda *a: event("remote", self.pr["headRefOid"])))
             stack.enter_context(patch.object(github_review, "paginate", side_effect=lambda *a: list(self.reviews)))
             self.command = stack.enter_context(patch.object(github, "gh", side_effect=gh_command))
-            return workflow.landing(SimpleNamespace(command="land", task=self.parent.id, action=action, method="squash"),
-                                    cwd or self.root, self.config, self.adapter, binding=binding)
+            args = workflow.parser().parse_args(["land", self.parent.id, action])
+            return workflow.landing(args, cwd or self.root, self.config, self.adapter, binding=binding)
 
     def dispatch_with_pr(self, arguments, pr):
         from unittest.mock import patch
@@ -1355,4 +1358,6 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
         self.adapter.set_state.assert_not_called()
         self.merged = merged
         self.assertEqual(self.run_land()["state"], "Done")
+        merge, = (call for call in self.command.call_args_list if call.args[1:3] == ("pr", "merge"))
+        self.assertIn("--squash", merge.args)
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")

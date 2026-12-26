@@ -31,11 +31,11 @@ class ChildFinishTests(LandingCase):
         gw.git(self.root, "add", name)
         gw.git(self.root, "commit", "-m", name)
 
-    def interrupted_finish(self):
+    def interrupted_finish(self, *, parent_head=None):
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
             self.dispatch(["finish", "8"])
-        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), parent_head or self.head)
         self.adapter.set_state.side_effect = None
         self.adapter.reset_mock()
 
@@ -48,8 +48,8 @@ class ChildFinishTests(LandingCase):
         result = self.dispatch(["finish", "8"])
         self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
 
-    def test_done_finish_from_an_unrelated_worktree_preserves_after_receipts(self):
-        """An unrelated HEAD must not supersede an after request, a queued request or a result."""
+    def test_done_finish_from_an_unrelated_worktree_recovers_or_preserves_after_receipts(self):
+        """Only the validated child can supply a missing request, even after its parent advances."""
         self.config.workflow.sync.policy = "always"
         request = self.dispatch(["finish", "8"])["plan_sync"]
         self.assertEqual((request["status"], request["head"]), ("REQUIRED", self.head))
@@ -61,6 +61,12 @@ class ChildFinishTests(LandingCase):
         gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
         gw.git(linked, "commit", "--allow-empty", "-m", "unrelated work")
         self.assertFalse(gw._is_ancestor(linked, self.head, gw.head_sha(linked)))
+        receipt.unlink()
+        self.commit("later-parent.py")
+        self.assertNotEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        recovered = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)["plan_sync"]
+        self.assertEqual((recovered["status"], recovered["event"], recovered["head"]), ("REQUIRED", "after", self.head))
+        self.assertEqual(plan_sync.last_result(self.root, self.child, scope), recovered)
         for status in ("REQUIRED", "UNCHANGED", "ERROR"):
             with self.subTest(status=status):
                 prior = {**request, "status": status}
@@ -722,14 +728,17 @@ class NoCodeChildFinishTests(LandingCase):
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
 
     def test_parent_head_seen_during_validation_is_not_child_work(self):
-        """Validation invoked from another branch must not invent changes to an untouched child."""
+        """Validation from another branch and a Done retry must leave later parent work alone."""
         gw.git(self.root, "switch", "ab/7-parent")
         self.commit("later-parent.py")
+        parent_head = gw.head_sha(self.root)
         with self.assertRaisesRegex(AgentBoxError, "ab/8-child"):
             self.dispatch(["validate", "8", "--", "true"])
         self.dispatch(["begin", "8", "--resume"])
         self.dispatch(["validate", "8", "--", "true"])
+        self.interrupted_finish(parent_head=parent_head)
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), parent_head)
 
     def test_no_code_auto_push_allows_later_parent_work_and_retries_failure(self):
         """An empty child still publishes the current parent before Done, including retries."""
@@ -884,17 +893,21 @@ class NoCodeChildFinishTests(LandingCase):
         self.assertEqual(self.dispatch(["finish", "9"])["state"], "Done")
         self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
-    def test_adopting_remote_equal_tip_does_not_invent_no_code_start(self):
-        """A published branch can already contain integrated work, even at the parent tip."""
+    def test_resume_at_equal_tips_cannot_recreate_a_missing_no_code_start(self):
+        """A local or published child can already contain integrated work at its parent's tip."""
+        def resume_without_start():
+            workflow.evidence_path(self.root, self.child).unlink()
+            self.dispatch(["begin", "8", "--resume"])
+            self.dispatch(["validate", "8", "--", "true"])
+            with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
+                self.dispatch(["finish", "8"])
+            self.adapter.set_state.assert_not_called()
+
+        resume_without_start()
         gw.git(self.root, "push", "origin", "ab/8-child")
         gw.git(self.root, "switch", "ab/7-parent")
         gw.git(self.root, "branch", "-D", "ab/8-child")
-        workflow.evidence_path(self.root, self.child).unlink(missing_ok=True)
-        self.dispatch(["begin", "8", "--resume"])
-        self.dispatch(["validate", "8", "--", "true"])
-        with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.assert_not_called()
+        resume_without_start()
 
 class TransitionReadTests(LandingCase):
 
@@ -945,12 +958,19 @@ class TransitionReadTests(LandingCase):
         scope.assert_called_once()
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
-    def test_done_merge_and_cleanup_read_the_root_under_the_action_locks(self):
-        """Done routing must obtain fresh lifecycle before inspecting or deleting refs."""
-        gw.git(self.root, "switch", "main")
-        gw.git(self.root, "merge", "--ff-only", "ab/7-parent")
-        self.parent.state = "Done"
+    def test_finish_and_landing_read_the_root_under_the_action_locks(self):
+        """Lifecycle must be fresh under both locks, including retries after a failed tracker write."""
+        workflow.save_evidence(self.root, self.parent, self.saved)
         self.adapter.get.side_effect = self.locked_task
+        self.dispatch(["finish", "7"])
+        self.dispatch(["land", "7", "inspect"])
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.dispatch(["land", "7", "merge"])
+        self.adapter.set_state.side_effect = None
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+        self.adapter.set_state.reset_mock()
+        self.parent.state = "Done"
         for action in ("merge", "cleanup"):
             self.adapter.get.reset_mock()
             with self.subTest(action=action):

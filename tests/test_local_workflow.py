@@ -124,6 +124,7 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.assert_not_called()
 
     def test_merge_fast_forwards_exact_task_head_without_push_or_github(self):
+        """Local-only completion advances main while origin stays at the previous commit."""
         task_head = gw.git(self.root, "rev-parse", "ab/7-parent")
         with patch("agent_box.github_workflow.gh") as github, \
              patch.object(gw, "push_parent") as push:
@@ -131,6 +132,8 @@ class LocalLandTests(LandingCase):
         self.assertEqual(gw.current_branch(self.root), "main")
         self.assertEqual(gw.head_sha(self.root), task_head)
         self.assertEqual(result["merge"]["head"], task_head)
+        self.assertEqual(result["publication"], {"status": "disabled", "pushed": False})
+        self.assertEqual(gw.remote_branch_head(self.root, "main"), self.saved["base_head"])
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
         github.assert_not_called()
         push.assert_not_called()
@@ -437,6 +440,8 @@ class LocalLandTests(LandingCase):
         self.config.workflow.review.policy = "always"
         self.approve()
         gw.git(self.root, "commit", "--allow-empty", "-m", "new work")
+        with self.assertRaisesRegex(AgentBoxError, "validation"):
+            self.dispatch(["land", "7", "merge"])
         saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"))
         saved["validation"] = {"exit": 0}
         workflow.save_evidence(self.root, self.parent, saved)

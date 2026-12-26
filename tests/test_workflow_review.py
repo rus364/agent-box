@@ -577,12 +577,19 @@ class ReviewWorkflowTests(WorkflowCase):
         run.assert_called_once()
 
     def test_sole_weighted_reviewer_can_open_natively_behind_the_list_opener(self):
-        """A sole positive weight still changes the opener and must reach launch-time native selection."""
+        """The weighted pick can use its profile, but a reserve fallback must run its own model."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
-        self.config.workflow.review.models.append(candidate("codex", "selected", "high"))
+        self.config.workflow.review.models.extend([candidate("codex", "selected", "high"),
+                                                   candidate("codex", "reserve", "high")])
         install_profiles(self.config)
-        with routing_session("codex"), patch.object(workflow, "run") as run, \
+        with routing_session("codex"), patch.object(workflow, "run", return_value=answer()) as run, \
                 patch.object(workflow, "balance_vendor", side_effect=AssertionError("sole vendor spent a counter")):
+            exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["selected"]}]}
+            with patch.object(workflow, "usage_snapshot", return_value=exhausted):
+                fallback = self.run_workflow("review", "1")
+            run.assert_called_once()
+            self.assertEqual((fallback["route"]["model"], fallback["verdict"]), ("reserve", "PASS"))
+            run.reset_mock()
             opened = self.run_workflow("review", "1")
         self.assertEqual(opened["launch"], "native")
         self.assertEqual(opened["route"]["model"], "selected")
@@ -2181,7 +2188,8 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(result["route"]["provider"], "codex")
         self.assertEqual(result["failures"], [{"provider": "claude", "category": "timeout", **failure.diagnostic}])
         # Acceptance keeps why the preferred reviewer did not answer.
-        self.assertEqual(workflow.read_evidence(self.root, self.task)["review"]["failures"], result["failures"])
+        saved = workflow.read_evidence(self.root, self.task)["review"]
+        self.assertEqual((saved["route"], saved["failures"]), (result["route"], result["failures"]))
 
     def test_exhausted_candidates_count_only_one_invalid_round_even_with_a_timeout(self):
         """One round may see multiple bad answers and an outage without spending multiple failures."""
@@ -2948,9 +2956,10 @@ class FinalReviewTests(WorkflowCase):
 
         with (routing_session("claude"),
               patch.object(workflow, "usage_snapshot", side_effect=usage_for),
-              patch.object(workflow, "run", side_effect=quota_error)):
+              patch.object(workflow, "run", side_effect=quota_error) as run):
             with self.assertRaises(workflow.ProviderFailures) as caught:
                 self.run_workflow("review", "1", "--managed")
+        self.assertEqual([call.args[0]["model"] for call in run.call_args_list], [self.final["model"]])
         info = caught.exception.details["final_reviewer_unavailable"]
         self.assertEqual(info["category"], "quota")
         self.assertIn("reset_at", info)
@@ -3158,7 +3167,8 @@ class FinalReviewTests(WorkflowCase):
         self.assertNotIn("model_choice", completed)
 
     def test_named_model_with_final_completes_the_review_without_an_earlier_pass(self):
-        """--final makes the named round the final one, so one PASS completes the review from the opening stage."""
+        """One named PASS can complete review without changing the configured models, pins or tiers."""
+        before = copy.deepcopy(self.config.workflow)
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())) as run:
             result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed", "--final")
@@ -3170,7 +3180,7 @@ class FinalReviewTests(WorkflowCase):
         self.assertFalse(inspected["required"])
         self.assertEqual(inspected["final_review"]["stage"], "complete")
         self.assertTrue(inspected["final_review"]["chosen_by_user"])
-        self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
+        self.assertEqual(self.config.workflow, before)
 
     def test_final_with_final_review_off_is_an_ordinary_named_round(self):
         """With no final stage there is nothing to complete early, and a failure must not offer final-stage choices."""

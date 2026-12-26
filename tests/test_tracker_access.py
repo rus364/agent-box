@@ -13,15 +13,14 @@ class ContainerUrlTests(unittest.TestCase):
 
     def test_loopback_and_host_addresses_become_the_container_host_alias(self):
         """The box reaches the host by its alias; scheme, port and path survive."""
-        with _locality(True):
-            for url, rewritten in (
-                    ("http://127.0.0.1:3456", "http://host.containers.internal:3456"),
-                    ("http://[::1]:3456", "http://host.containers.internal:3456"),
-                    ("http://localhost", "http://host.containers.internal"),
-                    ("https://127.0.0.1:8443/vikunja/api", "https://host.containers.internal:8443/vikunja/api"),
-                    ("http://192.168.1.203:3456", "http://host.containers.internal:3456")):
-                with self.subTest(url=url):
-                    self.assertEqual(runtime.container_tracker_url(url), rewritten)
+        for url, local, rewritten in (
+                ("http://127.0.0.1:3456", False, "http://host.containers.internal:3456"),
+                ("http://[::1]:3456", False, "http://host.containers.internal:3456"),
+                ("http://localhost", False, "http://host.containers.internal"),
+                ("https://127.0.0.1:8443/vikunja/api", False, "https://host.containers.internal:8443/vikunja/api"),
+                ("http://192.168.1.203:3456", True, "http://host.containers.internal:3456")):
+            with self.subTest(url=url), _locality(local):
+                self.assertEqual(runtime.container_tracker_url(url), rewritten)
 
     def test_a_dns_name_keeps_its_url_even_when_it_is_this_machine(self):
         """TLS and virtual-host routing depend on the name surviving."""

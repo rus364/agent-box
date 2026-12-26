@@ -617,11 +617,11 @@ class CloudReviewTests(LandingCase):
         """Polling a published answer twice must neither repost the repair nor spend two attempts."""
         opened = self.review()
         self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."), created=when(40))
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "- [LOW] TBD\nVerdict: NEEDS_WORK"), created=when(40))
         waiting = self.review()
         prompt = self.published()
         self.assertIn("@claude", prompt)
-        self.assertIn("exactly one Verdict:", prompt)
+        self.assertIn("malformed finding", prompt)
         self.assertIn(self.comments[-1]["html_url"], prompt)
         self.assertEqual(waiting["round"], opened["round"])
         self.assertEqual(waiting["review_budget"]["used"], 0)

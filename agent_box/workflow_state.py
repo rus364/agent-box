@@ -49,7 +49,7 @@ def one_command():
         _COMMON_DIRS.reset(token)
 
 
-def _common_dir(root, environ):
+def common_git_dir(root, *, environ=None):
     from .repo_binding import git_dir
 
     # A caller's own environment can point Git elsewhere, so only the process's is remembered.
@@ -63,7 +63,7 @@ def _common_dir(root, environ):
 
 
 def repository_family_key(root, *, common_dir=None, environ=None):
-    return repository_key(common_dir if common_dir is not None else _common_dir(root, environ))
+    return repository_key(common_dir if common_dir is not None else common_git_dir(root, environ=environ))
 
 
 def family_directory(root, *, common_dir=None, environ=None):
@@ -111,7 +111,7 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
     """Put only registered task worktrees inside the family grant."""
     if managed_main_checkout(root, environ=environ) is None:
         return None
-    return managed_checkout_key(root, common_dir if common_dir is not None else _common_dir(root, environ))
+    return managed_checkout_key(root, common_dir if common_dir is not None else common_git_dir(root, environ=environ))
 
 
 def checkout_storage_key(root, *, common_dir=None, environ=None):

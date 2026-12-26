@@ -109,6 +109,10 @@ class CleanupTests(unittest.TestCase):
         self.adapter.get.assert_not_called()
         git.assert_not_called()
         gh.assert_not_called()
+        with patch.object(cleanup, '_local_refs') as refs, patch.object(github, 'gh') as gh:
+            self.assertEqual(self.dispatch_land('cleanup')['cleanup'], result)
+        refs.assert_not_called()
+        gh.assert_not_called()
 
     def dispatch_land(self, action='merge'):
         adapter = self.adapter
@@ -207,10 +211,13 @@ class CleanupTests(unittest.TestCase):
         result = self.dispatch_land()
         self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
                          ['deleted', 'deleted'])
-        result = self.dispatch_land()
-        self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
-                         ['absent', 'absent'])
-        self.assertNotIn('merge', result)
+        with patch.object(github, 'gh') as gh:
+            for action in ('cleanup', 'merge'):
+                result = self.dispatch_land(action)
+                self.assertEqual([result['cleanup'][k]['status'] for k in ('local', 'remote')],
+                                 ['absent', 'absent'])
+                self.assertNotIn('merge', result)
+        gh.assert_not_called()
 
     def test_done_merge_preserves_every_candidate_of_an_ambiguous_namespace(self):
         """A second live candidate makes the task's branch unknowable, so nothing is deleted."""

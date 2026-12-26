@@ -370,12 +370,19 @@ class WorkflowConfigTests(unittest.TestCase):
                     effective_config()
 
     def test_show_lists_candidate_identity_and_speed(self):
-        """One row per list shows candidate identity, speed and preference order."""
+        """Worker and reviewer tiers stay distinguishable even when the tier switch is off."""
         config = Config()
         config.workflow.scout.models = [
             {"provider": "codex", "model": "gpt-5.6-luna", "effort": "high", "speed": "inherit", "api_provider": ""},
             {"provider": "claude", "model": "v4", "effort": "high", "speed": "inherit", "api_provider": "deepseek"}]
-        rows = shown(config)
+        config.workflow.worker.tiers["1"] = config.workflow.scout.models[:1]
+        config.workflow.review.tiers["1"] = config.workflow.scout.models[1:]
+        for enabled in (True, False):
+            config.workflow.use_tiers = enabled
+            rows = shown(config)
+            self.assertEqual(rows["workflow.use_tiers"], "on" if enabled else "off")
+            self.assertIn("1 codex:gpt-5.6-luna", rows["workflow.worker.tiers"])
+            self.assertIn("1 claude@deepseek:v4", rows["workflow.review.tiers"])
         self.assertEqual(rows['workflow.scout.models'], 'codex:gpt-5.6-luna:high speed=inherit, claude@deepseek:v4:high speed=inherit')
         self.assertEqual(rows['workflow.review.models'], '(none)')
 
@@ -487,10 +494,12 @@ class WorkflowConfigTests(unittest.TestCase):
 
     def test_effort_is_checked_against_the_candidates_own_provider(self):
         """ultra is a Codex level; the same word on a Claude candidate is an error."""
-        config = Config.from_dict({"workflow": {"worker": {"tiers": {"1": [
-            {"provider": "codex", "model": "codex", "effort": "ultra"},
-            {"provider": "claude", "model": "claude", "effort": "unsupported"}]}}}})
-        self.assertEqual(config.workflow.validate(), ["workflow.worker.tiers.1.1: invalid effort"])
+        config = Config.from_dict({"workflow": {
+            "worker": {"tiers": {"1": [{"provider": "codex", "model": "codex", "effort": "ultra"},
+                                       {"provider": "claude", "model": "claude", "effort": "unsupported"}]}},
+            "review": {"tiers": {"1": [{"provider": "claude", "model": "claude", "effort": "ultra"}]}}}})
+        self.assertCountEqual(config.workflow.validate(), ["workflow.worker.tiers.1.1: invalid effort",
+                                                            "workflow.review.tiers.1.0: invalid effort"])
 
 
 if __name__ == "__main__":

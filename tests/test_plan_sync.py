@@ -160,17 +160,21 @@ class PlanSyncTests(WorkflowCase):
     def test_unbalanced_reserve_fallback_of_the_session_cli_syncs_on_its_native_profile(self):
         """A reserve-skipped Claude opener must hand the Codex fallback to the profile that runs exactly that model."""
         self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "gpt-sync", "high"),
-                                            candidate("claude", "later-claude", "high")]
+                                            candidate("codex", "later", "high")]
         usage = {"claude": {"windows": [{"remaining": 0, "reset_at": 4102444800}]}}
         install_profiles(self.config)
         with routing_session("codex"), \
                 patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: usage.get(provider, {})), \
-                patch.object(workflow, "run") as run:
+                patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
             self.assertEqual(workflow.execution(self.config, "sync", 1, "1")["for_this_session"], "managed")
             opened = self.run_workflow("sync", "1")
             self.report.write_text("Sync: UNCHANGED\n")
             recorded = self.run_workflow("sync", "1", "--result", str(self.report))
-        run.assert_not_called()
+            run.assert_not_called()
+            usage["codex"] = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["gpt-sync"]}]}
+            fallback = self.run_workflow("sync", "1")
+            self.assertEqual((fallback["backend"], fallback["route"]["model"]), ("managed", "later"))
+            run.assert_called_once()
         self.assertEqual((opened["status"], opened["launch"], opened["profile"]), ("NATIVE", "native", "ab-sync"))
         self.assertEqual((opened["route"]["model"], opened["route"]["native"]), ("gpt-sync", {"codex": "ab-sync"}))
         self.assertEqual((recorded["status"], recorded["backend"]), ("UNCHANGED", "native"))
@@ -277,6 +281,9 @@ class PlanSyncTests(WorkflowCase):
 
     def test_named_model_sync_refuses_native_without_a_matching_profile(self):
         """The refusal keeps the user's model and event in the command to run, and leaves no pending record."""
+        with self.assertRaisesRegex(AgentBoxError, "--provider claude.*codex") as mismatch:
+            self.run_workflow("sync", "1", "--native", "--provider", "claude", "--model", "codex:gpt-sync:high")
+        self.assertNotIn("API key", str(mismatch.exception))
         for session, spec, reason in (("codex", "codex:other:high", "matches no installed native profile"),
                                       ("claude", "claude:chosen:high", "Claude Plan sync requires managed execution")):
             with self.subTest(spec=spec), routing_session(session), patch.object(workflow, "run") as run:
@@ -346,6 +353,10 @@ class PlanSyncTests(WorkflowCase):
         from agent_box import cli, project_config
         binding = self.root / ".agent-box.json"
         binding.write_text("{")
+        with patch.dict(os.environ, {"AGENT_BOX_SYNC_EXECUTOR": "1"}), \
+                patch.object(workflow, "effective_config") as config, self.assertRaisesRegex(AgentBoxError, "sync agent"):
+            self.run_workflow("sync", "1")
+        config.assert_not_called()
         for prefix in ([], ["--"]):
             for flags in ([], ["--native"], ["--result", "missing"], ["--reconcile", "missing"]):
                 stderr = io.StringIO()

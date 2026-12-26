@@ -15,8 +15,8 @@ from . import git_workflow as gw
 from .config import ScoutConfig
 from .errors import AgentBoxError
 from .git_workflow import remote_task_refs
-from .repo_binding import BINDING_FILE, git_dir
-from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_lock
+from .repo_binding import BINDING_FILE
+from .workflow_state import BusyWorkflowLock, common_git_dir, lock, managed_checkout_key, task_lock
 
 
 # Common generated paths can be recreated by the tools that produced them.
@@ -394,7 +394,7 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
         outcome.update(path=str(path), branch=registered)
         if preserve_reason:
             raise AgentBoxError(preserve_reason)
-        key = managed_checkout_key(path, git_dir(root, common=True))
+        key = managed_checkout_key(path, common_git_dir(root))
         with ExitStack() as reservations:
             if path != held_checkout:
                 reservations.enter_context(lock(path, "work", managed_key=key, operation="cleanup", work_task=task.id))

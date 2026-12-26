@@ -660,7 +660,7 @@ class DeltaReviewTests(WorkflowCase):
 
     def test_a_finding_above_the_level_requires_a_round_whatever_the_delta(self):
         """The setting bounds what may stay unreviewed; a HIGH finding's fix is exactly what review must see."""
-        self.reviewed("Verdict: NEEDS_WORK\n\n- [HIGH] change.py:1 — unbounded\n- [LOW] change.py:2 — typo\n")
+        self.reviewed("Verdict: NEEDS_WORK\n\n- [LOW] change.py:2 — typo\n1. [HIGH] change.py:1 — unbounded\n")
         self.commit("change.py", 2, "fix")
         self.assertIsNone(self.run_workflow("inspect", "1")["review"]["delta"])
         self.assertIn("round", self.run_workflow("review", "1", "--native"))
