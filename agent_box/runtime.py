@@ -307,7 +307,8 @@ def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
     # V2 counts the coordinator; its explicit feature setting takes precedence
     # over agents.*. Set both from the same policy for either native tool surface.
     overrides = [f"agents.max_concurrent_threads_per_session={limit}",
-                 f"features.multi_agent_v2.max_concurrent_threads_per_session={limit + 1}"]
+                 f"features.multi_agent_v2.max_concurrent_threads_per_session={limit + 1}",
+                 "features.multi_agent_v2.expose_spawn_agent_service_tier=true"]
     policy = config.agents.codex.native_agent_wait
     if policy.enabled and not policy.validate():
         overrides.append(f"features.multi_agent_v2.default_wait_timeout_ms={policy.interval_seconds * 1000}")
@@ -2296,17 +2297,33 @@ def user_env(config: Config, *, environment=None) -> list[str]:
     ]
 
 
-def provider_env(config: Config, agent: str) -> list[str]:
+def _provider_env_names(config: Config, agent: str) -> tuple[str, ...]:
     # Adding a launch target must not extend an existing provider credential grant.
     provider_access = agent in {"claude", "codex", "shell", "doctor"}
     transport = PROVIDER_TRANSPORT_ENV if provider_access else COMMON_TRANSPORT_ENV
-    names = (
+    return (
         *(PROVIDER_API_KEY_ENV if provider_access and config.agents.host_env.api_keys else ()),
         *(transport if config.agents.host_env.transport else ()),
     )
+
+
+def provider_env(config: Config, agent: str) -> list[str]:
     # --env=NAME (not NAME=value) so a secret never lands in the argv, which
     # is world-readable via /proc on most systems.
-    return [f"--env={name}" for name in names if os.environ.get(name)]
+    return [f"--env={name}" for name in _provider_env_names(config, agent) if os.environ.get(name)]
+
+
+def _workspace_speed_environment(config, agent, *, freehand_connection=""):
+    """Check only Claude speed flags from this launch's resolved forwarding policy."""
+    from .speed import CLAUDE_TRANSPORTS_WITHOUT_FAST
+    names = (*CLAUDE_TRANSPORTS_WITHOUT_FAST, "CLAUDE_CODE_DISABLE_FAST_MODE")
+    if freehand_connection:
+        # Named Freehand drops provider selectors without a baseline for nested roles.
+        from .external_launch import auth_name
+        names = tuple(name for name in names if not auth_name(name))
+    forwarded = {*_provider_env_names(config, agent), *config.box.env.forward}
+    return {name: config.box.env.set.get(name, os.environ.get(name, "")) for name in names
+            if name in config.box.env.set or name in forwarded}
 
 
 def k3s_state_dir(runtime_state: WorkspaceRuntimeState) -> Path:
@@ -5289,6 +5306,8 @@ def _runtime_main(
                     from . import workflow
                     return workflow.candidate_warnings(
                         config, agy_login_status=agy_status, agy_state_root=agy_root, mcode_state_root=mcode_root,
+                        speed_environment=_workspace_speed_environment(
+                            config, agent, freehand_connection=freehand_connection),
                     )
                 launch_args["check_candidates"] = check_candidates
         bundled = BUNDLED_AGENTS.get(agent)

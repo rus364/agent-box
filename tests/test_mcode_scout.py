@@ -73,6 +73,25 @@ class NativeScoutTests(WorkflowCase):
             self.assertEqual(workflow.launch_native_route(self.config, "scout", None, "1", self.spec)["native"],
                              {"mcode": "ab-scout"})
 
+    def test_native_scout_speed_warns_without_changing_the_profile_or_retry(self):
+        """A different speed alone cannot disqualify the verified model and effort."""
+        original = self.profile.read_bytes()
+        with routing_session("mcode"):
+            self.assertNotIn("warnings", self.launch())
+            self.spec["speed"] = "fast"
+            agent_profiles.sync_mcode(self.home, self.models)
+            for flags, speed in (((), "fast"), (("--native",), "fast"),
+                                 (("--model", "mcode:minimax/MiniMax-M4#thinking:low:standard"), "standard")):
+                with self.subTest(flags=flags):
+                    opened = self.launch(*flags)
+                    self.assertEqual(opened["launch"], "native")
+                    self.assertEqual((opened["route"]["requested_speed"], opened["route"]["speed"]), (speed, "inherit"))
+                    self.assertRegex(opened["warnings"][0], f"MiniMax Code.*{speed}.*default speed")
+                    self.assertIn(f"mcode:minimax/MiniMax-M4#thinking:low:{speed}", opened["managed_retry"])
+                    self.assertNotIn("spawn_options", opened)
+        self.assertEqual(self.spec["speed"], "fast")
+        self.assertEqual(self.profile.read_bytes(), original)
+
     def test_only_live_scout_with_exact_role_and_model_can_use_native_task(self):
         """Role names, a matching fallback or another process's conversation cannot authorize a launch."""
         self.assertIn('model: "minimax/MiniMax-M4"\n', self.profile.read_text())

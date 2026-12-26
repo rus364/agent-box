@@ -36,6 +36,15 @@ agent_box/Containerfile the workspace image, with optional tool groups
 tests/                 unittest, no plugins
 ```
 
+## Design priorities
+
+Make common tasks easy for users and agents. Prefer useful defaults, clear
+recommendations and actionable warnings. Let people choose how to work.
+Workspace boxes already provide isolation. Before adding a restriction,
+identify the specific harm or technical limit it addresses and consider
+whether guidance is enough. If a hard check is necessary, apply it only to
+the affected operation, preserve the user's choices and explain how to proceed.
+
 ## Rules that are not negotiable
 
 **Experimental 0.x releases.** SemVer initial development from 0.1.0: interfaces,

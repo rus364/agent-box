@@ -4,11 +4,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_box import agent_profiles, launch_options, provider_runner, routing, runtime, workflow
 from agent_box.config import Config, load_config, model_entry, save_config
-from agent_box.errors import AgentBoxError
 
 
 class SpeedTests(unittest.TestCase):
@@ -56,16 +55,50 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(loaded.workflow.review.tiers['1'], [])
         self.assertEqual(config.workflow.validate(), [])
 
-    def test_speed_is_only_checked_when_requested_and_unsupported_claude_fast_is_refused(self):
-        """An opt-in speed request must not add requirements to a candidate that does not ask for it."""
-        route = dict(provider='codex', model='gpt-6-astra', effort='high')
-        provider_runner.check_settings(route)
-        route['speed'] = 'fast'
-        provider_runner.check_settings(route)
-        route.update(provider='claude', model='claude-opus-5')
-        with patch.dict(os.environ, {'CLAUDE_CODE_USE_BEDROCK': '1'}), \
-             self.assertRaisesRegex(provider_runner.ProviderFailure, 'BEDROCK'):
-            provider_runner.check_settings(route)
+    def test_claude_transport_without_fast_keeps_the_model_and_records_the_default(self):
+        """The first managed candidate can still answer, including before a native fallback."""
+        def launch(command, **kwargs):
+            self.assertEqual(command[command.index('--model') + 1], 'claude-opus-5')
+            self.assertEqual(command[command.index('--effort') + 1], 'high')
+            self.assertEqual(kwargs['env'][selector], '1')
+            self.assertNotIn('--settings', command)
+            kwargs['stdout'].write(json.dumps({'result': 'Done'}))
+            return Mock(returncode=0, pid=None)
+
+        spec = dict(provider='claude', model='claude-opus-5', effort='high', speed='fast')
+        backup = dict(provider='codex', model='backup', effort='high')
+        for selector, name in [('CLAUDE_CODE_USE_BEDROCK', 'Bedrock'), ('CLAUDE_CODE_USE_FOUNDRY', 'Foundry'),
+                               ('CLAUDE_CODE_USE_ANTHROPIC_AWS', 'Claude Platform on AWS')]:
+            with (self.subTest(selector=selector), tempfile.TemporaryDirectory() as tmp,
+                  patch.dict(os.environ, {selector: '1'}, clear=True),
+                  patch('agent_box.config.effective_config', return_value=Config()),
+                  patch.object(provider_runner.shutil, 'which', return_value='/bin/claude'),
+                  patch.object(provider_runner.subprocess, 'Popen', side_effect=launch) as process):
+                selected, native, skipped = workflow.startable_route(
+                    dict(spec, fallbacks=[backup]), lambda item: {'native': {}} if item == backup else None)
+                self.assertEqual((native, skipped), (None, []))
+                saved = Mock()
+                result = workflow.execute(Config().workflow, selected, 'scout', Path(tmp), 'read', on_completed=saved)
+                process.assert_called_once()
+                saved.assert_called_once_with(result)
+                self.assertEqual(result['route'], dict(spec, speed='inherit', requested_speed='fast'))
+                self.assertRegex(result['diagnostics']['warnings'][0], f'{name}.*fast.*default speed')
+                self.assertEqual(selected['speed'], 'fast')
+                for speed in ('standard', 'inherit'):
+                    cmd = provider_runner.build_command(dict(spec, speed=speed), 'worker', Path(tmp), None)
+                    self.assertEqual('--settings' in cmd, speed == 'standard')
+                    if speed == 'standard':
+                        self.assertIs(json.loads(cmd[cmd.index('--settings') + 1])['fastMode'], False)
+                with (patch.dict(os.environ, {'CLAUDE_CODE_DISABLE_FAST_MODE': '1'}),
+                      self.assertRaisesRegex(provider_runner.ProviderFailure, 'CLAUDE_CODE_DISABLE_FAST_MODE')):
+                    provider_runner.check_settings(spec)
+
+    def test_claude_vertex_allows_explicit_fast_in_noninteractive_roles(self):
+        """Vertex supports Fast in print mode, so entitlement belongs to the provider."""
+        spec = model_entry(dict(provider='claude', model='claude-opus-5-6', effort='high', speed='fast'))
+        with patch.dict(os.environ, {'CLAUDE_CODE_USE_VERTEX': '1'}, clear=True):
+            cmd = provider_runner.build_command(spec, 'scout', Path('/tmp'), None)
+        self.assertTrue(json.loads(cmd[cmd.index('--settings') + 1])['fastMode'])
 
     def test_invalid_speed_is_rejected_before_launch(self):
         """A malformed speed must not silently disable Fast."""
@@ -119,15 +152,19 @@ class SpeedTests(unittest.TestCase):
                 self.assertEqual((spec['model'], spec['effort'], spec['speed']), expected)
                 self.assertEqual(launch_options.parse_spec('--model', workflow.model_spec(spec)), [spec])
 
-    def test_unsupported_speed_is_not_sent_as_part_of_the_model_id(self):
-        """Reject explicit speed on an unsupported route before selecting any CLI."""
-        for text in ('codex@lab:org/model:high:fast', 'mcode:model:standard', 'freehand:model:fast',
-                     'agy:gemini-test:fast', 'agy@lab:gemini-test:high:standard'):
-            with self.subTest(text=text):
-                with self.assertRaisesRegex(AgentBoxError, 'inherit') as error:
-                    launch_options.parse_spec('--model', text)
-                if text.startswith(('agy', 'mcode:')):
-                    self.assertNotIn(':default', str(error.exception))
+    def test_speed_is_a_launch_choice_even_when_a_transport_cannot_send_it(self):
+        """A saved pin must keep speed separate from the model until launch."""
+        for target in ('codex@lab:org/model:high', 'claude@lab:model:low', 'mcode:minimax/MiniMax-M4', 'mcode@lab:model',
+                       'freehand:model', 'freehand@lab:model', 'agy:gemini-test', 'agy@lab:gemini-test:high'):
+            for speed in ('fast', 'standard'):
+                with self.subTest(target=target, speed=speed):
+                    spec, = launch_options.parse_spec('--model', f'{target}:{speed}')
+                    self.assertEqual(spec['speed'], speed)
+                    self.assertEqual(launch_options.parse_spec('--model', workflow.model_spec(spec)), [spec])
+                    config = Config()
+                    config.workflow.scout.models = [spec]
+                    self.assertEqual(config.workflow.validate(), [])
+                    provider_runner.check_settings(spec)
         literal, = launch_options.parse_spec('--model', 'codex@lab:org/model:fast:default')
         self.assertEqual(literal['model'], 'org/model:fast')
 
@@ -146,43 +183,45 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[0]['speed'], 'standard')
         self.assertEqual(result['route']['speed'], 'standard')
 
-    def test_standard_is_available_without_fast_support_but_external_speed_is_rejected(self):
-        """Ordinary speed needs no Fast entitlement; arbitrary endpoints have no shared tier contract."""
-        for provider, model in (('codex', 'gpt-5.3-codex-spark'), ('claude', 'sonnet')):
-            provider_runner.check_settings(dict(provider=provider, model=model, effort='high', speed='standard'))
-            for speed in ('inherit', 'standard', 'fast'):
-                spec = dict(provider=provider, model=model, effort='high', speed=speed, api_provider='external')
-                if speed == 'inherit':
-                    provider_runner.check_settings(spec)
-                else:
-                    with self.assertRaisesRegex(provider_runner.ProviderFailure, 'external API candidates; use inherit'):
-                        provider_runner.check_settings(spec)
+    def test_codex_speed_is_per_spawn_and_never_written_to_a_profile(self):
+        """A second launch may request a different speed on the same installed role."""
+        for role in ('worker', 'scout', 'reviewer', 'sync'):
+            config = Config()
+            config.workflow.enabled = True
+            spec = model_entry(dict(provider='codex', model='new-model', effort='high', speed='fast'))
+            config.workflow.role(role).models = [spec]
+            with tempfile.TemporaryDirectory() as directory, self.subTest(role=role):
+                codex = Path(directory) / 'codex'
+                agent_profiles.sync(config, codex, Path(directory) / 'claude')
+                self.assertNotIn('service_tier', (codex / f'agents/ab-{role}.toml').read_text())
+                with patch.object(runtime, 'CODEX_HOME', codex):
+                    for speed in ('standard', 'fast', 'inherit'):
+                        self.assertEqual(workflow.native_profile(config, role, None, dict(spec, speed=speed)), 'ab-' + role)
 
-    def test_explicit_speed_removes_native_profiles_that_cannot_enforce_it(self):
-        """A native profile must not silently inherit the opposite speed from its parent."""
-        for provider, model, suffix in (('codex', 'gpt-6-astra', '.toml'), ('claude', 'claude-opus-5', '.md')):
-            for role in ('worker', 'scout', 'reviewer'):
-                for speed in ('standard', 'fast'):
-                    with self.subTest(provider=provider, role=role, speed=speed), tempfile.TemporaryDirectory() as directory:
-                        config = Config()
-                        config.workflow.enabled = True
-                        spec = model_entry(dict(provider=provider, model=model))
-                        config.workflow.role(role).models = [spec]
-                        codex, claude = Path(directory) / 'codex', Path(directory) / 'claude'
-                        agent_profiles.sync(config, codex, claude)
-                        profile = Path(directory) / provider / ('agents/ab-' + role + suffix)
-                        self.assertTrue(profile.exists())
-                        spec['speed'] = speed
-                        messages = agent_profiles.sync(config, codex, claude)
-                        self.assertTrue(any('managed CLI to request ' + speed in m for m in messages))
-                        self.assertFalse(profile.exists())
-                        spec['speed'] = 'inherit'
-                        agent_profiles.sync(config, codex, claude)
-                        self.assertTrue(profile.exists())
+    def test_explicit_speed_retires_claude_profiles_that_cannot_enforce_it(self):
+        """A Claude child could inherit the opposite speed from its parent."""
+        for role in ('worker', 'scout', 'reviewer'):
+            for speed in ('standard', 'fast'):
+                with self.subTest(role=role, speed=speed), tempfile.TemporaryDirectory() as directory:
+                    config = Config()
+                    config.workflow.enabled = True
+                    spec = model_entry(dict(provider='claude', model='claude-opus-5'))
+                    config.workflow.role(role).models = [spec]
+                    codex, claude = Path(directory) / 'codex', Path(directory) / 'claude'
+                    agent_profiles.sync(config, codex, claude)
+                    profile = claude / 'agents' / f'ab-{role}.md'
+                    self.assertTrue(profile.exists())
+                    spec['speed'] = speed
+                    messages = agent_profiles.sync(config, codex, claude)
+                    self.assertTrue(any('managed CLI to request ' + speed in m for m in messages))
+                    self.assertFalse(profile.exists())
+                    spec['speed'] = 'inherit'
+                    agent_profiles.sync(config, codex, claude)
+                    self.assertTrue(profile.exists())
 
     def test_apply_non_native_speed_removes_only_intact_owned_profiles(self):
-        """Neither explicit nor malformed speed may leave a stale native profile."""
-        for invalid in ({'model': 'new-model', 'speed': 'fast'},
+        """A malformed speed must not leave a stale native profile."""
+        for invalid in ({'model': 'new-model', 'speed': 'invalid'},
                         {'model': 'gpt-6-astra', 'speed': 'true'}):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
                 config = Config()

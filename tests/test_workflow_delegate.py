@@ -251,7 +251,7 @@ class DelegateCommandTests(WorkflowCase):
                     opened = self.delegate(role, "--model", spec, "--output", "reference", brief=brief)
                     self.assertEqual((opened["launch"], opened["profile"]), ("native", f"ab-{role}-unpinned"))
                     self.assertEqual(opened["spawn_options"], {"model": model, "reasoning_effort": effort})
-                    for token in ("fresh context", "both spawn_options", "managed_retry"):
+                    for token in ("fresh context", "all spawn_options", "managed_retry"):
                         self.assertIn(token, opened["instructions"])
                     run.assert_not_called()
                     retry = shlex.split(opened["managed_retry"])
@@ -262,17 +262,21 @@ class DelegateCommandTests(WorkflowCase):
                     run.assert_called_once()
                     run.reset_mock()
 
-    def test_fast_override_runs_managed_even_with_a_matching_native_profile(self):
-        """Native Codex would inherit the coordinator's speed and lose the user's request."""
+    def test_speed_is_passed_directly_to_the_native_codex_child(self):
+        """The pinned profile supplies model and effort, while only this child gets Fast."""
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [candidate("codex", "gpt-6.3-astra", "xhigh")]
             install_profiles(self.config)
             with (self.subTest(role=role), routing_session("codex"),
                   patch.object(workflow, "run", return_value=ANSWER) as run):
                 result = self.delegate(role, "--model", "codex:gpt-6.3-astra:xhigh:fast")
-                run.assert_called_once()
-                route = result["route"]
-                self.assertEqual((route["model"], route["effort"], route["speed"]), ("gpt-6.3-astra", "xhigh", "fast"))
+                run.assert_not_called()
+                self.assertEqual(result["profile"], "ab-" + role)
+                self.assertEqual(result["spawn_options"], {"service_tier": "priority"})
+                self.assertIn("codex:gpt-6.3-astra:xhigh:fast", result["managed_retry"])
+                other = self.delegate(role, "--model", "codex:other:high:standard")
+                self.assertEqual(other["spawn_options"], {"service_tier": "default", "model": "other",
+                                                         "reasoning_effort": "high"})
 
     def test_codex_unpinned_role_runs_a_session_pin_but_cannot_supply_default_effort(self):
         """Omitting effort can inherit the parent's override; a pinned model and effort travel as spawn options."""
@@ -345,6 +349,29 @@ class DelegateCommandTests(WorkflowCase):
                              (provider, "deepseek", "high"))
             self.assertTrue(result["route"]["api_fingerprint"])
             self.assertEqual(run.call_args.args[0]["fallbacks"], [])
+
+    def test_explicit_speed_keeps_the_named_connection_and_effort(self):
+        """A one-launch choice should produce a usable answer on the exact named endpoint."""
+        from test_external_config import agy_config
+
+        self.config.agents.external_apis = agy_config().agents.external_apis
+        self.config.agents.external_apis["lab"].mcode.url = "https://api.example/chat"
+        for role, cli in (("worker", "agy"), ("scout", "mcode")):
+            for speed in ("fast", "standard", "inherit"):
+                with self.subTest(role=role, speed=speed), patch.object(workflow, "run", return_value=ANSWER) as run:
+                    result = self.delegate(role, "--model", f"{cli}@lab:actor:low:{speed}")
+                    run.assert_called_once()
+                    route = result["route"]
+                    self.assertEqual((route["provider"], route["api_provider"], route["model"], route["effort"]),
+                                     (cli, "lab", "actor", "low"))
+                    self.assertEqual(route["speed"], "inherit")
+                    self.assertEqual(result["failures"], [])
+                    if speed == "inherit":
+                        self.assertNotIn("warnings", result)
+                        self.assertNotIn("requested_speed", route)
+                    else:
+                        self.assertEqual(route["requested_speed"], speed)
+                        self.assertRegex(result["warnings"][0], f"{speed}.*default speed")
 
     def test_invalid_one_launch_external_api_is_refused_before_any_model_call(self):
         """Missing credentials, endpoints and unsupported efforts must fail before summarizing or starting work."""
@@ -432,6 +459,55 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["weighted", "first"])
                 self.assertEqual((fallback["route"]["model"], fallback["response"]), ("first", ANSWER))
 
+    def test_managed_retry_keeps_the_native_delegate_speed_and_turn(self):
+        """Retry a later pick even if the original opener can run again. The next launch still gets its turn."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "codex": 1})
+        for role in ("worker", "scout"):
+            models = [dict(candidate("claude", "first", "high"), speed="standard"),
+                      dict(candidate("codex", "second:fast", "xhigh"), speed="fast")]
+            self.config.workflow.role(role).models = models
+            install_profiles(self.config)
+            with (self.subTest(role=role), routing_session("codex"),
+                  patch.object(workflow, "balance_vendor", wraps=workflow.balance_vendor) as turn,
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
+                self.assertEqual(self.delegate(role)["route"]["provider"], "claude")
+                opened = self.delegate(role)
+                self.assertEqual(opened["spawn_options"], {"service_tier": "priority"})
+                retry = shlex.split(opened["managed_retry"])[2:]
+                result = self.run_workflow(*retry)
+                self.assertEqual(tuple(result["route"][key] for key in ("model", "effort", "speed")),
+                                 ("second:fast", "xhigh", "fast"))
+                self.assertEqual([spec["model"] for spec in run.call_args.args[0]["fallbacks"]], ["first"])
+                self.assertEqual(turn.call_count, 2)
+                self.assertEqual(self.delegate(role)["route"]["provider"], "claude")
+
+    def test_managed_retry_rechecks_the_configured_delegate_and_reserve(self):
+        """A retry cannot override a new reserve exclusion or silently change a configured speed."""
+        models = [dict(candidate("codex", "second", "high"), speed="fast"), candidate("claude", "backup", "high")]
+        self.config.workflow.scout.models = models
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run", return_value=ANSWER) as run:
+            retry = shlex.split(self.delegate("scout")["managed_retry"])[2:]
+            exhausted = {"windows": [{"remaining": 5, "reset_at": 4102444800, "models": ["second"]}]}
+            with patch.object(workflow, "usage_snapshot", return_value=exhausted):
+                self.assertEqual(self.run_workflow(*retry)["route"]["model"], "backup")
+            models[0]["speed"] = "standard"
+            with self.assertRaisesRegex(AgentBoxError, "workflow.scout.models"):
+                self.run_workflow(*retry)
+            run.assert_called_once()
+
+    def test_managed_retry_cannot_replace_a_pin_or_mix_launch_modes(self):
+        """Only the original configured list can supply a retry, and it must run managed."""
+        with routing_session("codex"), patch.object(workflow, "run") as run:
+            retry = shlex.split(self.delegate("scout")["managed_retry"])[2:]
+            for args in ([arg for arg in retry if arg != "--managed"], [*retry, "--model", "claude:override"]):
+                with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "--retry-model requires --managed"):
+                    self.run_workflow(*args)
+            self.config.workflow.pins["scout"] = [candidate("codex", "scout-model", "high")]
+            with self.assertRaisesRegex(AgentBoxError, "configured candidate list"):
+                self.run_workflow(*retry)
+            run.assert_not_called()
+
     def test_native_handoff_archives_its_unchanged_reply_without_rerunning_the_delegate(self):
         """Both native roles must reach the same checkout archive as managed and fallback runs."""
         for role, provider in (("worker", "claude"), ("scout", "codex")):
@@ -451,7 +527,7 @@ class DelegateCommandTests(WorkflowCase):
                                      / workflow_state.repository_key(self.root) / "delegate-responses")
                 run.assert_not_called()
 
-    def test_balanced_delegates_preserve_explicit_speed_in_a_managed_launch(self):
+    def test_balanced_delegates_preserve_explicit_speed_in_a_native_launch(self):
         """A matching CLI must not inherit session speed when the selected candidate requests standard speed."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
         for role in ("worker", "scout"):
@@ -461,7 +537,8 @@ class DelegateCommandTests(WorkflowCase):
                     patch.object(workflow, "run", return_value=ANSWER) as run:
                 result = self.delegate(role)
             self.assertEqual(result["route"]["speed"], "standard")
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(result["spawn_options"]["service_tier"], "default")
+            run.assert_not_called()
 
     def test_sole_weighted_delegate_uses_native_only_when_its_session_is_detected(self):
         """A weighted vendor behind the opener can use its profile, but an unknown session must run managed."""
@@ -578,6 +655,8 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertNotIn("skipped_candidates", route)
                     command = shlex.split(route["managed"])
                     self.assertNotIn("--write-path", command)
+                    # Standard speed can now run natively on a matching Codex session.
+                    command.append("--managed")
                     command[command.index("--brief") + 1] = str(self.review_brief)
                     with contextlib.redirect_stdout(io.StringIO()) as stdout, \
                          contextlib.redirect_stderr(io.StringIO()) as stderr:
@@ -598,8 +677,8 @@ class DelegateCommandTests(WorkflowCase):
 
     def test_mcode_and_agy_workers_run_without_grants_in_configured_order(self):
         """A list starting with mcode, agy or freehand runs directly without requiring --write-path."""
-        self.config.workflow.worker.models = [candidate("mcode", "minimax/MiniMax-M3", "default"),
-                                              candidate("agy", "claude-sonnet-5-5-low", "default"),
+        self.config.workflow.worker.models = [dict(candidate("mcode", "minimax/MiniMax-M3", "default"), speed="fast"),
+                                              dict(candidate("agy", "claude-sonnet-5-5-low", "default"), speed="standard"),
                                               candidate("freehand", "role-model", "high")]
         route = self.run_workflow("inspect", "1")["execution"]["worker"]
         self.assertNotIn("--write-path", route["managed"])
@@ -613,6 +692,10 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual(workflow.main(command[2:]), 0, stdout.getvalue())
         result = json.loads(stderr.getvalue())
         self.assertEqual((result["route"]["provider"], stdout.getvalue()), ("agy", ANSWER + "\n"))
+        failure, = result["failures"]
+        self.assertEqual((failure["requested_speed"], failure["speed"]), ("fast", "inherit"))
+        self.assertRegex(failure["warnings"][0], "MiniMax Code.*fast.*default speed")
+        self.assertRegex(result["warnings"][0], "Antigravity.*standard.*default speed")
         self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["mcode", "agy"])
         for call in run.call_args_list:
             self.assertNotIn("assignment", call.args[0])
@@ -1762,8 +1845,8 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual(route["for_this_session"], "managed")
                 self.assertIn("workflow review 1" if role == "reviewer" else "workflow sync 1", route["managed"])
 
-    def test_explicit_speed_requires_managed_for_every_role(self):
-        """Native agents inherit speed; explicit requests require their own process."""
+    def test_explicit_speed_only_requires_managed_for_claude(self):
+        """Claude has no per-child speed override. Codex passes it at spawn time."""
         for role in ('worker', 'scout', 'reviewer'):
             for provider, model in (('claude', 'claude-opus-5'), ('codex', 'gpt-5.6-luna')):
                 for speed in ('inherit', 'standard', 'fast'):
@@ -1771,9 +1854,9 @@ class DelegateCommandTests(WorkflowCase):
                         self.config.workflow.role(role).models = [{**candidate(provider, model, 'high'), 'speed': speed}]
                         install_profiles(self.config)
                         route = self.run_workflow('inspect', '1')['execution'][role]
-                        native = {provider: 'ab-' + role} if speed == 'inherit' else {}
+                        native = {provider: 'ab-' + role} if speed == 'inherit' or provider == 'codex' else {}
                         self.assertEqual(route['native'], native)
-                        if speed != 'inherit':
+                        if not native:
                             self.assertIn('managed CLI to request ' + speed, route['native_limitation'])
                         self.assertIn('agent-box workflow', route['managed'])
 

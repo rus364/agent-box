@@ -72,7 +72,7 @@ def body(provider, role, tier, spec, position=None):
                        "apply spawn_options when supplied.")
     else:
         description = (f"Agent-box Codex {role}. Spawn only when agent-box workflow delegate names this profile. "
-                       "Pass both spawn_options explicitly.")
+                       "Pass all spawn_options explicitly.")
     instructions = profile_instructions(role)
     if provider == "codex":
         fields = {"name": name, "description": description}
@@ -142,7 +142,7 @@ def profile_candidate(models, provider, role):
             # Keep standalone default-effort profiles and apply diagnostics
             # when no candidate can be dispatched natively by workflow.
             first = spec
-        if configuration_error(provider, spec) or spec.get("speed", "inherit") != "inherit":
+        if configuration_error(spec) or native_limitation(provider, spec.get("speed", "inherit")):
             continue
         if (provider == "mcode" or role in ("reviewer", "sync")) and spec["effort"] == "default":
             continue
@@ -520,7 +520,7 @@ def sync(config, codex_home, claude_home, *, retire=True):
                 enabled = False
                 messages.append(f"{name}: Claude Plan sync requires managed execution; native profile disabled")
             if enabled and spec is not None:
-                limitation = configuration_error(provider, spec) or native_limitation(provider, spec.get("speed", "inherit"))
+                limitation = configuration_error(spec) or native_limitation(provider, spec.get("speed", "inherit"))
                 if limitation:
                     messages.append(f"{name}: {limitation}; native profile disabled")
                     enabled = False

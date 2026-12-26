@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from .config import AGENT_PROVIDERS, TIERED_ROLES, TIERS, vendor
+from .config import AGENT_PROVIDERS, TIERED_ROLES, TIERS, model_entry, vendor
 from .errors import AgentBoxError
 from .usage import agy_model_windows, finite
 from .workflow_state import balance_vendor
@@ -36,7 +36,7 @@ def eligible_weights(config, models):
 
 
 def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
-           final_reviewer=None, unavailable_reviewer=None, model_source=None, model_choice=False):
+           final_reviewer=None, unavailable_reviewer=None, model_source=None, model_choice=False, retry_model=None):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -48,7 +48,8 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     candidates when the launch narrows the list. Only launch selection consumes a turn;
     ``balance`` may supply an in-memory allocator for tests. ``model_choice``
     is a model the user named for this one launch: it bypasses pins, tiers,
-    reserve and balancing and has no fallback.
+    reserve and balancing and has no fallback. A configured native retry has
+    already spent its turn but still needs the CLI and reserve checks.
     """
     errors = config.validate()
     if errors:
@@ -71,6 +72,13 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         models = [spec for spec in models if spec != unavailable_reviewer]
         if not models:
             raise AgentBoxError(f"No other reviewer candidate configured in {path}")
+    if retry_model is not None:
+        if pinned or final_reviewer is not None or unavailable_reviewer is not None:
+            raise AgentBoxError("--retry-model requires the original configured candidate list")
+        index = next((i for i, spec in enumerate(models) if model_entry(spec) == retry_model), None)
+        if index is None:
+            raise AgentBoxError(f"The native candidate is no longer configured in {path}. Inspect the current route")
+        models = [models[index], *models[:index], *models[index + 1:]]
     allowed = [spec for spec in models if spec["provider"] in available]
     if not allowed and models:
         message = f"No configured candidate in {path} has its CLI installed here"
@@ -92,7 +100,10 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     reason = ("Selected for this round by --model" if model_choice
               else f"Pinned for this session by --{role}" if pinned
               else "First available candidate")
-    if final_reviewer is None and unavailable_reviewer is None and not pinned and config.balance.mode == "weighted":
+    if retry_model is not None:
+        reason = ("Retrying the native candidate" if allowed[0] is models[0]
+                  else "First available fallback for the native candidate")
+    elif final_reviewer is None and unavailable_reviewer is None and not pinned and config.balance.mode == "weighted":
         group = allowed
         if role == "reviewer" and authors and config.review.other_vendor_first:
             # Author weights cannot displace a usable independent reviewer.

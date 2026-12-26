@@ -302,8 +302,7 @@ class WorkflowConfigTests(unittest.TestCase):
             ({"model": "--help"}, "invalid Antigravity model ID"),
             ({"model": "model\noption"}, "invalid Antigravity model ID"),
             ({"effort": "ultra"}, "invalid effort for agy"),
-            ({"speed": "standard"}, "Antigravity CLI has no service tier switch"),
-            ({"speed": "fast"}, "Antigravity CLI has no service tier switch"),
+            ({"speed": "rapid"}, "speed must be inherit, standard, or fast"),
         ):
             with self.subTest(changes=changes):
                 config = WorkflowConfig.from_dict({"worker": {"models": [model | changes]}})

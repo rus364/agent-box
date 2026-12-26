@@ -727,6 +727,56 @@ class LoginForwardingTests(unittest.TestCase):
         self.assertEqual(issues[0]["reason"], mcode.STATE_UNAVAILABLE)
         self.assertEqual(issues[0]["reason"].count("agent-box stop"), 1)
 
+    def test_workspace_claude_fast_warnings_follow_the_invocation_environment(self):
+        """Startup and in-box inspection must agree even when the host uses another Claude transport."""
+        self.config.workflow.enabled = True
+        self.config.workflow.scout.models = [dict(provider="claude", model="opus", effort="high", speed="fast")]
+        aws = "CLAUDE_CODE_USE_ANTHROPIC_AWS"
+        foundry = "CLAUDE_CODE_USE_FOUNDRY"
+        bedrock = "CLAUDE_CODE_USE_BEDROCK"
+        disabled = "CLAUDE_CODE_DISABLE_FAST_MODE"
+        for host, flags, expected in (
+            ({aws: "1", foundry: "1", disabled: "1"}, [], None),
+            ({aws: "1"}, [(aws, None)], "Claude Platform on AWS"),
+            ({bedrock: "1"}, [], "Bedrock"),
+            ({bedrock: "1"}, [(bedrock, "0")], None),
+            ({"AGENT_BOX_ENV_" + foundry: "1"}, [], "Foundry"),
+            ({"AGENT_BOX_ENV_" + foundry: "1"}, [(foundry, "0")], None),
+            ({disabled: "1"}, [(disabled, None)], disabled),
+        ):
+            with self.subTest(host=host, flags=flags), mock.patch.dict(os.environ, host):
+                with self.assertRaises(SystemExit):
+                    runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT,
+                                         launch_options.LaunchOptions(tmux=False, env=flags))
+                warnings = self.launch.call_args.kwargs["check_candidates"]("ok", self.root, self.root)
+                invocation, env = self.launch.call_args.args[3:5]
+                inside = {key: value if sep else env[key] for item in invocation
+                          for key, sep, value in [item.partition("=")] if key.startswith("CLAUDE_CODE_")}
+                with (mock.patch.dict(os.environ, inside, clear=True), mock.patch.object(runtime, "inside_box", return_value=True),
+                      mock.patch.object(workflow.shutil, "which", return_value="/bin/claude")):
+                    self.assertEqual(warnings, workflow.candidate_warnings(self.config))
+                if expected:
+                    warning, = warnings
+                    self.assertIn(expected, warning)
+                else:
+                    self.assertEqual(warnings, [])
+
+    def test_named_freehand_startup_matches_the_claude_environment_after_key_filtering(self):
+        """The named Freehand process clears provider selectors before launching any roles."""
+        from agent_box import external_launch
+        from test_freehand import named_settings
+
+        settings = named_settings()
+        settings.box.env.set = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_DISABLE_FAST_MODE": "1"}
+        _, launched = external_launch.prepare(
+            ["freehand"], "team-a", "freehand", settings, self.root, settings.box.env.set,
+        )
+        expected = {k: v for k, v in launched.items() if k.startswith("CLAUDE_CODE_")}
+        self.assertEqual(expected, {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"})
+        self.assertEqual(runtime._workspace_speed_environment(settings, "freehand", freehand_connection="team-a"),
+                         expected)
+        self.assertEqual(runtime._workspace_speed_environment(settings, "freehand"), settings.box.env.set)
+
     def test_locked_keyring_reported_once_with_agy_candidate(self):
         """A locked keyring warning is not emitted twice when an agy candidate already reports it."""
         spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)

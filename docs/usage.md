@@ -215,8 +215,10 @@ configuration, travel with the session to nested launches, and appear in
 `agy@lab:gemini-test:low`. `--worker`, `--reviewer`, `--scout` and `--sync` pin
 that model outright: candidate lists and tiers choose no other. `--[no-]tiers`
 decides whether a task's tier picks the worker, sync and reviewer lists.
-Built-in Codex and Claude accept `:fast` and `:standard` with or without effort.
-Omitting speed inherits the default. Append `:default` if a model ID ends with
+All candidates accept `:fast` and `:standard` with or without effort.
+[Launch support](integrations/workflow.md#models-and-routing) depends on the CLI and endpoint.
+A CLI without a speed control uses its default and agent-box warns you.
+Omitting speed inherits the default silently. Append `:default` if a model ID ends with
 a literal effort or speed suffix, as in `codex@lab:org/model:fast:default`. `--rounds` takes a
 positive integer. `--no-workflow` disables both workflow and tracker. Other
 workflow options need workflow enabled. Box-only options are refused with `--host`.

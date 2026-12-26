@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -200,6 +201,27 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(run.call_count, 1)
         self.adapter.set_state.assert_not_called()
 
+    def test_managed_retry_keeps_the_balanced_sync_without_a_user_choice(self):
+        """The handoff and recovery guidance keep the same configured speed, event and rotation."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1, "claude": 1})
+        self.config.workflow.sync.models = [dict(candidate("codex", "selected", "high"), speed="fast"),
+                                            dict(candidate("claude", "backup", "high"), speed="standard")]
+        self.config.workflow.sync.policy, self.config.workflow.sync.events = "always", ["plan"]
+        install_profiles(self.config)
+        with (routing_session("codex"), patch.object(workflow, "balance_vendor", wraps=workflow.balance_vendor) as turn,
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED\n")):
+            opened = self.run_workflow("sync", "1", "--event", "plan")
+            self.assertEqual(opened["spawn_options"], {"service_tier": "priority"})
+            guidance = plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["next_step"]
+            result = self.run_workflow(*shlex.split(opened["managed_retry"])[2:])
+            self.assertEqual((result["route"]["model"], result["route"]["speed"], result["event"]),
+                             ("selected", "fast", "plan"))
+            self.assertFalse(result.get("chosen_by_user"))
+            self.assertNotIn("model_choice", result)
+            self.assertEqual(turn.call_count, 1)
+            self.assertIn(opened["managed_retry"], guidance)
+            self.assertEqual(self.run_workflow("sync", "1")["route"]["model"], "backup")
+
     def test_named_model_sync_runs_only_that_model_and_saves_nothing(self):
         """--model runs one managed sync on exactly that model, past reserve, without changing configuration."""
         models = [candidate("codex", "gpt-sync", "high"), candidate("claude", "other", "high")]
@@ -246,6 +268,177 @@ class PlanSyncTests(WorkflowCase):
                 self.run_workflow("sync", "1", "--model", "claude:chosen:high")
         run.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+
+    def test_named_codex_fast_checks_selected_tiers_before_replacing_a_sync_receipt(self):
+        """Malformed tier metadata must fail before recording a possible tracker writer."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        endpoint = self.config.agents.external_apis["deepseek"].codex
+        metadata = endpoint.models["external-small"]["metadata"]
+        metadata["service_tiers"] = ["priority"]
+        self.config.workflow.sync.models = [dict(candidate("codex", "external-small", "high"),
+                                                 api_provider="deepseek", speed="fast")]
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED", "report": "Prior receipt"})
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        prior = path.read_bytes()
+        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+            for flags in ((), ("--managed",), ("--model", "codex@deepseek:external-small:high:fast")):
+                with self.subTest(flags=flags), self.assertRaisesRegex(
+                        AgentBoxError, "Codex service_tiers metadata must be a list of objects"):
+                    self.run_workflow("sync", "1", *flags)
+                self.assertEqual(path.read_bytes(), prior)
+            with (patch.dict(self.config.workflow.pins, sync=self.config.workflow.sync.models),
+                  self.assertRaisesRegex(workflow.NoSyncProvider, "Codex service_tiers")):
+                self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(path.read_bytes(), prior)
+            run.assert_not_called()
+            metadata["service_tiers"] = [{"id": "priority", "name": "Custom Fast"}]
+            self.assertEqual(self.run_workflow("sync", "1")["status"], "UNCHANGED")
+            run.assert_called_once()
+
+    def test_named_claude_fast_preflight_preserves_the_completed_sync_receipt(self):
+        """A connection or model disabling Fast must reject the choice before opening a writer record."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        endpoint = self.config.agents.external_apis["deepseek"].claude
+        flag = "CLAUDE_CODE_DISABLE_FAST_MODE"
+        command = ("sync", "1", "--model", "claude@deepseek:external-small:high:fast")
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED", "report": "Prior receipt"})
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        saved = path.read_bytes()
+        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
+              patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"}),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+            for ambient, connection, model in (("1", {}, {}), ("0", {flag: "1"}, {}), ("0", {flag: "0"}, {flag: "1"})):
+                os.environ[flag] = ambient
+                endpoint.env = connection
+                endpoint.models["external-small"]["env"] = model
+                with self.subTest(connection=connection, model=model):
+                    with self.assertRaisesRegex(AgentBoxError, flag) as caught:
+                        self.run_workflow(*command)
+                    self.assertNotIn("BEDROCK", str(caught.exception))
+                    self.assertEqual(path.read_bytes(), saved)
+                    run.assert_not_called()
+            endpoint.env = {flag: "1"}
+            endpoint.models["external-small"]["env"] = {flag: "0"}
+            self.assertEqual(self.run_workflow(*command)["status"], "UNCHANGED")
+            run.assert_called_once()
+
+    def test_named_claude_fast_in_the_sync_list_preserves_the_receipt_or_uses_a_backup(self):
+        """A disabled Fast route cannot replace a completed receipt, but the next usable candidate can."""
+        self.config.workflow.sync.models = [self.disabled_fast_sync()]
+        prior = {"status": "UPDATED", "report": "Prior receipt"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        with routing_session("codex"), patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
+            for flags in ((), ("--managed",)):
+                with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "CLAUDE_CODE_DISABLE_FAST_MODE"):
+                    self.run_workflow("sync", "1", *flags)
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
+            run.assert_not_called()
+            self.config.workflow.sync.models.append(candidate("codex", "backup", "high"))
+            result = self.run_workflow("sync", "1", "--managed")
+            self.assertEqual((result["status"], result["route"]["model"]), ("UNCHANGED", "backup"))
+            self.assertEqual(result["failures"][0]["category"], "unsupported")
+            run.assert_called_once()
+
+    def test_sync_speed_warning_keeps_the_chosen_writer_and_receipt(self):
+        """A missing speed control must not shift tracker writes to a backup or replace a session choice."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.workflow.sync.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
+        pin = dict(candidate("freehand", "external-small", "high"), api_provider="deepseek", speed="standard")
+        override = "mcode:minimax/MiniMax-M4:low:fast"
+        for flags, pins, chosen, cli in (
+            ((), {}, "agy:gemini-helium:high:fast", "Antigravity"),
+            (("--managed",), {"sync": [pin]}, "freehand@deepseek:external-small:high:standard", "Freehand Anthropic"),
+            (("--model", override), {"sync": [pin]}, override, "MiniMax Code"),
+        ):
+            with (self.subTest(flags=flags), patch.dict(self.config.workflow.pins, pins),
+                  patch.object(workflow, "preflight", side_effect=provider_runner.check_settings),
+                  patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+                result = self.run_workflow("sync", "1", *flags)
+                run.assert_called_once()
+                self.assertEqual(workflow.model_spec(result["route"]), chosen)
+                self.assertEqual(result["route"]["speed"], "inherit")
+                self.assertRegex(result["warnings"][0], f"{cli}.*{chosen.split(':')[-1]}.*default speed")
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+        self.assertEqual(pin["speed"], "standard")
+        self.assertEqual(self.config.workflow.sync.models[0]["speed"], "fast")
+
+    def disabled_fast_sync(self):
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.agents.external_apis["deepseek"].claude.env["CLAUDE_CODE_DISABLE_FAST_MODE"] = "1"
+        self.enterContext(patch("agent_box.config.effective_config", return_value=self.config))
+        return dict(candidate("claude", "external-small", "high"), api_provider="deepseek", speed="fast")
+
+    def test_sync_speed_on_a_fallback_requires_a_startable_candidate_before_dispatch(self):
+        """An unavailable opener can leave only a disabled Fast route or a later usable backup."""
+        def check(route):
+            if route["model"] == "unavailable":
+                raise ProviderFailure("Signed out", "authentication", stage="preflight")
+            provider_runner.preflight(route)
+
+        prior = {"status": "UNCHANGED", "report": "Prior receipt"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        self.config.workflow.sync.models = [candidate("claude", "unavailable", "high"), self.disabled_fast_sync()]
+        with (patch.object(workflow, "preflight", side_effect=check),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+            with self.assertRaisesRegex(workflow.NoSyncProvider, "CLAUDE_CODE_DISABLE_FAST_MODE") as failed:
+                self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
+            run.assert_not_called()
+            self.config.workflow.sync.models.append(candidate("codex", "backup", "high"))
+            result = self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(result["route"]["model"], "backup")
+            self.assertEqual(result["failures"], failed.exception.failures)
+            self.assertEqual([item["category"] for item in result["failures"]], ["authentication", "unsupported"])
+            run.assert_called_once()
+
+    def test_sync_speed_failures_reach_cli_and_receipt_when_the_backup_fails(self):
+        """A quota rejection permits retry, but an unconfirmed write still requires recovery guidance."""
+        self.config.workflow.sync.models = [self.disabled_fast_sync(), candidate("codex", "backup", "high")]
+        for stage, status in (("initial-rejection", "REQUIRED"), ("execution", "ERROR")):
+            failure = ProviderFailure("private provider text", "quota", stage=stage)
+            failure.diagnostic = {"stage": stage, "reason": "quota"}
+            if stage == "execution":
+                failure.diagnostic["unconfirmed_write"] = {"task": "2", "action": "update"}
+            stdout = io.StringIO()
+            with (self.subTest(stage=stage), contextlib.redirect_stdout(stdout),
+                  patch.object(workflow, "run", side_effect=failure) as run):
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                run.assert_called_once()
+                payload = json.loads(stdout.getvalue())
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(saved["status"], status)
+                self.assertEqual(payload["failures"], saved["failures"])
+                self.assertEqual([item["category"] for item in payload["failures"]], ["unsupported", "quota"])
+                self.assertIn("CLAUDE_CODE_DISABLE_FAST_MODE", payload["failures"][0]["reason"])
+                self.assertNotIn("CLAUDE_CODE_DISABLE_FAST_MODE", payload["error"])
+                self.assertNotIn("private provider text", stdout.getvalue() + repr(saved))
+                if stage == "execution":
+                    self.assertIn("--reconcile FILE", payload["error"])
+                    self.assertEqual(saved["unconfirmed_write"], failure.diagnostic["unconfirmed_write"])
+
+    def test_native_sync_keeps_speed_for_configured_and_named_runs(self):
+        """A native sync may need a different service tier from its coordinator."""
+        self.config.workflow.sync.models = [dict(candidate("codex", "gpt-sync", "high"), speed="standard")]
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run") as run:
+            for flags, tier in ((("--native",), "default"), ((), "default"),
+                                (("--model", "codex:gpt-sync:high:fast"), "priority")):
+                opened = self.run_workflow("sync", "1", *flags)
+                self.assertEqual(opened["spawn_options"], {"service_tier": tier})
+                if tier == "priority":
+                    self.assertIn("codex:gpt-sync:high:fast", opened["managed_retry"])
+                self.report.write_text("Sync: UNCHANGED\n")
+                self.run_workflow("sync", "1", "--result", str(self.report))
+            run.assert_not_called()
 
     def test_named_model_sync_uses_the_session_profile_that_runs_it(self):
         """The named model is the choice; the session's own subagent runs it when its profile is exactly that model."""
@@ -585,7 +778,7 @@ class PlanSyncTests(WorkflowCase):
         plan_sync.save(self.root, self.task, self.sync_scope, prior)
         for flags in ([], ["--native"]):
             with self.subTest(flags=flags), patch.object(workflow, "execute") as execute:
-                with self.assertRaisesRegex(AgentBoxError, "--result FILE.*run agent-box workflow sync 1 --managed"):
+                with self.assertRaisesRegex(AgentBoxError, "--result FILE.*run agent-box workflow sync 1 --event plan --managed"):
                     self.run_workflow("sync", "1", *flags)
                 self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
                 execute.assert_not_called()
@@ -648,7 +841,9 @@ class PlanSyncTests(WorkflowCase):
                 handoff = self.run_workflow("sync", "1", "--native", *flags)
                 self.assertEqual(handoff["launch"], "native")
                 retry = handoff["managed_retry"].split()
-                self.assertEqual(retry, ["agent-box", "workflow", "sync", "1", *flags, "--managed", "--output", "reference"])
+                selector = [] if "--model" in flags else ["--retry-model", "codex:gpt-sync:high"]
+                self.assertEqual(retry, ["agent-box", "workflow", "sync", "1", *flags, "--managed", "--output", "reference",
+                                         *selector])
                 with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
                     self.assertEqual(self.run_workflow(*retry[2:])["status"], "UNCHANGED")
 
@@ -1307,7 +1502,7 @@ class PlanSyncTests(WorkflowCase):
         second = candidate("claude", "two", "high")
         last = candidate("codex", "three", "high")
         envelope = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
-        def command(route, role, root, result, read_paths):
+        def command(route, role, root, result, read_paths, *, environment=None):
             if route["provider"] == "claude":
                 return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope,
                         "--mcp-config", "{}"]
@@ -1761,6 +1956,53 @@ sys.exit(fixture["exit_code"])
                 patch.object(provider_runner, "SESSION_TEMP_ROOT", base), \
                 patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
             yield launches
+
+    def test_claude_transport_without_fast_keeps_the_sync_writer_and_receipt(self):
+        """The requested speed stays on the candidate while the receipt records the managed default."""
+        base = Path(self.directory.name) / "sync"
+        with (self.claude_sync_fixture(base, [("tracker", dict(action="get", task="1"))], "Sync: UNCHANGED") as launches,
+              patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"})):
+            writer = self.config.workflow.sync.models[0]
+            writer["speed"] = "fast"
+            result = self.run_workflow("sync", "1")
+        command, = launches
+        self.assertNotIn("--settings", command)
+        self.assertEqual(writer["speed"], "fast")
+        self.assertEqual((result["route"]["speed"], result["route"]["requested_speed"]), ("inherit", "fast"))
+        self.assertRegex(result["warnings"][0], "Bedrock.*fast.*default speed")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+
+    def test_sync_report_error_keeps_the_writers_speed_warning_after_confirmed_writes(self):
+        """The recovery response must describe the actual writer even if an earlier candidate failed."""
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text="Changed", revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text="Verified"))]
+
+        def check(route):
+            if route["model"] == "unavailable":
+                raise ProviderFailure("Signed out", "authentication", stage="preflight")
+            provider_runner.check_settings(route)
+
+        for skipped in (False, True):
+            base = Path(self.directory.name) / f"sync-{skipped}"
+            stdout = io.StringIO()
+            with (self.subTest(skipped=skipped), self.claude_sync_fixture(base, calls, "Missing outcome") as launches,
+                  patch.dict(os.environ, {"CLAUDE_CODE_USE_BEDROCK": "1"}),
+                  patch.object(workflow, "preflight", side_effect=check), contextlib.redirect_stdout(stdout)):
+                models = self.config.workflow.sync.models
+                models[0]["speed"] = "fast"
+                if skipped:
+                    models.insert(0, candidate("claude", "unavailable", "high"))
+                self.assertEqual(workflow.main(["sync", "1", "--managed"]), 2)
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(saved["confirmed_updates"], [{"task": "1", "comment": "73"}])
+                self.assertEqual(len(launches), 1)
+                payload = json.loads(stdout.getvalue())
+                self.assertIn("--reconcile FILE", payload["error"])
+                self.assertEqual(payload["warnings"], saved["warnings"])
+                self.assertRegex(payload["warnings"][0], "Bedrock.*fast.*default speed")
+                self.assertEqual(len(payload["failures"]), int(skipped))
 
     def test_managed_claude_fixture_delivers_long_text_on_stdin(self):
         """Managed sync preserves a long description and journal entry byte for byte."""

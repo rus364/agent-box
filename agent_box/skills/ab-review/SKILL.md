@@ -29,12 +29,16 @@ Read `execution.reviewer` for every round. For configured routes with `authors-r
 
 `workflow review ID [--brief FILE]` applies off/auto/always and incremental review policy. SKIPPED is not PASS.
 
+For long managed reviews where the shell or waiting agent may disappear, append `--keep-running`. The command still waits. Ctrl-C cancels. After loss or SIGTERM, a started request can finish and save its answer. No new repair or fallback starts without the waiter.
+
+If the command disappears, run `workflow inspect ID` before retrying. For a managed `review.pending_round` marked `running`, wait. Apply a saved verdict with `review.result_command` (`workflow review-result ID --round=ROUND --reconcile`) without another review attempt. An abandoned round or `ended_without_response` has no verdict. Never infer one from raw captures.
+
 Codex project profile: before an empty-list round, confirm the spawn tool offers `ab-reviewer-project` with fresh context. For a configured project pick add `--project-native MODEL EFFORT` on either launch form for each supported `project_spawn_options` pair. If inspect names that profile and the opening pair is unsupported, run without `--native`.
 
 ## Native
 
 1. `workflow review ID --native [--author VENDOR...] [--provider PROVIDER] [--brief FILE]`. Use `--provider` for an undetected CLI. Without `message` do not spawn.
-2. Spawn a fresh read-only reviewer on `profile` when supplied (`fork_turns="none"` or `fork_context=false` in Codex) with `message` as its whole prompt and both `spawn_options` (`model`, `reasoning_effort`) as arguments when present.
+2. Spawn a fresh read-only reviewer on `profile` when supplied (`fork_turns="none"` or `fork_context=false` in Codex) with `message` as its whole prompt and every supplied `spawn_options` field (including `service_tier`) as a tool argument.
 3. From Claude Code or Codex submit the unchanged final message saved outside the tree with that launch's `result_command`, naming the actual reviewer and configured effort. Keep `--round=ROUND` to reject late answers. Otherwise the sole pending native round takes it, even under staged review. A mismatch leaves it pending. Use the assigned profile or the printed managed retry.
 4. If spawning or required arguments fail before work starts, tell the user why and run `managed_retry` as printed. With an empty list, restore the profile and restart or configure candidates. If a started reviewer becomes unavailable, run `fallback_command` when present. Do not loop spawns.
 

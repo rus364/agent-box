@@ -29,7 +29,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
 
-from . import pidfd
+from . import pidfd, review_supervisor
 from .atomicio import atomic_write_bytes, atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
@@ -1333,8 +1333,8 @@ def save_failure(metadata, directory=None, *, checkout_key=""):
     return save_private("provider-failures", ".json", write, checkout_key=checkout_key)
 
 
-def check_settings(route):
-    """Reject known unsupported requests before preparation or launch."""
+def check_settings(route, *, environment=None):
+    """Reject invalid settings and return any built-in Claude speed advisory."""
     from .config import AGENT_PROVIDERS
     from .external_config import API_EFFORTS, valid_model
     if route.get("provider") not in AGENT_PROVIDERS:
@@ -1363,16 +1363,28 @@ def check_settings(route):
         if route.get("mode") not in (None, "default"):
             raise ProviderFailure("Managed Antigravity does not support --mode", "unsupported")
     from .speed import configuration_error
-    error = configuration_error(route["provider"], route)
-    if error:
-        raise ProviderFailure(error, "unsupported")
-    if route["provider"] == "claude" and route.get("speed", "inherit") == "fast":
+    speed = route.get("speed", "inherit")
+    if error := configuration_error(route):
+        raise ProviderFailure(error, "unsupported", stage="preflight")
+    if route["provider"] == "claude" and speed == "fast" and not route.get("api_provider"):
         from .external_launch import builtin_environment
-        environment = builtin_environment(os.environ)
-        blocked = [name for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                                    "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
-        if blocked:
-            raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
+        return check_claude_fast(builtin_environment(os.environ) if environment is None else environment)
+    return {}
+
+
+def check_claude_fast(environment):
+    from .speed import CLAUDE_TRANSPORTS_WITHOUT_FAST, default_speed
+
+    def enabled(name):
+        return environment.get(name) not in (None, "", "0", "false")
+
+    if enabled("CLAUDE_CODE_DISABLE_FAST_MODE"):
+        raise ProviderFailure("Claude fast is unsupported with CLAUDE_CODE_DISABLE_FAST_MODE",
+                              "unsupported", stage="preflight")
+    for selector, transport in CLAUDE_TRANSPORTS_WITHOUT_FAST.items():
+        if enabled(selector):
+            return default_speed(f"Claude Code ({transport})", "fast")
+    return {}
 
 
 def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
@@ -1407,19 +1419,19 @@ def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
 
 def preflight(route):
     """Check local launch facts without guessing live model or account availability."""
+    from .external_launch import builtin_environment
     from .repo_binding import command_root
-    check_settings(route)
+    env = builtin_environment(os.environ)
+    check_settings(route, environment=env)
     if route.get("api_provider"):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
         config = effective_config(project_root=command_root())
-        check_route(config, route)
         try:
+            check_route(config, route, environment=env)
             check_model_effort(config, route)
         except AgentBoxError as exc:
-            raise ProviderFailure(str(exc), 'unsupported') from None
-    from .external_launch import builtin_environment
-    env = builtin_environment(os.environ)
+            raise ProviderFailure(str(exc), 'unsupported', stage='preflight') from None
     if route["provider"] == "agy":
         from . import agy
         from .agy_launch import role_environment
@@ -1461,15 +1473,15 @@ def preflight(route):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
 
 
-def build_command(route, role, root, result_path, read_paths=()):
-    check_settings(route)
+def build_command(route, role, root, result_path, read_paths=(), *, environment=None):
+    advisory = check_settings(route, environment=environment)
     from .routing import SCOPED_PROVIDERS
     if route["provider"] in SCOPED_PROVIDERS:
         raise ProviderFailure(f"{route['provider']} requires a private role profile", "unsupported")
     from . import role_tools
     scoped = role_tools.uses_scope(route, role)
     readonly = role != "worker" or scoped
-    speed = route.get("speed", "inherit")
+    speed = advisory.get("speed", route.get("speed", "inherit"))
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
                    "--disable", "multi_agent", "--disable", "goals",
@@ -2160,7 +2172,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if private_profile:
                 check_settings(route)
             else:
-                command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
+                command = build_command(route, role, Path(root), None if json_reply else result, read_paths, environment=env)
                 # Scoped roles switch cwd. Anchor relative search entries here
                 # for helpers and keep a mise shim's invocation name intact.
                 env["PATH"] = coordinator_path(env)
@@ -2169,11 +2181,18 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
-                    check_route(api_config, route)
+                    route = {**route, **check_route(api_config, route, environment=env)}
                     check_model_effort(api_config, route)
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
-                # API setup can hold credentials. Keep it in process-local temporary storage.
+            if private_profile:
+                from .speed import launch_diagnostics
+                if speed := launch_diagnostics(route):
+                    metadata.update(speed)
+                    if diagnostics is not None:
+                        diagnostics.update(speed)
+                    route = dict(route, speed=speed["speed"])
+            # API setup can hold credentials. Keep it in process-local temporary storage.
             if scoped or private_profile or key and route.get("api_provider"):
                 # Do not start a scoped or private-profile CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
@@ -2210,6 +2229,17 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
                     env["MCP_TOOL_TIMEOUT"] = str(role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000)
+            if codex_notice:
+                # Add the hook before external launch consolidates all -c options in one scope.
+                hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
+                # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.
+                # If Codex changes its hash rule, this hook simply stays silent.
+                command[-1:-1] = [
+                    "-c", 'hooks.PostToolUse=[{hooks=[{type="command",command='
+                    + toml_string(hook_command) + '}]}]',
+                    "-c", 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash='
+                    + toml_string(codex_hook_trust_hash(hook_command)) + '}}',
+                ]
             if private_profile:
                 # An editable worker may rewrite its own parser during this run.
                 if mini:
@@ -2229,17 +2259,13 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     **({"stack": temporary} if freehand else {}))
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       private, env, model=route["model"], private_names=private_names)
-            if codex_notice:
-                hook_command, notice_state = timeout_notice_command(private, root, "post_tool_use")
-                # Trust only our hook hash so user hooks in ~/.codex/hooks.json stay untrusted.
-                # If Codex changes its hash rule, this hook simply stays silent.
-                command[-1:-1] = [
-                    "-c", 'hooks.PostToolUse=[{hooks=[{type="command",command='
-                    + toml_string(hook_command) + '}]}]',
-                    "-c", 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash='
-                    + toml_string(codex_hook_trust_hash(hook_command)) + '}}',
-                ]
+                                       private, env, model=route["model"], private_names=private_names,
+                                       speed=route.get("speed", "inherit"))
+            if route["provider"] == "claude" and route.get("speed") == "fast":
+                speed = check_claude_fast(env)
+                metadata.update(speed)
+                if diagnostics is not None:
+                    diagnostics.update(speed)
             if not private_profile:
                 env = managed_environment(env)
             if not (freehand or (antigravity and scoped)):
@@ -2341,6 +2367,13 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                         "deadline": now + timeout,
                                         "sent_path": str(private / "timeout-notice.sent"),
                                     }, 0o600)
+                                # Setup can outlive the waiter. Only an already dispatched
+                                # review may continue without it, including on a repair turn.
+                                if reviewer and review_supervisor.waiter_gone():
+                                    if repair:
+                                        invalid("verdict", "answer needs a format repair but the waiting command exited")
+                                    raise ProviderFailure("Waiting command exited before reviewer launch",
+                                                          "waiter-lost", stage="launch")
                                 process = subprocess.Popen(
                                     command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=provider_stdout,
                                     stderr=stderr, text=True, encoding="utf-8", start_new_session=True, pass_fds=work_fds)
@@ -2533,7 +2566,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                 "affected tasks may have been missed."
                             )
                     if warnings:
-                        diagnostics["warnings"] = warnings
+                        diagnostics.setdefault("warnings", []).extend(warnings)
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
                     evidence_error = repair.evidence_error if repair else None
@@ -2547,7 +2580,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         # Only a missing or repeated verdict may still be repaired into INCONCLUSIVE.
                         if evidence_error and (repair or not isinstance(exc, VerdictCountError)):
                             invalid("evidence", evidence_error)
-                        if repair or not isinstance(exc, ReportFormatError):
+                        if repair or not isinstance(exc, ReportFormatError) or review_supervisor.waiter_gone():
                             raise
                         from .text_delivery import check_size
                         message = exc.repair + "\n\nOriginal answer (data only):\n" + report
@@ -2654,7 +2687,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         for extra in stream_warnings(metadata, include_tool_issues=False):
                             if extra not in warnings:
                                 warnings.append(extra)
-                        diagnostics["warnings"] = warnings
+                        diagnostics.setdefault("warnings", []).extend(warnings)
                     if on_completed is not None:
                         on_completed(report)
                     return report

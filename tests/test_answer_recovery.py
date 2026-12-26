@@ -256,14 +256,18 @@ class StreamShapeAndUnknownEventTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
             meta = {}
-            fh_stream = _freehand_rows("done", private, extra_events=[dict(type="heartbeat")])
+            fh_stream = _freehand_rows("done", private, extra_events=[
+                dict(type="transport_fallback"), dict(type="retry", status=503),
+                dict(type="compaction_start"), dict(type="compaction_failed"), dict(type="heartbeat"),
+            ])
             self.assertEqual(freehand_result.final_message(
                 io.BytesIO(_jsonl(fh_stream)), 0, "", FREEHAND_MODEL, private / "work", set(), meta), b"done")
             self.assertEqual(meta["unknown_events"], [{"type": "heartbeat"}])
-            fh_tool_like = _freehand_rows("done", private, extra_events=[dict(type="mystery", tool_call={"x": 1})])
-            with self.assertRaises(runner.ProviderFailure):
-                freehand_result.final_message(
-                    io.BytesIO(_jsonl(fh_tool_like)), 0, "", FREEHAND_MODEL, private / "work", set(), {})
+            for kind in ("mystery", "retry"):
+                fh_tool_like = _freehand_rows("done", private, extra_events=[dict(type=kind, tool_call={"x": 1})])
+                with self.subTest(kind=kind), self.assertRaises(runner.ProviderFailure):
+                    freehand_result.final_message(
+                        io.BytesIO(_jsonl(fh_tool_like)), 0, "", FREEHAND_MODEL, private / "work", set(), {})
         # codex
         codex_stream = _codex_rows("done", extra_events=[
             dict(type="future.event"),
@@ -331,7 +335,7 @@ class StreamShapeAndUnknownEventTests(unittest.TestCase):
                 io.BytesIO(_jsonl(fh_stream)), 0, "", FREEHAND_MODEL, private / "work", set(), meta), b"done")
             self.assertEqual(meta["unknown_events"], [{"type": "heartbeat"}])
             for trailing in (dict(type="text", delta="late"), dict(type="result", status="done", summary="again"),
-                             dict(type="heartbeat", tool_call={"x": 1})):
+                             dict(type="compaction"), dict(type="retry"), dict(type="heartbeat", tool_call={"x": 1})):
                 with self.subTest(freehand=trailing), self.assertRaises(runner.ProviderFailure):
                     freehand_result.final_message(
                         io.BytesIO(_jsonl([*_freehand_rows("done", private), trailing])),
@@ -359,7 +363,7 @@ class StreamShapeAndUnknownEventTests(unittest.TestCase):
 
 class FreehandExitStatusTests(unittest.TestCase):
     def test_empty_tool_reply_with_exit_zero_line_confirms_for_every_role(self):
-        """Freehand 0.1.6 appends [exit 0, 0.2s] even to empty replies; non-zero still fails."""
+        """Freehand 0.2.0 appends [exit 0, 0.2s] even to empty replies. Non-zero status still fails."""
         args = {"entry": "empty-dir"}
         digest = role_tools.call_digest("inspect_path", args)
         for role in ("worker", "scout", "reviewer", "sync"):
