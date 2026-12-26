@@ -2200,6 +2200,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.begin(middle.id)
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id], [nested.id]))
+        self.adapter.get.reset_mock()
+        self.assertEqual(self.dispatch("inspect", middle.id)["parallel"]["can_start"], [nested.id])
+        # Branch discovery and the nested readiness check share the same ancestor.
+        self.assertEqual(sum(call.args == (self.parent.id,) for call in self.adapter.get.call_args_list), 1)
         self.begin(nested.id)
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))

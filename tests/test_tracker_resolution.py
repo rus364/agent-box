@@ -75,6 +75,26 @@ class ResolutionTests(unittest.TestCase):
         projects.assert_called_once_with()
         project.assert_not_called()
 
+    def test_matching_number_and_id_share_one_detail_read_without_skipping_scope(self):
+        """A matching number still needs collision checks in every bound project."""
+        self.client.tasks[322]['index'] = 322
+        for flags in ((), ('--context',)):
+            with self.subTest(flags=flags):
+                self.client.reads.clear()
+                self.assertEqual(self.get('322', *flags)['id'], '322')
+                reads = [path.split('?')[0] for path in self.client.reads]
+                self.assertEqual(reads.count('/projects/1/tasks/by-index/322'), 1)
+                self.assertEqual(reads.count('/projects/2/tasks/by-index/322'), 1)
+                detail = '/tasks/322?format=markdown' + ('' if flags else '&expand=buckets&expand=subtasks')
+                self.assertEqual(self.client.reads.count(detail), 1)
+
+    def test_recursive_title_resolution_uses_one_project_list(self):
+        """Scope, the search filter and any ambiguity message must name the same tree."""
+        self.client.tasks[21]['title'] = 'Resolution'
+        with self.assertRaisesRegex(TrackerError, 'Ambiguous.*Root.*Child'):
+            self.resolve('Resolution')
+        self.assertEqual(self.client.reads.count('/projects'), 1)
+
     def test_journal_rechecks_the_canonical_vikunja_task_before_posting(self):
         """An edit to ID 21 should prompt a check and the journal must stay off visible #21."""
         previous = self.adapter.get("21")

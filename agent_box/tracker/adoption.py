@@ -122,7 +122,8 @@ def staging_context(path, root):
     if current_binding(root) != (Binding(**receipt["previous_binding"]) if receipt["previous_binding"] else None):
         raise TrackerError("Repository binding changed; inspect cutover before normalizing", "conflict")
     binding = replace(source, project=target)
-    return make_adapter(binding), binding, root
+    adapter.binding = binding
+    return adapter, binding, root
 
 
 def relate(root, path, adapter, task, kind, other, remove=False):
@@ -139,7 +140,7 @@ def relate(root, path, adapter, task, kind, other, remove=False):
     return adapter.relate(task.id, kind, other, remove)
 
 
-def freeze_tasks(root, path):
+def freeze_tasks(root, path, staging):
     """Save the source -> staging task mapping before the first move changes a visible number.
 
     Until then the copy is verified by pairing numbers inside each project pair;
@@ -149,6 +150,9 @@ def freeze_tasks(root, path):
     receipt, source, adapter = load(path, root)
     if "tasks" in receipt["clone"]:
         return
+    # Only reuse the tree checked under the move lock if the receipt still names it.
+    if staging.binding == replace(source, project=receipt["clone"]["projects"].get(source.project)):
+        adapter = staging
     copied = adapter.clone_project_tree(source.project, receipt["staging_title"], receipt["clone"], lambda _: None)
     # Saving the mapping ends clone resumption, so an unfinished copy must be
     # finished by clone first; afterwards only cutover's own report could say so.
@@ -171,7 +175,7 @@ def delete_project(root, path, adapter, project):
     """
     def checkpoint(staging):
         # Only after the adapter's checks: a refused delete leaves the receipt as it was.
-        freeze_tasks(root, path)
+        freeze_tasks(root, path, adapter)
         receipt, _, _ = load(path, root)
         ident = next((source for source, copy in receipt["clone"]["projects"].items() if copy == staging), None)
         if ident is None:
@@ -189,25 +193,31 @@ def working_language():
 
 
 def start(root, project, path=None, provider=None, apply=False):
+    from ..config import effective_config
     root = root.resolve()
+    lookup = None
     if path is None:
-        from ..config import effective_config
-        adapter = make_adapter(provider=provider or effective_config(project_root=root).tracker.provider)
-        path = receipts(root) / f"{adapter.project(project)['id']}.json"
+        config = effective_config(project_root=root)
+        lookup = make_adapter(provider=provider or config.tracker.provider)
+        path = receipts(root) / f"{lookup.project(project)['id']}.json"
     path = path.resolve() if not path.is_symlink() else path
     if path in {root / name for name in (BINDING_FILE, "AGENTS.md", "CLAUDE.md")} or root / ".git" in path.parents:
         raise TrackerError("Keep the adoption receipt outside repository control files")
     if path.exists() or path.is_symlink():
         receipt, source, adapter = load(path, root)
+        if (lookup and source.provider == (provider or config.tracker.provider)
+                and server_identity(source.server) == server_identity(lookup.server)):
+            adapter = lookup
+            adapter.binding = source
         if str(adapter.project(project)["id"]) != source.project or (provider and provider != source.provider):
             raise TrackerError("Receipt names another source project", "conflict")
         if adapter.project(source.project)["title"] != receipt["original_title"]:
             raise TrackerError("Source was renamed; inspect cutover instead of cloning again", "conflict")
     else:
-        from ..config import effective_config
-        config = effective_config(project_root=root)
+        if not lookup:
+            config = effective_config(project_root=root)
         provider = provider or config.tracker.provider
-        adapter = make_adapter(provider=provider)
+        adapter = lookup or make_adapter(provider=provider)
         if not {"clone_project_tree", "rename_project"} <= adapter.capabilities:
             raise TrackerError("Provider does not support staging adoption", "unsupported")
         original = adapter.project(project)
@@ -277,11 +287,11 @@ def check_cutover(root, path, apply=False):
            for p in adapter.projects()
            if str(p.get("parent") or "") == receipt["parent"]):
         raise TrackerError("Cutover names conflict with another sibling project", "conflict")
-    copied = adapter.clone_project_tree(source.project, receipt["staging_title"], receipt["clone"], lambda _: None)
+    copied, tasks = adapter.inspect_staging(source.project, receipt["staging_title"], receipt["clone"], target)
     errors = [*copied["errors"], *copied["incomplete"]]
     if copied["missing_projects"]:
         errors.append("Clone is missing source projects")
-    report = audit_project(make_adapter(binding), target, language=working_language())
+    report = audit_project(adapter, target, language=working_language(), tasks=tasks)
     if not report["clean"]:
         errors.append("Staging audit has structural errors; resolve them before cutover")
     from .cli import move_journal

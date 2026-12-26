@@ -6,6 +6,7 @@ import marshal
 import pickle
 import posixpath
 import re
+import threading
 from urllib.parse import unquote, urlsplit
 
 from . import agy
@@ -483,6 +484,7 @@ def agy_endpoint_base(url):
 #: several times from the same hundreds of models. The values are pickled, not objects, so that each
 #: caller gets its own and no edit reaches another configuration.
 _PARSED: dict[bytes, bytes] = {}
+_PARSE_LOCK = threading.Lock()
 
 
 def _input_key(data):
@@ -497,15 +499,18 @@ def parse_connections(data):
     if data is None:
         return {}
     key = _input_key(data)
-    parsed = _PARSED.get(key) if key is not None else None
-    if parsed is not None:
-        return pickle.loads(parsed)
-    result = _parse_connections(data)
-    # Layering hands a parsed configuration back in its written form, which parses to the same result.
-    for known in (key, _input_key({name: spec.to_dict() for name, spec in result.items()})):
-        if known is not None:
-            _PARSED[known] = pickle.dumps(result, pickle.HIGHEST_PROTOCOL)
-    return result
+    # Usage readers can reach the first parse concurrently. Publish both forms together.
+    with _PARSE_LOCK:
+        parsed = _PARSED.get(key)
+        if parsed is None:
+            result = _parse_connections(data)
+            parsed = pickle.dumps(result, pickle.HIGHEST_PROTOCOL)
+            written = _input_key({name: spec.to_dict() for name, spec in result.items()})
+            for known in (key, written):
+                if known is not None:
+                    _PARSED[known] = parsed
+            return result
+    return pickle.loads(parsed)
 
 
 def _parse_connections(data):

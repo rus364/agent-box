@@ -926,7 +926,10 @@ class ScopedImportTests(unittest.TestCase):
         import re
         class ScopedService(_MemoryVikunja):
             url = 'https://tracker.example'
+            project_reads = 0
             def paginate(self, path, _params=None):
+                if path == '/projects':
+                    self.project_reads += 1
                 rows = super().paginate(path, _params)
                 if path == '/tasks' and (_params or {}).get('filter'):
                     ids = {int(n) for n in re.findall(r'\d+', _params['filter'])}
@@ -941,6 +944,8 @@ class ScopedImportTests(unittest.TestCase):
             original = json.loads(json.dumps(service.tasks[0]))
             importer = vikunja.Importer(service, plan, Path(tmp), project='2')
             result = importer.apply()
+            # One tree for target resolution and planning, one fresh tree after the writes.
+            self.assertEqual(service.project_reads, 2)
             self.assertEqual(result['tasks_created'], 1)
             self.assertEqual(service.tasks[0], original)
             self.assertEqual(service.tasks[1]['project_id'], 2)

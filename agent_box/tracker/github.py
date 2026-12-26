@@ -66,17 +66,22 @@ class GitHubAdapter:
     capabilities = frozenset({"tasks", "projects", "comments", "checklists", "relations", "assignees", "boards"})
 
     def __init__(self, url, token, binding=None, client=None, repository=None):
-        if binding and binding.recursive:
-            raise TrackerError("GitHub projects have no subprojects; bind without recursive", "configuration")
-        self.client = client or api.GitHubClient(url, token)
         self.binding = binding
+        self.check_binding()
+        self.client = client or api.GitHubClient(url, token)
         self._repository = repository
         # Fields and options are read once per process, never persisted: an option
         # ID kept in the repository would outlive the option it names.
         self._projects = {}
+        self._label_ids = {}
         self._identity = None
         self._repo_info = None
         self.sleep = time.sleep
+
+    def check_binding(self):
+        # Setup can only restore the saved recursion setting after resolving the project.
+        if self.binding and self.binding.recursive:
+            raise TrackerError("GitHub projects have no subprojects; bind without recursive", "configuration")
 
     def repository(self):
         if self._repository is None:
@@ -111,7 +116,8 @@ class GitHubAdapter:
         key = self.project_key(reference)
         if key.casefold() not in self._projects:
             owner, number = key.split("/")
-            self._projects[key.casefold()] = api.project(self.client, owner, number)
+            project = api.project(self.client, owner, number)
+            self._projects[key.casefold()] = self._projects[project["id"].casefold()] = project
         return self._projects[key.casefold()]
 
     def projects(self):
@@ -125,11 +131,13 @@ class GitHubAdapter:
         return list(found.values())
 
     def subtree(self, project, recursive=False):
+        self.check_binding()
         if recursive:
             raise TrackerError("GitHub projects have no subprojects; drop --recursive")
         return [self.project(project)["id"]]
 
     def bound_project(self):
+        self.check_binding()
         if not self.binding:
             raise TrackerError("This operation needs a repository binding; run ab-setup")
         return self.project(self.binding.project)
@@ -273,6 +281,7 @@ class GitHubAdapter:
 
     def apply_board_plan(self, plan):
         project = self.project(plan["project"])
+        changed = False
         for field in plan["fields"]:
             if field.get("blocked") or field["exists"] and not (field["rename"] or field["add"] or field["reorder"]):
                 continue
@@ -294,8 +303,11 @@ class GitHubAdapter:
             else:
                 api.mutate(self.client, "CreateField", projectId=project["node"], dataType="SINGLE_SELECT",
                            name=field["field"], singleSelectOptions=options)
-        self._projects.pop(plan["project"].casefold(), None)
-        after = self.board_plan(plan["project"])
+            changed = True
+        after = plan
+        if changed:
+            self._projects = {key: value for key, value in self._projects.items() if value is not project}
+            after = self.board_plan(plan["project"])
         pending = [field["field"] for field in after["fields"]
                    if field.get("rename") or field.get("add") or field.get("reorder")]
         if pending:
@@ -323,6 +335,8 @@ class GitHubAdapter:
             raise InvalidTaskReference(task_id, "Use a canonical GitHub task ID: an issue number of this repository "
                                                 "or owner/name#number; run tracker resolve for user references")
         return match[1], int(match[2])
+
+    task_key = issue_ref
 
     def evidence_task(self, raw):
         return Task(self.task_id((raw["repository"], raw["number"])), "", raw["title"],
@@ -593,13 +607,18 @@ class GitHubAdapter:
         ``check`` sees the task and its card's Status: a closed issue reads as Done
         wherever its card sits, so a Done transition has to look at the card too.
         """
+        task, _ = self._confirm(task_id, lambda task, column, raw: check(task, column), message)
+        return task
+
+    def _confirm(self, task_id, check, message):
         bound = self.bound_project()
         for delay in CONFIRM_DELAYS:
             self.sleep(delay)
             raw = api.issue(self.client, *self.issue_ref(task_id))
             task = self.normalize(raw)
-            if check(task, self.column(raw, bound)):
-                return task
+            column = self.column(raw, bound)
+            if check(task, column, raw):
+                return task, column
         raise TrackerError(f"{message}; inspect task {task_id} in the tracker", "conflict")
 
     def choice(self, bound, name, option):
@@ -728,12 +747,16 @@ class GitHubAdapter:
             self.set_option(bound, item, target)
             if option:
                 self.set_option(bound, item, option)
-            if parent:
-                self.relate(task_id, "parent", parent)
             backlog = self.option_name(bound, "Backlog")
-            return self.confirm(task_id, lambda task, column: task.state == "Backlog" and column == backlog
-                                and task.priority == priority,
-                                "New task's Backlog column was not confirmed")
+
+            def initialized(task, column):
+                return task.state == "Backlog" and column == backlog and task.priority == priority
+
+            if parent:
+                task, column = self._relate(task_id, "parent", parent, False)
+                if initialized(task, column):
+                    return task
+            return self.confirm(task_id, initialized, "New task's Backlog column was not confirmed")
 
     def option_name(self, bound, state):
         resolved = self.board(bound["id"])
@@ -752,18 +775,20 @@ class GitHubAdapter:
         return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text), **hints}
 
     def related_to(self, task_id, kind, other):
-        task = self.get(task_id)
+        raw = api.issue(self.client, *self.issue_ref(task_id))
+        return self._related(self.normalize(raw), kind, other, raw)
+
+    def _related(self, task, kind, other, raw, target=None):
         if kind == "parent":
             return task.parent == other
         if kind == "child":
             return other in task.children
         if kind == "blocks":
-            return task_id in self.get(other).blockers
+            return task.id in (target or self.get(other)).blockers
         if kind == "blocked-by":
             return other in task.blockers
         if kind == "related":
             return other in task.related
-        raw = api.issue(self.client, *self.issue_ref(task_id))
         return bool(raw["duplicate_of"]) and self.task_id(raw["duplicate_of"]) == other
 
     def relate(self, task_id, kind, other, remove=False):
@@ -773,6 +798,10 @@ class GitHubAdapter:
         as Done, and only an open issue can be marked. Removing the mark leaves
         the issue closed, as GitHub does; reopening is a state change.
         """
+        task, _ = self._relate(task_id, kind, other, remove)
+        return task
+
+    def _relate(self, task_id, kind, other, remove):
         task_id = self.task_id(self.issue_ref(task_id))
         other = self.task_id(self.issue_ref(other))
         if kind not in RELATIONS or task_id == other:
@@ -783,15 +812,18 @@ class GitHubAdapter:
         # write, and a rerun after a broken board finishes moving the card.
         done = self.option_name(bound, "Done") if kind == "duplicate" and not remove else None
         done_choice = self.choice(bound, "Status", done) if done else None
-        if self.related_to(task_id, kind, other) == (not remove):
+        task, target_task = self.normalize(raw, bound), self.normalize(other_raw, bound)
+        if self._related(task, kind, other, raw, target_task) == (not remove):
             if done and self.column(raw, bound) != done:
                 self.set_option(bound, item, done_choice)
-                return self.confirm(task_id, lambda _, column: column == done, "Duplicate's Done column was not confirmed")
-            return self.get(task_id)
+                return self._confirm(task_id, lambda task, column, raw: column == done,
+                                     "Duplicate's Done column was not confirmed")
+            return task, self.column(raw, bound)
         if not remove and kind in ("parent", "child", "blocks", "blocked-by"):
             origin, target = (other, task_id) if kind in ("child", "blocks") else (task_id, other)
+            endpoints = {task_id: task, other: target_task}
             if kind in ("parent", "child"):
-                existing = self.get(origin)
+                existing = endpoints[origin]
                 if existing.parent and existing.parent != target:
                     raise TrackerError("Task already has a different parent", "conflict")
             pending, seen = [target], set()
@@ -802,7 +834,7 @@ class GitHubAdapter:
                 if node in seen:
                     continue
                 seen.add(node)
-                found = self.get(node)
+                found = endpoints.get(node) or self.get(node)
                 pending.extend(([found.parent] if found.parent else []) if kind in ("parent", "child") else found.blockers)
         if kind == "duplicate" and not remove and raw["state"] == "CLOSED":
             raise TrackerError("GitHub marks only an open issue as a duplicate; reopen it first", "conflict")
@@ -821,20 +853,29 @@ class GitHubAdapter:
         else:
             api.mutate(self.client, "CloseIssue", issueId=mine, stateReason="DUPLICATE", duplicateIssueId=theirs)
             self.set_option(bound, item, done_choice)
-        self.confirm(task_id, lambda _, column: self.related_to(task_id, kind, other) == (not remove)
-                     and (not done or column == done), "Relation change was not confirmed")
-        return self.get(task_id)
+        return self._confirm(task_id, lambda task, column, raw: self._related(task, kind, other, raw) == (not remove)
+                             and (not done or column == done), "Relation change was not confirmed")
 
     def label(self, name, create=True):
+        if name in self._label_ids:
+            return self._label_ids[name]
         found = api.repository(self.client, self.repository(), name)
-        if found["label"] or not create:
-            return (found["label"] or {}).get("id")
-        return api.mutate(self.client, "CreateLabel", repositoryId=found["id"], name=name,
-                          color="ededed")["createLabel"]["label"]["id"]
+        ident = (found["label"] or {}).get("id")
+        if not found["label"] and create:
+            ident = api.mutate(self.client, "CreateLabel", repositoryId=found["id"], name=name,
+                               color="ededed")["createLabel"]["label"]["id"]
+        if ident:
+            self._label_ids[name] = ident
+        return ident
 
     def set_labels(self, task_id, add, remove):
         """Attach and detach this repository's labels by name; other labels stay."""
+        def matches(labels):
+            return (not add or add in labels) and not any(map(remove, labels))
+
         raw, _, _ = self.writable(task_id)
+        if matches(raw["labels"]):
+            return self.normalize(raw)
         detach = [ident for name in raw["labels"] if remove(name) and (ident := self.label(name, False))]
         if add and add not in raw["labels"]:
             api.mutate(self.client, "AddLabels", labelableId=raw["id"], labelIds=[self.label(add)])
@@ -842,8 +883,7 @@ class GitHubAdapter:
                 self.confirm(task_id, lambda task, _: add in task.labels, "Label attachment was not confirmed")
         if detach:
             api.mutate(self.client, "RemoveLabels", labelableId=raw["id"], labelIds=detach)
-        return self.confirm(task_id, lambda task, _: (not add or add in task.labels)
-                            and not any(map(remove, task.labels)), "Label change was not confirmed")
+        return self.confirm(task_id, lambda task, _: matches(task.labels), "Label change was not confirmed")
 
     def set_tier(self, task_id, tier):
         if tier not in (1, 2, 3):

@@ -24,8 +24,15 @@ class VikunjaAdapter:
         # Views and buckets are read once per process, never persisted: a cached
         # ID in the repository would outlive the column it names.
         self._boards = {}
-        self._scope = None
+        self.invalidate_projects()
         self._identity = None
+        self._marker_id = None
+
+    def invalidate_projects(self):
+        # The project list drives both task filters and write scope. Discard both after tree edits.
+        self._projects = None
+        self._project_details = {}
+        self._scope = None
 
     def projects_in_scope(self):
         """A recursive binding governs the root project and every project under it.
@@ -66,7 +73,7 @@ class VikunjaAdapter:
         self.require_project(raw["project_id"])
         return raw
 
-    def lifecycle(self, project, view=None):
+    def lifecycle(self, project, view=None, *, views=None, buckets=None):
         """The project's own board, its columns, and what they mean.
 
         Vikunja already knows which bucket means done, so that one is taken from
@@ -84,12 +91,13 @@ class VikunjaAdapter:
         key = (project, str(view or ""))
         if key not in self._boards:
             try:
-                selected = api.resolve_kanban_view(self.client, project, view)
+                selected = api.resolve_kanban_view(self.client, project, view, views=views)
             except (api.NotFound, api.AmbiguousMatch) as exc:
                 self._boards[key] = {"view": None, "buckets": [], "states": {},
                                      "missing": list(STATES), "problems": [str(exc)]}
                 return self._boards[key]
-            buckets = api.view_buckets(self.client, project, selected["id"])
+            if buckets is None:
+                buckets = api.view_buckets(self.client, project, selected["id"])
             titles = {}
             for bucket in buckets:
                 titles.setdefault(str(bucket.get("title") or "").casefold(), []).append(str(bucket["id"]))
@@ -170,22 +178,29 @@ class VikunjaAdapter:
         return self._identity
 
     def projects(self):
-        return [{**p, "parent": str(p.get("parent_project_id") or "")}
-                for p in api.projects_from_client(self.client)]
+        if self._projects is None:
+            self._projects = [{**p, "parent": str(p.get("parent_project_id") or "")}
+                              for p in api.projects_from_client(self.client)]
+        return self._projects
 
     def project(self, reference):
         if str(reference).isdigit():
-            project = self.client.get(f"/projects/{int(reference)}")
-            return {**project, "parent": str(project.get("parent_project_id") or "")}
+            ident = int(reference)
+            if ident not in self._project_details:
+                project = self.client.get(f"/projects/{ident}")
+                self._project_details[ident] = {**project, "parent": str(project.get("parent_project_id") or "")}
+            return self._project_details[ident]
         return api.ProjectIndex(self.projects()).resolve(str(reference))
 
     def rename_project(self, project_id, title):
         if not title.strip() or len(title) > 250:
             raise TrackerError("Project title must contain 1-250 characters")
+        self.invalidate_projects()
         current = self.project(project_id)
         if current["title"] != title:
+            self.invalidate_projects()
             self.client.patch(f"/projects/{int(project_id)}", {"title": title})
-        current = self.project(project_id)
+            current = self.project(project_id)
         if current["title"] != title:
             raise TrackerError(f"Project {project_id} rename was not confirmed", "conflict")
         return current
@@ -219,6 +234,7 @@ class VikunjaAdapter:
 
         check_empty()
         archived = bool(target.get("is_archived"))
+        self.invalidate_projects()
         if not archived:
             self.client.patch(f"/projects/{ident}", {"title": target["title"], "is_archived": True})
         try:
@@ -226,9 +242,11 @@ class VikunjaAdapter:
             checkpoint(ident)
         except BaseException:
             if not archived:
+                self.invalidate_projects()
                 self.client.patch(f"/projects/{ident}", {"title": target["title"], "is_archived": False})
             raise
         try:
+            self.invalidate_projects()
             self.client.delete(f"/projects/{ident}")
         except TrackerError as exc:
             # Unarchiving here would reopen the window, and a delete whose answer
@@ -245,9 +263,21 @@ class VikunjaAdapter:
         from .vikunja_clone import clone
         return clone(self, source, title, progress, checkpoint, apply)
 
-    def preserve_external_relations(self, relations, apply=False):
+    def inspect_staging(self, source, title, progress, target):
+        """Use verified copies for the first audit only when they cover the whole staging tree."""
+        from .vikunja_clone import clone
+        staged = {}
+        copied = clone(self, source, title, progress, lambda _: None, staged=staged)
+        projects = self.projects()
+        root = api.ProjectIndex(projects).resolve(target)
+        if api.descendants(projects, root["id"]) != staged.keys():
+            return copied, self.search(target, recursive=True)
+        rows = sorted((row for group in staged.values() for row in group), key=lambda row: int(row["id"]))
+        return copied, [self.normalize(row) for row in rows]
+
+    def preserve_external_relations(self, relations, apply=False, *, targets=None):
         from .vikunja_relations import preserve
-        return preserve(self, relations, apply)
+        return preserve(self, relations, apply, targets=targets)
 
     def evidence_task(self, raw):
         return Task(str(raw["id"]), str(raw["project_id"]), raw["title"], description=raw.get("description") or "",
@@ -293,12 +323,15 @@ class VikunjaAdapter:
         title = next((item.get("title") for item in resolved["buckets"] if str(item["id"]) == str(bucket["id"])), "")
         return "Unknown", f"column {title or bucket['id']!r} maps to no lifecycle state"
 
-    def get(self, task_id):
+    def task_key(self, task_id):
         try:
-            task_id = str(int(task_id))
+            return str(int(task_id))
         except ValueError:
             raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
                                                 "run tracker resolve for user references") from None
+
+    def get(self, task_id):
+        task_id = self.task_key(task_id)
         return self.normalize(self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks"))
 
     def context_neighbor(self, task_id):
@@ -339,7 +372,7 @@ class VikunjaAdapter:
         return match[1]
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
-                preserve_collisions=False, _scope=None):
+                preserve_collisions=False, _scope=None, _by_id=None):
         """User references resolve once; internal reads keep their canonical IDs.
 
         With ``canonical`` (``tracker get``) a bare number may also be a canonical
@@ -364,7 +397,7 @@ class VikunjaAdapter:
 
             try:
                 scope = set(self.subtree(project, recursive))
-                by_number = self.resolve(text, project, recursive, evidence=evidence, _scope=scope)
+                by_number = self.resolve(text, project, recursive, evidence=evidence, _scope=scope, _by_id=by_id)
             except AmbiguousReference as exc:
                 if collides(exc.ids):
                     raise AmbiguousReference(f"{exc}. Canonical ID {text} also exists", *exc.ids, by_id.id) from exc
@@ -404,7 +437,7 @@ class VikunjaAdapter:
                 tasks.append(self.evidence_task(raw) if evidence else self.normalize(raw))
         elif evidence:
             tasks = [self.evidence_task(raw) for raw in api.collect_tasks(
-                self.client, query=text, project=project, recursive=recursive, buckets=False)]
+                self.client, query=text, project=project, recursive=recursive, buckets=False, projects=self._projects)]
         else:
             tasks = self.search(project, query=text, recursive=recursive)
         matches = [task for task in tasks if task.project in scope and (
@@ -418,11 +451,14 @@ class VikunjaAdapter:
                 f"#{task.number} {task.title} (ID {task.id}, {task.url})" for task in matches)
             raise AmbiguousReference(f"Ambiguous task reference: {choices}. Use --project or a task URL",
                                      *(task.id for task in matches))
+        if _by_id is not None and _by_id.id == matches[0].id:
+            return _by_id
         return read(matches[0].id)
 
     def search(self, project, query="", recursive=False, *, open_only=False):
         tasks = [self.normalize(raw) for raw in api.collect_tasks(
             self.client, query=query, project=project, recursive=recursive,
+            projects=self.projects() if project and (recursive or not str(project).isdigit()) else None,
             filter_expr="done = false" if open_only else None)]
         return [task for task in tasks if not open_only or task.state != "Done"]
 
@@ -488,8 +524,9 @@ class VikunjaAdapter:
         self.board(target)
         found, queue = {}, [task.id for task in tasks]
         while queue:
-            task = self.get(queue.pop())
-            if task.id not in found:
+            ident = queue.pop()
+            if ident not in found:
+                task = self.get(ident)
                 found[task.id] = task
                 queue.extend(task.children)
         orphans = [task.id for task in found.values() if task.parent and task.parent not in found]
@@ -567,7 +604,10 @@ class VikunjaAdapter:
             after = restore(after, task.state, before[task.id])
             return {**after.to_dict(full=False), "previous_number": task.number}
 
-        return write_batch({task.id: task for task in order if task.project != target or task.id in pending}, move_one)
+        try:
+            return write_batch({task.id: task for task in order if task.project != target or task.id in pending}, move_one)
+        finally:
+            self.invalidate_projects()
 
     def _move_fingerprint(self, task):
         """What a move must leave untouched; the visible number and column may change.
@@ -636,12 +676,11 @@ class VikunjaAdapter:
             return self.get(task_id)
         if not remove and kind in ("parent", "child", "blocks", "blocked-by"):
             origin, target = (str(other), str(task_id)) if kind in ("child", "blocks") else (str(task_id), str(other))
-            if kind in ("parent", "child"):
+            parent_link = kind in ("parent", "child")
+            if parent_link:
                 existing = self.get(origin)
                 if existing.parent and existing.parent != target:
                     raise TrackerError("Task already has a different parent", "conflict")
-                if existing.project != self.get(target).project:
-                    raise TrackerError("Parent and child must belong to the same project")
             pending, seen = [target], set()
             while pending:
                 node = pending.pop()
@@ -651,7 +690,9 @@ class VikunjaAdapter:
                     continue
                 seen.add(node)
                 task = self.get(node)
-                pending.extend(([task.parent] if task.parent else []) if kind in ("parent", "child") else task.blockers)
+                if parent_link and node == target and existing.project != task.project:
+                    raise TrackerError("Parent and child must belong to the same project")
+                pending.extend(([task.parent] if task.parent else []) if parent_link else task.blockers)
         if remove:
             self.client.delete(f"/tasks/{int(task_id)}/relations/{relation}/{int(other)}")
         else:
@@ -690,12 +731,14 @@ class VikunjaAdapter:
         raw = self.writable(task_id)
         attached = [label for label in raw.get("labels") or [] if label["title"] == NORMALIZED_LABEL]
         if normalized and not attached:
-            labels = self.client.paginate("/labels", {"q": NORMALIZED_LABEL})
-            matches = [label for label in labels if label["title"] == NORMALIZED_LABEL]
-            if len(matches) > 1:
-                raise TrackerError(f"Ambiguous label: {NORMALIZED_LABEL}", "conflict")
-            label = matches[0] if matches else self.client.post("/labels", {"title": NORMALIZED_LABEL})
-            api.attach_label(self.client, task_id, label["id"])
+            if self._marker_id is None:
+                labels = self.client.paginate("/labels", {"q": NORMALIZED_LABEL})
+                matches = [label for label in labels if label["title"] == NORMALIZED_LABEL]
+                if len(matches) > 1:
+                    raise TrackerError(f"Ambiguous label: {NORMALIZED_LABEL}", "conflict")
+                label = matches[0] if matches else self.client.post("/labels", {"title": NORMALIZED_LABEL})
+                self._marker_id = label["id"]
+            api.attach_label(self.client, task_id, self._marker_id)
         elif not normalized:
             for label in attached:
                 self.client.delete(f"/tasks/{int(task_id)}/labels/{label['id']}")

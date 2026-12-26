@@ -317,7 +317,7 @@ def _landing_tasks(root, adapter, task_id, info, *, states=("In review",)):
     task = adapter.get(task_id)
     tasks = tree(adapter, task)
     reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]), states=states)
-    reasons += blocking_reasons(task, adapter.get)
+    reasons += blocking_reasons(task, adapter.get, known=tasks)
     if task.parent or gw.current_branch(root) != info["branch"]:
         raise AgentBoxError("Current parent branch identity differs from the landing request")
     return task, tasks, reasons

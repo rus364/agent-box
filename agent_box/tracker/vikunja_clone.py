@@ -18,7 +18,7 @@ def indexed(tasks):
     return result
 
 
-def inspect(adapter, source, title, progress):
+def inspect(adapter, source, title, progress, *, staged=None):
     root = adapter.project(source)
     if not title.strip() or len(title) > 250:
         raise TrackerError("Staging title must contain 1-250 characters")
@@ -26,8 +26,9 @@ def inspect(adapter, source, title, progress):
         raise TrackerError("Adoption requires an unarchived, real project")
     if root.get("max_permission", 0) < 1:
         raise TrackerError("Cutover needs write access to the source root", "authentication")
-    scope = set(adapter.subtree(source, True))
-    projects = {str(p["id"]): p for p in adapter.projects() if str(p["id"]) in scope}
+    all_projects = adapter.projects()
+    scope = api.descendants(all_projects, root["id"])
+    projects = {str(p["id"]): p for p in all_projects if int(p["id"]) in scope}
     copies = progress.get("projects", {})
     if set(copies) - projects.keys() or len(set(copies.values())) != len(copies):
         raise TrackerError("Clone project mapping no longer matches the source tree", "conflict")
@@ -37,7 +38,7 @@ def inspect(adapter, source, title, progress):
     # pair up, so the mapping saved before the first move replaces the pairing.
     frozen = progress.get("tasks")
     removed = set(progress.get("removed", []))
-    existing = {str(p["id"]) for p in adapter.projects()} if removed else set()
+    existing = {str(p["id"]) for p in all_projects} if removed else set()
     tasks, task_map, errors, staging = {}, {}, [], set()
     for ident, project in projects.items():
         if ident not in copies and len(project["title"] + " - duplicate") > 250:
@@ -61,6 +62,8 @@ def inspect(adapter, source, title, progress):
         if expected_parent is None or str(target.get("parent_project_id") or 0) != str(expected_parent):
             errors.append(f"Copy {target['id']} has a different parent; inspect it before continuing")
         copied = api.collect_tasks(adapter.client, project=str(target["id"]))
+        if staged is not None:
+            staged[int(target["id"])] = copied
         if frozen is not None:
             staging.update(str(row["id"]) for row in copied)
             continue
@@ -99,13 +102,16 @@ def inspect(adapter, source, title, progress):
             "missing_projects": sorted(projects.keys() - copies.keys())}
 
 
-def clone(adapter, source, title, progress, checkpoint, apply=False):
+def clone(adapter, source, title, progress, checkpoint, apply=False, *, staged=None):
     if apply and (progress.get("relation_removals") or "tasks" in progress or progress.get("removed")):
         raise TrackerError("Resume normalization or cutover after relation edits, moves or project removals; "
                            "do not rerun clone",
                            "conflict")
+    if apply:
+        # A saved preview cannot authorize a duplicate after the source tree changed.
+        adapter.invalidate_projects()
     source = str(adapter.project(source)["id"])
-    report = inspect(adapter, source, title, progress)
+    report = inspect(adapter, source, title, progress, staged=staged)
     copies = progress.setdefault("projects", {})
     pending = progress.get("pending")
     if pending:
@@ -126,6 +132,7 @@ def clone(adapter, source, title, progress, checkpoint, apply=False):
                 parent = parent if ident == source else int(copies[str(parent)])
                 progress["pending"] = ident
                 checkpoint(progress)
+                adapter.invalidate_projects()
                 created = adapter.client.post(f"/projects/{ident}/duplicate",
                                               {"parent_project_id": parent, "duplicate_shares": True})
                 copies[ident] = str(created["duplicated_project"]["id"])
@@ -148,7 +155,7 @@ def clone(adapter, source, title, progress, checkpoint, apply=False):
             # At this point those grants exist; only missing assignments are added.
             for user in sorted(users - present):
                 adapter.client.post(f"/tasks/{target}/assignees", {"user_id": int(user)})
-            reread = adapter.client.get(f"/tasks/{target}")
+            reread = adapter.client.get(f"/tasks/{target}") if users - present else current
             if {str(u["id"]) for u in reread.get("assignees") or []} != users:
                 raise TrackerError(f"Clone did not preserve assignees for task {ident}", "conflict")
         for base, kind, other in sorted(report["edges"]):
@@ -163,7 +170,7 @@ def clone(adapter, source, title, progress, checkpoint, apply=False):
                 current = adapter.client.get(f"/tasks/{target}")
                 if related not in {str(t["id"]) for t in (current.get("related_tasks") or {}).get(kind, [])}:
                     raise TrackerError(f"Clone relation {base} {kind} {other} was not confirmed", "conflict")
-    incomplete = copy_problems(adapter.client, report, progress.get("relation_removals", []))
+    incomplete, targets = copy_problems(adapter.client, report, progress.get("relation_removals", []))
     if apply and incomplete:
         raise TrackerError("; ".join(incomplete), "conflict")
     return {"project": copies.get(source), "projects": dict(copies), "tasks": report["task_map"],
@@ -172,7 +179,8 @@ def clone(adapter, source, title, progress, checkpoint, apply=False):
             "relation_removals": progress.get("relation_removals", []),
             "removed": progress.get("removed", []),
             "external_relations": adapter.preserve_external_relations(report["external_relations"],
-                                                                      apply and not report["errors"]),
+                                                                      apply and not report["errors"],
+                                                                      targets=targets),
             "dry_run": not apply,
             "notes": ["Native shares are copied immediately; link share URLs change. Labels remain shared.",
                       "Webhooks and complete history/subscriptions are not migrated. Inspect filters and embedded links.",
@@ -209,4 +217,4 @@ silently lose other source relations, files or assignments.
             if ((mapping[base], kind, mapping[other]) not in removed
                     and mapping[other] not in {str(t["id"]) for t in existing}):
                 problems.append(f"Clone is missing source relation {base} {kind} {other}")
-    return problems
+    return problems, targets

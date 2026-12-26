@@ -205,6 +205,8 @@ class FieldWriteTests(unittest.TestCase):
         task = tracker.create("octo/2", "Child", "body", parent="1", priority=2)
         self.assertEqual((task.id, task.project, task.state, task.priority, task.parent),
                          ("2", "octo/2", "Backlog", 2, "1"))
+        # The link confirmation already includes the column and priority.
+        self.assertEqual(sum(op == "Issue" and args["number"] == 2 for op, args in client.operations), 2)
         self.assertEqual(tracker.get("1").children, ["2"])
 
     def test_create_finishes_when_the_project_auto_adds_the_issue_first(self):
@@ -278,6 +280,8 @@ class FieldWriteTests(unittest.TestCase):
         self.assertEqual(sorted(tracker.set_tier("1", 3).labels), ["ab:tier:3", "bug"])
         self.assertIn("ab:normalized", tracker.set_normalized("1").labels)
         self.assertEqual(sorted(tracker.set_normalized("1", False).labels), ["ab:tier:3", "bug"])
+        self.assertEqual(sum(op == "Repository" and args["label"] == "ab:normalized"
+                             for op, args in client.operations), 1)
 
 
 class RelationWriteTests(unittest.TestCase):
@@ -320,7 +324,11 @@ class RelationWriteTests(unittest.TestCase):
                  ("related", lambda: "1" in self.tracker.get("2").related)]
         for kind, present in cases:
             with self.subTest(kind=kind):
+                self.client.operations.clear()
                 self.tracker.relate("1", kind, "2")
+                # Preflight sees both issues. Only an outgoing block needs the other side again.
+                reads = [args["number"] for name, args in self.client.operations if name == "Issue"]
+                self.assertEqual(reads, [1, 2, 1, 2] if kind == "blocks" else [1, 2, 1])
                 self.assertTrue(present())
                 self.tracker.relate("1", kind, "2", remove=True)
                 self.assertFalse(present())

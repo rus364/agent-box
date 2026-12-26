@@ -56,6 +56,7 @@ class StagingTests(unittest.TestCase):
                 return cli.dispatch(cli.parser().parse_args(['adopt', 'boards', '--receipt', str(self.receipt), *flags]))
 
         observed = boards()
+        self.assertEqual(self.client.reads.count('/projects'), 1)
         self.assertEqual({row['project'] for row in observed}, set(cloned['projects'].values()))
         plan = boards('--project', target, '--mapping', str(mapping_path))
         plan_path.write_text(json.dumps(plan))
@@ -158,6 +159,15 @@ class StagingTests(unittest.TestCase):
         self.clone()
         self.assertEqual(self.client.duplicates, 2)
         self.assertTrue(adoption.cutover(self.root, self.receipt)['ok'])
+
+    def test_cutover_audits_tasks_even_in_unmapped_staging_projects(self):
+        """Copy checks cannot stand in for an audit of a larger tree."""
+        copied = self.clone()
+        outside = next(p for p in self.client.projects if p['id'] == 9)
+        outside['parent_project_id'] = int(copied['project'])
+        preview = adoption.cutover(self.root, self.receipt)
+        self.assertFalse(preview['ok'])
+        self.assertIn('7', {task['id'] for task in preview['audit']['tasks']})
 
     def staging_relation(self, base, kind, other, remove=False):
         context = adoption.staging_context(self.receipt, self.root)
@@ -567,11 +577,17 @@ class StagingTests(unittest.TestCase):
         state = self.workflow_state()
         from agent_box.workflow_state import repository_key
         expected = state / 'adoptions' / repository_key(self.root) / '1.json'
+        with patch.object(self.client, 'get', wraps=self.client.get) as get:
+            adoption.start(self.root, '1')
+        self.assertEqual([call.args[0] for call in get.call_args_list].count('/projects/1'), 1)
+        self.assertEqual(self.client.reads.count('/projects'), 1)
         report = cli.dispatch(cli.parser().parse_args(['adopt', 'clone', '--project', '1', '--apply']))
         self.assertEqual(report['receipt'], str(expected))
         self.assertTrue(expected.is_file())
         self.assertEqual(adoption.start(self.root, '1')['receipt'], str(expected))
+        self.client.reads.clear()
         self.assertTrue(cli.dispatch(cli.parser().parse_args(['adopt', 'cutover']))['ok'])
+        self.assertEqual(self.client.reads.count('/projects'), 1)
 
     def test_several_receipts_need_an_explicit_choice(self):
         """Guessing between two operations could cut over the wrong staging tree."""
@@ -731,7 +747,11 @@ class StagingTests(unittest.TestCase):
         self.assertEqual((clone['removed'], clone['projects']['2']), (['2'], child_copy))
         with self.assertRaisesRegex(TrackerError, 'do not rerun clone'):
             self.clone()
-        preview = adoption.cutover(self.root, self.receipt)
+        with patch.object(self.client, 'paginate', wraps=self.client.paginate) as pages:
+            preview = adoption.cutover(self.root, self.receipt)
+        # The copy check already read the only remaining staging project in full.
+        queries = [call.args[1]['filter'] for call in pages.call_args_list if call.args[0] == '/tasks']
+        self.assertEqual(queries.count(f'project_id in {root_copy}'), 1)
         self.assertEqual((preview['errors'], preview['clone']['incomplete'], preview['clone']['removed']),
                          ([], [], ['2']))
         self.assertTrue(adoption.cutover(self.root, self.receipt, True)['complete'])

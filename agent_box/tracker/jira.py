@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from functools import cache
 from urllib.parse import quote, urlsplit
 
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
@@ -39,7 +40,8 @@ class JiraAdapter:
             raise TrackerError("Name a Jira project by its key or numeric project ID")
         if text not in self._projects:
             raw = self.client.request("GET", "/project/" + quote(text, safe=""))
-            self._projects[text] = {**raw, "id": raw["key"], "title": raw["name"], "parent": ""}
+            project = {**raw, "id": raw["key"], "title": raw["name"], "parent": ""}
+            self._projects[text] = self._projects[project["id"]] = project
         return self._projects[text]
 
     def projects(self):
@@ -141,6 +143,7 @@ class JiraAdapter:
         task.priority = PRIORITIES.get((fields.get("priority") or {}).get("name", "").casefold(), 0)
         # Jira comments may change independently of the issue timestamp.
         journal = self.comments(task.id)
+        task.revision_comments = journal
         task.revision = hashlib.sha256(json.dumps([fields.get("updated"), journal], sort_keys=True).encode()).hexdigest()
         return task
 
@@ -252,16 +255,19 @@ class JiraAdapter:
                 query.casefold() in (task.title + "\n" + task.description).casefold()]
 
     def writable(self, task_id):
-        task = self.get(task_id)
+        return self._writable(task_id)[0]
+
+    def _writable(self, task_id, expected=None):
+        raw = self.raw(task_id)
+        task = self.normalize(raw)
         if not self.binding or task.project not in self.subtree(self.binding.project, self.binding.recursive):
             raise TrackerError("Writing Jira tasks requires a task inside the repository binding", "conflict")
-        return task
+        if expected is not None and task != expected:
+            raise TrackerError("Task changed; reread before updating", "conflict")
+        return task, raw
 
     def fresh(self, task):
-        current = self.writable(task.id)
-        if current != task:
-            raise TrackerError("Task changed; reread before updating", "conflict")
-        return current
+        return self._writable(task.id, task)[0]
 
     def priority(self, value):
         if value == 0:
@@ -298,17 +304,27 @@ class JiraAdapter:
             raise TrackerError("Jira field update was not confirmed; reread before continuing", "conflict")
         return result
 
+    def transition_check(self, task):
+        # Trying Ready after In progress failed is still the same preflight.
+        @cache
+        def rows():
+            return self.client.request("GET", f"/issue/{task.id}/transitions")["transitions"]
+
+        def check(state):
+            if state not in STATES:
+                raise TrackerError("Unknown lifecycle state")
+            board = self.board(task.project)
+            if task.state == state:
+                return None
+            matches = [r for r in rows() if str(r["to"]["id"]) == board["states"][state]]
+            if len(matches) != 1:
+                raise TrackerError(f"Expected one available Jira transition to {state}; found {len(matches)}", "configuration")
+            return matches[0]["id"]
+
+        return check
+
     def check_transition(self, task, state):
-        if state not in STATES:
-            raise TrackerError("Unknown lifecycle state")
-        board = self.board(task.project)
-        if task.state == state:
-            return None
-        rows = self.client.request("GET", f"/issue/{task.id}/transitions")["transitions"]
-        matches = [r for r in rows if str(r["to"]["id"]) == board["states"][state]]
-        if len(matches) != 1:
-            raise TrackerError(f"Expected one available Jira transition to {state}; found {len(matches)}", "configuration")
-        return matches[0]["id"]
+        return self.transition_check(task)(state)
 
     def set_state(self, task, state, unimplemented=False):
         self.fresh(task)
@@ -390,6 +406,7 @@ class JiraAdapter:
         task, target = self.writable(task_id), self.writable(other)
         if kind in {"blocks", "blocked-by"} and not remove:
             origin, dependency = (other, task_id) if kind == "blocks" else (task_id, other)
+            endpoints = {task_id: task, other: target}
             pending, seen = [dependency], set()
             while pending:
                 node = pending.pop()
@@ -397,31 +414,32 @@ class JiraAdapter:
                     raise TrackerError("Relation would introduce a dependency cycle", "conflict")
                 if node not in seen:
                     seen.add(node)
-                    pending.extend(self.get(node).blockers)
+                    pending.extend((endpoints.get(node) or self.get(node)).blockers)
         types = self.client.request("GET", "/issueLinkType")["issueLinkTypes"]
         matches = [row for row in types if row.get("outward", "").casefold() == outward]
         if len(matches) != 1:
             raise TrackerError(f"Configure one Jira link type with outward description {outward!r}", "configuration")
         link_type = matches[0]
         source, destination = (other, task_id) if kind == "blocked-by" else (task_id, other)
-        raw = self.raw(source)
-        existing = [link for link in raw["fields"].get("issuelinks") or []
+
+        def matching(raw):
+            return [link for link in raw["fields"].get("issuelinks") or []
                     if str(link["type"]["id"]) == str(link_type["id"]) and
                     ((link.get("outwardIssue") or {}).get("key") == destination or
                      kind == "related" and (link.get("inwardIssue") or {}).get("key") == destination)]
-        self.fresh(task)
-        self.fresh(target)
+
+        current, first = self._writable(task.id, task)
+        _, second = self._writable(target.id, target)
+        existing = matching(first if source == task_id else second)
+        if bool(existing) == (not remove):
+            return current
         if remove:
             for link in existing:
                 self.client.request("DELETE", f"/issueLink/{quote(str(link['id']), safe='')}")
-        elif not existing:
+        else:
             self.client.request("POST", "/issueLink", {"type": {"id": link_type["id"]},
                                 "inwardIssue": {"key": source}, "outwardIssue": {"key": destination}})
-        links = self.raw(source)["fields"].get("issuelinks") or []
-        present = any(str(link["type"]["id"]) == str(link_type["id"]) and
-                      ((link.get("outwardIssue") or {}).get("key") == destination or
-                       kind == "related" and (link.get("inwardIssue") or {}).get("key") == destination)
-                      for link in links)
-        if present != (not remove):
+        confirmed = self.raw(source)
+        if bool(matching(confirmed)) != (not remove):
             raise TrackerError("Jira relation change was not confirmed", "conflict")
-        return self.get(task_id)
+        return self.normalize(confirmed) if source == task_id else self.get(task_id)

@@ -55,7 +55,7 @@ from .review_navigation import (
 from .routing import SCOPED_PROVIDERS, applicable_windows, eligible_weights, reserve_excluded, select
 from .sessions import SESSION_MARKERS
 from .tracker.core import (START_STATES, TrackerError, check_claim, claim, checkboxes, root_task, start_path,
-                           completion_reasons, blocking_reasons, ready_tasks)
+                           completion_reasons, blocking_reasons, ready_tasks, task_lookup)
 from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, compact_time, finite, usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
@@ -339,7 +339,7 @@ def parallel_advice(config):
         "Continue another task while one waits for validation, review or a worker")}
 
 
-def parallel_work(root, binding, config, adapter, root_id, tasks=None):
+def parallel_work(root, binding, config, adapter, root_id, tasks=None, *, get=None):
     """Subtasks below ``root_id`` in progress and ready to start, as advice for the coordinator.
 
     Callers have already done their own work, so a tracker failure is reported
@@ -348,16 +348,14 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
     """
     limit = config.workflow.parallel_tasks
     try:
-        get = cache(adapter.get)
-        known = {task.id: task for task in (tasks if tasks is not None else tree(adapter, get(root_id)))}
-
-        def lookup(ident):
-            return known[ident] if ident in known else get(ident)
+        if tasks is None:
+            tasks = tree(adapter, adapter.get(root_id))
+        lookup = task_lookup(get or adapter.get, tasks)
 
         # Tasks outside the binding stay readable, but the adapter refuses to claim them.
         bound = set(adapter.subtree(binding.project, binding.recursive))
-        subtasks = [task for task in known.values() if task.id != root_id and task.project in bound]
-        running = [task for task in known.values() if task.id != root_id and task.state == "In progress"]
+        subtasks = [task for task in tasks if task.id != root_id and task.project in bound]
+        running = [task for task in tasks if task.id != root_id and task.state == "In progress"]
         active = [task.id for task in running]
         user = str(adapter.identity()["id"])
         # The limit is this coordinator's own work. A task it did not claim takes none of it, nor
@@ -366,7 +364,7 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
                        and all(lookup(child).state == "Done" for child in task.children) for task in running)
         startable, resumable = [], []
         # Begin also enters the root task. Only continuing earlier work reopens one In review.
-        top = root_task(known[root_id], lookup)
+        top = root_task(lookup(root_id), lookup)
         if top.project in bound and top.state in ("Ready", "In progress", "In review"):
             for task in ready_tasks(subtasks, lookup, user):
                 # Deferred work left a branch. Its state decides how to continue, so the hint
@@ -1767,9 +1765,9 @@ def configuration_summary(config, root):
 _LOCAL_LANDING_TARGET = ContextVar("local_landing_target", default=None)
 
 
-def resolve(root, adapter, task, *, config=None, allow_missing=False, require_recorded_base=False):
+def resolve(root, adapter, task, *, config=None, allow_missing=False, require_recorded_base=False, get=None):
     """Branch and base for this task, read back out of Git rather than a record."""
-    parent = root_task(task, adapter.get)
+    parent = root_task(task, get or adapter.get)
     branch = gw.task_branch(root, parent)
     if not branch and not allow_missing:
         if "Done" in (task.state, parent.state):
@@ -2124,10 +2122,11 @@ def recorded_step(task, parent, config, saved, blockers, review, *, no_work, mer
 def inspect(root, binding, adapter, task, config, authors=None):
     """Diagnostics can precede begin; acceptance still belongs to a clean task branch."""
     with gw.offline_reads(config.workflow.merge_mode == "local"):
-        resolved = resolve(root, adapter, task, config=config, allow_missing=True)
+        get = cache(adapter.get)
+        resolved = resolve(root, adapter, task, config=config, allow_missing=True, get=get)
         parent, _, _, base = resolved
         tasks = tree(adapter, task)
-        result = _inspect(root, binding, adapter, task, config, authors, tasks, resolved)
+        result = _inspect(root, binding, adapter, task, config, authors, tasks, resolved, get)
         main, worktrees = gw.worktree_inventory(root)
         result["worktrees"] = inspect_worktrees(root, main, worktrees, task, result["task_branch"], binding.provider)
         match = managed_task_worktree(root, task, main, worktrees)
@@ -2341,7 +2340,7 @@ def report_checkout(result, checkout, invocation):
     return result
 
 
-def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
+def _inspect(root, binding, adapter, task, config, authors, tasks, resolved, get):
     parent, info, current, base = resolved
     expected = current.get("branch") if task.id != parent.id else info["branch"]
     local_parent = task.id == parent.id and config.workflow.merge_mode == "local"
@@ -2448,7 +2447,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
             if extra:
                 route["skipped_candidates"] = existing_skipped + extra
     if config.workflow.worktrees and task.children:
-        result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks)
+        result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks, get=get)
     if task.id == parent.id and task.state != "Done" and (advice := parallel_advice(config)):
         # A parent with nothing left to start below it still waits for its own validation and review.
         result["parallel"] = {**advice, **result.get("parallel", {})}
@@ -3855,7 +3854,8 @@ def require_plain_start_checkout(root, task, *, resume=False):
 
 def begin(root, adapter, task, resume, *, verified_heads=None, config=None, reserved_parent=None, worktree=False):
     preserve_checkout = not worktree and require_plain_start_checkout(root, task, resume=verified_heads is not None)
-    parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
+    preflight = cache(adapter.get)
+    parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True, get=preflight)
     if reserved_parent is not None and parent.id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
     base, existing = info["base"], info["branch"]
@@ -3903,7 +3903,8 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                                     f"agent-box workflow begin {shlex.quote(task.id)} --resume")
         starting = [item.id for item in ((parent, task) if is_child else (task,)) if item.state == "Backlog"]
         result = _begin(root, adapter, task, parent, info, current, branch, resume or continued, config, paths,
-                        preserve_checkout=preserve_checkout, verified_heads=verified_heads or {}, reopen_parent=resume)
+                        preserve_checkout=preserve_checkout, verified_heads=verified_heads or {}, reopen_parent=resume,
+                        preflight=preflight)
         if continued:
             result["warnings"].append(f"Task {task.id} was already In progress and assigned to you, so its existing work "
                                       "continues. If another session still works on it, leave it to that session")
@@ -3912,7 +3913,7 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
 
 
 def _begin(root, adapter, task, parent, info, current, branch, resume, config, paths, *,
-           preserve_checkout, verified_heads, reopen_parent):
+           preserve_checkout, verified_heads, reopen_parent, preflight):
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
@@ -3928,7 +3929,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
     # Claim rereads the tracker before writing. Check the child here too because
     # the parent claim and branch creation would otherwise survive a refusal.
     if is_child:
-        check_claim(task, str(adapter.identity()["id"]), adapter.get, resume,
+        check_claim(task, str(adapter.identity()["id"]), preflight, resume,
                     resume_command="workflow begin", allow_claimed=claimed)
         if task.state in (*START_STATES, "In review"):
             start_path(adapter, task)
@@ -4381,7 +4382,8 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             raise busy
         if task.state != "Done":
             task_checkout(root, task)
-        parent, info, current, base = resolve(root, adapter, task, config=config)
+        get = cache(adapter.get)
+        parent, info, current, base = resolve(root, adapter, task, config=config, get=get)
         if task.id != parent.id:
             target.enter_context(target_lock(root, info["branch"], task.id, "finish"))
         tasks = tree(adapter, task)
@@ -4391,7 +4393,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
         # for, and the cloud round that lives in it. Both landing routes read the
         # whole tree, so nothing merges with an item still open.
         reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]),
-                                     checklist=False) + blocking_reasons(task, adapter.get)
+                                     checklist=False) + blocking_reasons(task, get, known=tasks)
         if reasons:
             raise AgentBoxError("Cannot finish: " + "; ".join(reasons))
         if task.id != parent.id:

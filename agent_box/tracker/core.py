@@ -255,6 +255,7 @@ class Adapter(Protocol):
     def rename_project(self, project_id: str, title: str) -> dict: ...
     def clone_project_tree(self, source: str, title: str, progress: dict,
                            checkpoint: Callable[[dict], None], apply=False) -> dict: ...
+    def inspect_staging(self, source: str, title: str, progress: dict, target: str) -> tuple[dict, list[Task]]: ...
     def preserve_external_relations(self, relations: list[dict], apply=False) -> list[dict]: ...
 
 
@@ -346,7 +347,21 @@ def root_task(task: Task, get: Callable[[str], Task]) -> Task:
     return task
 
 
-def blocking_reasons(task: Task, get: Callable[[str], Task], *, raise_transport=False) -> list[str]:
+def task_lookup(get, tasks=(), *, key=str):
+    """Reuse successful reads within one traversal. Failed lookups can be retried."""
+    known = {key(task.id): task for task in tasks}
+
+    def lookup(ident):
+        request = key(ident)
+        if request not in known:
+            known[request] = get(ident)
+        return known[request]
+
+    return lookup
+
+
+def blocking_reasons(task: Task, get: Callable[[str], Task], *, raise_transport=False, known=()) -> list[str]:
+    get = task_lookup(get, [*known, task])
     reasons = []
     try:
         own_root = root_task(task, get)
@@ -680,13 +695,15 @@ def check_transition(adapter, task, state):
 
 def start_path(adapter, task):
     """The states that lead to In progress; some boards let a Backlog task start only through Ready."""
+    prepare = getattr(adapter, "transition_check", None)
+    check = prepare(task) if prepare else lambda state: check_transition(adapter, task, state)
     try:
-        check_transition(adapter, task, "In progress")
+        check("In progress")
         return ("In progress",)
     except TrackerError as exc:
         if task.state != "Backlog" or exc.category != "configuration":
             raise
-    check_transition(adapter, task, "Ready")
+    check("Ready")
     return ("Ready", "In progress")
 
 

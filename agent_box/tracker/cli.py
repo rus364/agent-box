@@ -22,7 +22,7 @@ from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
                    InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness, checklist_revision,
                    check_transition, checkboxes, claim, error_detail, evidence_fields, ready_tasks, root_task,
-                   set_checkboxes, start_path, sync_progress, task_context, write_batch)
+                   set_checkboxes, start_path, sync_progress, task_context, task_lookup, write_batch)
 from .registry import make_adapter
 
 
@@ -225,9 +225,12 @@ def move(adapter, root, tasks, project, adoption=None):
     with lock(root, "move"):
         if adoption:
             from .adoption import freeze_tasks
-            staging_locked(root, adoption)
+            adapter = staging_locked(root, adoption)
             # Before the first write renumbers a task.
-            freeze_tasks(root, adoption)
+            freeze_tasks(root, adoption, adapter)
+        else:
+            # Recheck the scope resolved before the move lock.
+            adapter.invalidate_projects()
         journal = migrations.read(path, migrations.MOVE_JOURNAL) if path.exists() else {"project": project, "tasks": {}}
         if journal["project"] != project:
             raise TrackerError(f"An interrupted move of tasks {', '.join(journal['tasks'])} into project "
@@ -250,7 +253,7 @@ def staging_locked(root, receipt):
     leave this command writing to the adopted tree with no staging rerun left.
     """
     from .adoption import staging_context
-    staging_context(receipt, root)
+    return staging_context(receipt, root)[0]
 
 
 def unintegrated(root, adapter, task):
@@ -303,6 +306,12 @@ class SyncReadScopeError(TrackerError):
 def sync_readable(projects, task, get):
     parent = os.environ["AGENT_BOX_SYNC_PARENT"]
     return task.project in projects and (not parent or root_task(task, get).id == parent)
+
+
+def task_comments(adapter, task):
+    # A journal used to calculate a revision must describe that same snapshot, even when empty.
+    journal = getattr(task, "revision_comments", None)
+    return journal if journal is not None else adapter.comments(task.id)
 
 
 def sync_task(adapter, binding, args):
@@ -393,10 +402,23 @@ def claim_tasks(root, adapter, tasks, *, resume=False):
                 # Tracker-side claim checks still apply when the sandbox denies local storage.
         if len(by_id) > 1:
             user = str(adapter.identity()["id"])
+            get = cache(adapter.get)
             for task in by_id.values():
-                check_claim(task, user, adapter.get, resume)
+                check_claim(task, user, get, resume)
                 start_path(adapter, task)
         return write_batch(by_id, lambda task: claim(adapter, task.id, resume)[0])
+
+
+def select_project(config, provider, reference, recursive, *, adapter=None):
+    binding = Binding(provider, config.tracker.connection(provider).url, reference)
+    # Staging has already verified the tree on this server before the explicit audit.
+    current = adapter.binding if adapter is not None else None
+    if not current or current.provider != provider or server_identity(current.server) != server_identity(binding.server):
+        adapter = make_adapter(binding, provider)
+    binding.project = str(adapter.project(reference)["id"])
+    binding.recursive = bool(recursive)
+    adapter.binding = binding
+    return adapter, binding
 
 
 def dispatch(args):
@@ -451,10 +473,7 @@ def dispatch(args):
         root = repository_root(fallback=not args.apply)
         source = effective_path(root)
         config = effective_config(project_root=root)
-        project = make_adapter(provider=args.provider).project(args.project)
-        binding = Binding(args.provider or config.tracker.provider,
-                          config.tracker.connection(args.provider).url,
-                          str(project["id"]), args.recursive if args.recursive is not None else False)
+        adapter, binding = select_project(config, args.provider or config.tracker.provider, args.project, args.recursive)
         binding.validate()
         if args.recursive is None and "project" in load(source).get("tracker", {}):
             previous = Binding.load(source.parent)
@@ -463,7 +482,7 @@ def dispatch(args):
                 binding.recursive = previous.recursive
         # Binding stores only the project; the boards are checked here so a
         # misconfigured column is reported at setup rather than mid-workflow.
-        report = make_adapter(binding, args.provider).lifecycle_report()
+        report = adapter.lifecycle_report()
         if not args.apply:
             return {"binding": asdict(binding), "lifecycle": report, "apply": False}
         broken = [entry for entry in report if entry["problems"]]
@@ -504,10 +523,10 @@ def dispatch(args):
     if sync and args.command in {"get", "comments"}:
         task = sync_task(adapter, binding, args)
         if args.command == "comments":
-            return adapter.comments(task.id)
+            return task_comments(adapter, task)
         result = task.to_dict()
         if args.comments:
-            result["comments"] = adapter.comments(task.id)
+            result["comments"] = task_comments(adapter, task)
         return result
     if args.command == "status":
         user = adapter.identity()
@@ -521,9 +540,7 @@ def dispatch(args):
         if args.project:
             config = effective_config(project_root=root)
             provider = args.provider or (binding.provider if binding else config.tracker.provider)
-            selected = Binding(provider, config.tracker.connection(provider).url,
-                               str(adapter.project(args.project)["id"]), args.recursive)
-            adapter, binding = make_adapter(selected, provider), selected
+            adapter, binding = select_project(config, provider, args.project, args.recursive, adapter=adapter)
         if binding is None:
             raise TrackerError("Pass --project to audit a project, or run ab-setup")
         return audit_project(adapter, binding.project, binding.recursive or args.recursive,
@@ -540,7 +557,7 @@ def dispatch(args):
         with lock(root, "move"):
             if args.adoption:
                 from .adoption import delete_project
-                staging_locked(root, args.adoption)
+                adapter = staging_locked(root, args.adoption)
                 return delete_project(root, args.adoption, adapter, args.project)
             return adapter.delete_project(args.project, lambda _: None)
     if args.command == "resolve":
@@ -575,7 +592,7 @@ def dispatch(args):
                                open_only=not getattr(args, "include_done", False))
         if sync:
             projects = set(adapter.subtree(binding.project, binding.recursive))
-            get_ancestor = cache(adapter.get)
+            get_ancestor = task_lookup(adapter.get, tasks)
             tasks = [task for task in tasks if sync_readable(projects, task, get_ancestor)]
         if args.command == "search" and args.exclude_label:
             tasks = [task for task in tasks if args.exclude_label not in task.labels]
@@ -608,14 +625,19 @@ def dispatch(args):
         result["context"] = task_context(task, adapter, args.context_page)
         if args.comments:
             try:
-                result["comments"] = adapter.comments(task.id)
+                result["comments"] = task_comments(adapter, task)
             except TrackerError as exc:
                 result["comments_error"] = error_detail(exc)
         return result
     elif args.command == "get" and binding is not None and not args.canonical_id:
         tasks = [adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)]
     else:
-        tasks = [adapter.get(reference) for reference in
+        get = adapter.get
+        if isinstance(args.task, list) or args.command == "relation":
+            # A batch can spell the same ID as 1, 001 or a repository-qualified number.
+            key = adapter.task_key if hasattr(type(adapter), "task_key") else str
+            get = task_lookup(get, key=key)
+        tasks = [get(reference) for reference in
                  (args.task if isinstance(args.task, list) else [args.task])]
     task = tasks[0] if tasks else None
     # One boundary for every task write: a project outside the binding stays
@@ -627,7 +649,7 @@ def dispatch(args):
             error = SyncScopeError if sync else TrackerError
             raise error(("Adoption can only change staging tasks: " if args.adoption else
                          "Tasks outside the repository binding: ") + ", ".join(outside), "conflict")
-        if args.command == "relation" and adapter.get(args.other).project not in scope:
+        if args.command == "relation" and get(args.other).project not in scope:
             raise TrackerError("Adoption relations must stay inside staging" if args.adoption else
                                "Relations must stay inside the repository binding", "conflict")
     # Check the same resolved task the write will use. An earlier get could
@@ -655,7 +677,7 @@ def dispatch(args):
             raise TrackerError("Use the exact canonical task ID", "conflict")
         result = task.to_dict()
         if args.comments:
-            result["comments"] = adapter.comments(task.id)
+            result["comments"] = task_comments(adapter, task)
         return result
     if args.command == "checklist":
         return {"task": task.id, "revision": checklist_revision(task.description),

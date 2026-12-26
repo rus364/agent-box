@@ -40,6 +40,27 @@ class SetupScopeTests(unittest.TestCase):
     def bind(self, recursive=True, server="https://tasks.example"):
         write_setup(self.root, Binding("vikunja", server, "12", recursive))
 
+    def test_setup_checks_the_board_of_the_project_it_just_resolved(self):
+        """Creating a second adapter for lifecycle checks used to repeat the project request."""
+        from agent_box.tracker.github import GitHubAdapter
+        from agent_box.tracker.jira import JiraAdapter
+        from github_fixtures import FakeGitHub
+        from test_tracker_jira import Fixture
+
+        for provider, reference, adapter, client, method in (
+                ("github", "octo/2", GitHubAdapter, FakeGitHub(), "graphql"),
+                ("jira", "TEST", JiraAdapter, Fixture(), "request")):
+            self.config.tracker.provider = provider
+            self.config.tracker.connections[provider] = TrackerConnection(client.url, "fixture")
+
+            def make(binding=None, provider=None):
+                return adapter(client.url, "fixture", binding, client)
+
+            with (self.subTest(provider=provider), patch.object(cli, "make_adapter", side_effect=make),
+                  patch.object(client, method, wraps=getattr(client, method)) as calls):
+                self.assertFalse(self.setup(project=reference)["lifecycle"][0]["problems"])
+                self.assertEqual(calls.call_count, 1 if provider == "github" else 2)
+
     def test_tracker_only_setup_writes_the_binding_without_workflow_instructions(self):
         """Tracker-only users cannot follow workflow commands or use its uninstalled skills."""
         self.config.workflow.enabled = False

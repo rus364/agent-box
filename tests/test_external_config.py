@@ -1,9 +1,11 @@
 """External connections must be explicit, private and independent across CLIs."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import io
 from pathlib import Path
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -82,6 +84,33 @@ class ConnectionReuseTests(unittest.TestCase):
         self.assertEqual(expected.codex.config, {'model_reasoning_effort': 'low'})
         self.assertIn('vendor/one', expected.models)
 
+    def test_concurrent_usage_readers_share_the_first_parse(self):
+        """A second provider can load the same settings while the first is still parsing them."""
+        first, second = threading.Event(), threading.Event()
+        parse, key = connections._parse_connections, connections._input_key
+        other = layered_connections()
+
+        def identify(data):
+            if data is other:
+                second.set()
+            return key(data)
+
+        def slow_parse(data):
+            first.set()
+            self.assertTrue(second.wait(5))
+            return parse(data)
+
+        with (patch.object(connections, '_input_key', side_effect=identify),
+              patch.object(connections, '_parse_connections', side_effect=slow_parse) as calls,
+              ThreadPoolExecutor(2) as pool):
+            one = pool.submit(parse_connections, layered_connections())
+            self.assertTrue(first.wait(5))
+            two = pool.submit(parse_connections, other)
+            a, b = one.result()['lab'], two.result()['lab']
+        calls.assert_called_once()
+        self.assertEqual(a, b)
+        self.assertIsNot(a.models, b.models)
+
     def test_a_written_configuration_parses_to_the_same_connections(self):
         """The cache answers for the written form, so parsing it again must not give anything else."""
         parsed = parse_connections(layered_connections())
@@ -92,9 +121,11 @@ class ConnectionReuseTests(unittest.TestCase):
     def test_a_refusal_is_repeated_for_the_same_input(self):
         """A failed parse must not leave anything that lets the next one through."""
         data = {'lab': {'api_key': 'k', 'codex': {'url': 'not a url'}}}
-        for _ in range(2):
-            with self.assertRaisesRegex(AgentBoxError, r'agents\.external_apis\.lab\.codex\.url'):
-                parse_connections(data)
+        with patch.object(connections, '_parse_connections', wraps=connections._parse_connections) as parse:
+            for _ in range(2):
+                with self.assertRaisesRegex(AgentBoxError, r'agents\.external_apis\.lab\.codex\.url'):
+                    parse_connections(data)
+        self.assertEqual(parse.call_count, 2)
 
 
 class ExternalTomlRenderingTests(unittest.TestCase):

@@ -5,6 +5,7 @@ reposting an identical explanation; it never decides whether a relation exists.
 Comment failures describe the current apply attempt, not persisted history.
 """
 from dataclasses import replace
+from functools import cache
 
 from . import vikunja_api as api
 from .core import TrackerError, blocking_reasons
@@ -38,13 +39,24 @@ def resolution_options(kind):
     return "Check access and add the relation manually, agree on a suitable relation type, or leave it on the original task."
 
 
-def preserve(adapter, relations, apply=False):
+def preserve(adapter, relations, apply=False, *, targets=None):
     client, results = adapter.client, []
+    # The preview just verified the copies. An apply must recheck each edge after earlier writes.
+    targets = targets or {}
+    get = adapter.get if apply else cache(adapter.get)
+
+    def raw(ident):
+        if apply:
+            return client.get(f"/tasks/{ident}")
+        if ident not in targets:
+            targets[ident] = client.get(f"/tasks/{ident}")
+        return targets[ident]
+
     for relation in relations:
         source, target, kind, other = (relation[key] for key in ("task", "staging", "kind", "other"))
         row = {"task": source, "staging": target, "kind": kind, "other": other}
         reason = REASONS.get(kind, "Unsupported relation type.") if kind not in AUTOMATIC else ""
-        current = client.get(f"/tasks/{target}") if target else None
+        current = raw(target) if target else None
         if current and contains(current, kind, other):
             row["status"] = "manual" if reason else "preserved"
         elif not target:
@@ -53,14 +65,14 @@ def preserve(adapter, relations, apply=False):
             row["status"] = "skipped" if reason else "missing"
             if not reason:
                 try:
-                    client.get(f"/tasks/{other}")
+                    raw(other)
                 except api.APIError as exc:
                     reason = str(exc)
                     client.get(f"/tasks/{target}")
                 if not reason and kind == "blocked":
-                    task = adapter.get(target)
+                    task = get(target)
                     proposed = replace(task, blockers=[*task.blockers, other])
-                    reasons = blocking_reasons(proposed, adapter.get)
+                    reasons = blocking_reasons(proposed, get)
                     reason = "; ".join(item for item in reasons if "cycle" in item or "cannot be verified" in item)
                 if not reason and apply:
                     try:

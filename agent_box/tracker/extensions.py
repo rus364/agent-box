@@ -66,11 +66,14 @@ def run(adapter, arguments):
         if operation == "validate":
             return api.validation_summary(plan)
         importer = api.Importer(client, plan, args.state_dir, allow_create_root=args.create_root,
-                                project=args.project, server=adapter.server)
+                                project=args.project, server=adapter.server, get_projects=adapter.projects)
         if not args.apply:
             return importer.dry_run()
-        return importer.apply(scope=adapter.projects_in_scope(),
-                              recursive=bool(adapter.binding and adapter.binding.recursive))
+        try:
+            return importer.apply(scope=adapter.projects_in_scope(),
+                                  recursive=bool(adapter.binding and adapter.binding.recursive))
+        finally:
+            adapter.invalidate_projects()
     if args.command == "bulk-update":
         tasks = api.collect_tasks(client)
         actions = api.plan_bulk_updates(json.loads(args.file.read_text()), tasks)
@@ -107,7 +110,8 @@ def run(adapter, arguments):
             project = adapter.project(args.project)
             return vikunja_board.sample_bucket(adapter, project["id"], args.bucket, args.limit)
         project = adapter.project(args.project)
-        view = api.resolve_kanban_view(client, project["id"], args.view)
+        views = api.kanban_views(client, project["id"])
+        view = api.resolve_kanban_view(client, project["id"], args.view, views=views)
         if operation == "show":
             return {"project": project["id"], "view": view, "columns": api.board_columns(client, project["id"], view["id"])}
         buckets = api.view_buckets(client, project["id"], view["id"])
@@ -115,6 +119,8 @@ def run(adapter, arguments):
             return buckets
         if not args.task or not args.bucket:
             raise TrackerError("Board move requires --task and --bucket")
+        # A named view never resolves an ambiguous default for the task's lifecycle.
+        adapter.lifecycle(project["id"], views=views, buckets=buckets)
         task = adapter.get(args.task)
         adapter.require_project(task.project)
         if task.project != str(project["id"]):
@@ -140,12 +146,14 @@ def run(adapter, arguments):
                 adapter.require_project(body["parent_project_id"])
             if args.description_file:
                 body["description"] = args.description_file.read_text()
+            adapter.invalidate_projects()
             return client.post("/projects?format=markdown", body)
         project = api.ProjectIndex(projects).resolve(args.project or "")
         if operation == "delete":
             adapter.require_subproject(project["id"])
             if not args.force:
                 raise TrackerError("Project deletion includes its tasks and children; inspect the project tree and pass --force")
+            adapter.invalidate_projects()
             client.delete(f"/projects/{project['id']}")
             return {"deleted": project["id"]}
         adapter.require_project(project["id"])
@@ -159,6 +167,7 @@ def run(adapter, arguments):
         if not fields:
             raise TrackerError("No project changes requested")
         client.get(f"/projects/{project['id']}")
+        adapter.invalidate_projects()
         return client.patch(f"/projects/{project['id']}", fields, markdown="description" in fields)
     if args.command == "labels":
         labels = client.paginate("/labels")

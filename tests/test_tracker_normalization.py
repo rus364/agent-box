@@ -121,8 +121,13 @@ class NormalizationTests(unittest.TestCase):
                 raise TrackerError("offline", "transport", True)
             return post(path, body)
 
-        with patch.object(self.client, "post", side_effect=interrupted), self.assertRaises(TrackerError) as caught:
-            self.run_cli("normalized", "5", "6", "8")
+        with (patch.object(self.client, "post", side_effect=interrupted),
+              patch.object(self.client, "paginate", wraps=self.client.paginate) as pages,
+              self.assertRaises(TrackerError) as caught):
+            self.run_cli("normalized", "5", "005", "6", "8")
+        # Both spellings need one preflight and one confirmation of the change.
+        self.assertEqual(sum(path.startswith("/tasks/5?") for path in self.client.reads), 2)
+        self.assertEqual(sum(call.args[0] == "/labels" for call in pages.call_args_list), 1)
         self.assertEqual(cli.error_detail(caught.exception)["batch"],
                          {"changed": ["5"], "unchanged": ["6"], "failed": "8", "untouched": []})
 
