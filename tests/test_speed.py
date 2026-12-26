@@ -121,9 +121,13 @@ class SpeedTests(unittest.TestCase):
 
     def test_unsupported_speed_is_not_sent_as_part_of_the_model_id(self):
         """Reject explicit speed on an unsupported route before selecting any CLI."""
-        for text in ('codex@lab:org/model:high:fast', 'mcode:model:standard', 'freehand:model:fast'):
-            with self.subTest(text=text), self.assertRaisesRegex(AgentBoxError, 'inherit'):
-                launch_options.parse_spec('--model', text)
+        for text in ('codex@lab:org/model:high:fast', 'mcode:model:standard', 'freehand:model:fast',
+                     'agy:gemini-test:fast', 'agy@lab:gemini-test:high:standard'):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(AgentBoxError, 'inherit') as error:
+                    launch_options.parse_spec('--model', text)
+                if text.startswith(('agy', 'mcode:')):
+                    self.assertNotIn(':default', str(error.exception))
         literal, = launch_options.parse_spec('--model', 'codex@lab:org/model:fast:default')
         self.assertEqual(literal['model'], 'org/model:fast')
 

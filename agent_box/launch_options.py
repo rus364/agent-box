@@ -20,7 +20,10 @@ from .speed import SPEEDS, configuration_error
 
 SPEC = "PROVIDER[@API]:MODEL[:EFFORT][:SPEED]"
 SPEED_HELP = ("Speed defaults to inherit. Append :fast or :standard for managed Codex or Claude "
-              "without @API. Use :default after a literal effort or speed suffix in a model ID.")
+              "without @API. For IDs that allow colons, :default preserves a literal suffix. "
+              "In chat the coordinator repeats your choice until you change it. Changing speed alone "
+              "keeps the model and effort.")
+LITERAL_SUFFIX = "If the suffix is part of the model ID, append :default"
 
 
 @dataclass(frozen=True)
@@ -143,12 +146,13 @@ def parse_spec(flag, text):
             raise AgentBoxError(f"{flag}: {reason}")
     allowed = (API_EFFORTS if api else AGENT_EFFORTS)[provider]
     if effort not in allowed:
-        detail = (f"Use {', '.join(allowed)}" if provider == "agy"
-                  else "If the suffix is part of the model ID, append :default")
+        detail = f"Use {', '.join(allowed)}" if provider == "agy" else LITERAL_SUFFIX
         raise AgentBoxError(f"{flag}: {head} does not support effort {effort or '(empty)'}. {detail}")
     spec = model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api, "speed": speed})
     if reason := configuration_error(provider, spec):
-        raise AgentBoxError(f"{flag}: {reason}. If the suffix is part of the model ID, append :default")
+        if provider != "agy" and (provider != "mcode" or api):
+            reason += ". " + LITERAL_SUFFIX
+        raise AgentBoxError(f"{flag}: {reason}")
     return [spec]
 
 
