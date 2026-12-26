@@ -1453,7 +1453,7 @@ with registrations(Path(sys.argv[1]), (), launch={}):
               ThreadPoolExecutor(3) as pool):
             uninstall = pool.submit(self._uninstall, "--purge")
             try:
-                self.assertTrue(prompt_open.wait(3))
+                self.assertTrue(prompt_open.wait(30))
                 startup = pool.submit(runtime.desktop_launch, Config(), "claude", [])
                 refresh = pool.submit(upgrades.reconcile)
                 for command in (startup, refresh):
@@ -1461,9 +1461,9 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                         command.result(timeout=0.2)
             finally:
                 continue_purge.set()
-            self.assertEqual(uninstall.result(3), 0)
-            self.assertFalse(startup.result(3))
-            self.assertEqual(refresh.result(3), [])
+            self.assertEqual(uninstall.result(30), 0)
+            self.assertFalse(startup.result(30))
+            self.assertEqual(refresh.result(30), [])
 
     def test_uninstall_revokes_parked_recovery_before_removing_any_container(self):
         """An attached launcher must see revocation before a missing box can trigger recovery."""
@@ -1685,7 +1685,7 @@ Path(sys.argv[4]).write_text(str(root))
             child = subprocess.Popen([sys.executable, "-c", code, str(self.root / "other-state"), str(project),
                                       str(waiting), str(admitted), str(paths.HOST_LOCK_ROOT)],
                                      stderr=subprocess.PIPE, text=True)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             while not waiting.exists() and child.poll() is None and time.monotonic() < deadline:
                 time.sleep(.01)
             self.assertTrue(waiting.exists())

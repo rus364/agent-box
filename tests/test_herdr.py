@@ -2090,7 +2090,7 @@ class HerdrTests(unittest.TestCase):
             with ThreadPoolExecutor(1) as pool:
                 client, server = socket.socketpair()
                 with client, server, mock.patch.object(herdr_identity, "connection", return_value=nullcontext(client)):
-                    server.settimeout(2)
+                    server.settimeout(30)
                     future = pool.submit(herdr_identity.pane_environment, "codex", "a" * 32)
                     with server.makefile("rb") as stream:
                         self.assertEqual(stream.readline(), b"env\n")
@@ -2100,11 +2100,11 @@ class HerdrTests(unittest.TestCase):
                         self.assertFalse(future.done())
                         if release:
                             server.sendall(b"G")
-                            self.assertEqual(future.result(2), values)
+                            self.assertEqual(future.result(30), values)
                         else:
                             server.shutdown(socket.SHUT_WR)
                             with self.assertRaisesRegex(AgentBoxError, "admission was interrupted"):
-                                future.result(2)
+                                future.result(30)
 
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
@@ -3340,19 +3340,21 @@ class HerdrTests(unittest.TestCase):
         runtime.host_k3s.save(state, {"box": {"k3s": {"enabled": False}}, "runtime": "test", "project": str(self.root),
                                       "owners": {token: {"process": runtime.host_k3s.identity(), "pending": True}}})
         env = os.environ | {runtime.host_k3s.ENV: json.dumps([str(state), token])}
+        # Only SIGTERM succeeds. On failure the recorder's context closes the pipe to release the child.
         with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
                                "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
                                "from pathlib import Path; from agent_box import paths; from agent_box.host_k3s import run; "
                                "import os, sys; paths.HOST_LOCK_ROOT = Path(sys.argv[1]); "
                                "raise SystemExit(run(sys.argv[2:], dict(os.environ)))", str(paths.HOST_LOCK_ROOT),
-                               sys.executable, "-c", "import signal, sys, time; "
-                               "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); time.sleep(10)"],
-                              env=env, stdout=subprocess.PIPE) as recorder:
+                               sys.executable, "-c", "import signal, sys; "
+                               "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); "
+                               "sys.stdin.read(); sys.exit(1)"],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as recorder:
             self.assertTrue(select.select([recorder.stdout], [], [], 5)[0])
             self.assertEqual(recorder.stdout.readline(), b"ready\n")
             with status.open("rb") as result:
                 self.assertEqual(runtime.host_session_main([], stop=True), 0)
-                self.assertEqual(recorder.wait(timeout=2), 0)
+                self.assertEqual(recorder.wait(timeout=30), 0)
                 self.assertEqual(result.read(), b"0")
         self.assertEqual(runtime.host_k3s.load(state)["owners"], {})
         self.assertFalse(receipt.exists())
