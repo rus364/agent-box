@@ -789,10 +789,9 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         workflow.require_native_reserve(config.workflow, route, selected)
         route = {**route, **selected}
     else:
-        from .provider_runner import named_claude_fast
         selected = workflow.candidates(config, "sync", tier, retry_model=retry_model)
-        # An endpoint can disable Fast even when the CLI is installed. Check before replacing a receipt.
-        check = named_claude_fast(selected)
+        # An unavailable opener can leave only a fallback whose CLI cannot request its speed.
+        check = any(item.get("speed", "inherit") != "inherit" for item in (selected, *selected["fallbacks"]))
         if not managed or check:
             startable, route, skipped = workflow.startable_route(
                 selected, lambda candidate: None if managed else workflow.launch_native_route(

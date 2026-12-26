@@ -321,6 +321,60 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(result["failures"][0]["category"], "unsupported")
             run.assert_called_once()
 
+    def test_unsupported_sync_speed_preserves_the_receipt_for_configured_models_and_pins(self):
+        """Reject a known speed mismatch before writing RUNNING, including on a forced managed launch."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        anthropic = dict(candidate("freehand", "external-small", "high"), api_provider="deepseek", speed="fast")
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED", "report": "Prior receipt"})
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        saved = path.read_bytes()
+        with (routing_session("codex"), patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run,
+              patch.object(plan_sync, "save", wraps=plan_sync.save) as save):
+            for spec, reason in (
+                (dict(candidate("mcode", "minimax/MiniMax-M4", "default"), speed="standard"), "MiniMax Code"),
+                (dict(candidate("agy", "gemini-helium", "high"), speed="fast"), "Antigravity"),
+                (anthropic, "Freehand Anthropic"),
+            ):
+                self.config.workflow.sync.models = [spec]
+                for flags in ((), ("--managed",)):
+                    with self.subTest(provider=spec["provider"], flags=flags), self.assertRaisesRegex(
+                            workflow.NoSyncProvider, f"{reason}.*{spec['speed']}.*inherit"):
+                        self.run_workflow("sync", "1", *flags)
+            self.config.workflow.pins["sync"] = [anthropic]
+            self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
+            with self.assertRaisesRegex(workflow.NoSyncProvider, "Freehand Anthropic"):
+                self.run_workflow("sync", "1", "--managed")
+            run.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(path.read_bytes(), saved)
+
+    def test_sync_speed_on_a_fallback_requires_a_startable_candidate_before_dispatch(self):
+        """A failed inherited opener can leave only an unsupported speed or a later usable backup."""
+        def check(route):
+            if route["model"] == "unavailable":
+                raise ProviderFailure("Signed out", "authentication", stage="preflight")
+            provider_runner.preflight(route)
+
+        prior = {"status": "UNCHANGED", "report": "Prior receipt"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        self.config.workflow.sync.models = [candidate("claude", "unavailable", "high"),
+                                            dict(candidate("agy", "gemini-helium", "high"), speed="standard")]
+        with (patch.object(workflow, "preflight", side_effect=check),
+              patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run):
+            with self.assertRaisesRegex(workflow.NoSyncProvider, "Antigravity.*standard") as failed:
+                self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
+            run.assert_not_called()
+            self.config.workflow.sync.models.append(candidate("codex", "backup", "high"))
+            result = self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(result["route"]["model"], "backup")
+            self.assertEqual(result["failures"], failed.exception.failures)
+            self.assertEqual([item["category"] for item in result["failures"]], ["authentication", "unsupported"])
+            run.assert_called_once()
+
     def test_native_sync_keeps_speed_for_configured_and_named_runs(self):
         """A native sync may need a different service tier from its coordinator."""
         self.config.workflow.sync.models = [dict(candidate("codex", "gpt-sync", "high"), speed="standard")]

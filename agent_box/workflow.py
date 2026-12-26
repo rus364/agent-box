@@ -3651,7 +3651,8 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None, focus=None, findings=None, dismissal_note="", before_summary=None):
+                     text_settings, text_config=None, focus=None, findings=None, dismissal_note="", before_summary=None,
+                     summary_fields=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -3674,7 +3675,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     try:
         prompt = _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language)
         prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root,
-                                 before_summary=before_summary)
+                                 before_summary=before_summary, summary_fields=summary_fields)
         atomic_write_text(evidence_path / "handoff.txt", prompt, 0o400)
         return prompt
     except BaseException:
@@ -3763,7 +3764,7 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
     return prompt
 
 
-def review_delivery(directory, prompt, settings, *, config=None, root=None, before_summary=None):
+def review_delivery(directory, prompt, settings, *, config=None, root=None, before_summary=None, summary_fields=None):
     """The reviewed task and notes travel with the assignment; related requirements are paged
     required reading, and path and diff evidence is inspected on demand."""
     from .text_delivery import check_size
@@ -3808,7 +3809,9 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None, befo
                 selected, native, _ = before_summary()
                 if not native:
                     budget -= prompt_overhead([selected, *selected["fallbacks"]])
-            text, _ = compact(text, config, root, label="review notes", suggest_cut=True, budget=budget)
+            text, summary = compact(text, config, root, label="review notes", suggest_cut=True, budget=budget)
+            if summary_fields is not None and summary and summary.get("failures"):
+                summary_fields["assignment_summary"] = summary
         part = header + text
         size += len(part.encode("utf-8"))
         parts.append(part)
@@ -4700,8 +4703,8 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
     """
     from . import agy, mcode_account, paths, runtime
     from .atomicio import read_owned_file
-    from .external_launch import builtin_environment
-    from .provider_runner import ProviderFailure, check_settings
+    from .external_launch import builtin_environment, check_freehand_speed
+    from .provider_runner import check_settings
 
     if not config.workflow.enabled:
         return []
@@ -4718,7 +4721,8 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
         reason = fix = None
         try:
             check_settings(spec)
-        except ProviderFailure as exc:
+            check_freehand_speed(config, spec)
+        except AgentBoxError as exc:
             reason = str(exc)
             fix = f"Update {path} in agent-box config."
         if reason is None and not spec.get("api_provider"):
@@ -5319,6 +5323,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     limit = config.workflow.review.max_rounds
     tier = config.workflow.effective_tier(task.tier)
     round_id = secrets.token_urlsafe(18)
+    summary_fields = {}
 
     def prepare_local_handoff(saved, descriptor, before_summary=None):
         nonlocal focus
@@ -5332,7 +5337,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                     config.workflow.languages().engineering,
                                     text_settings=config.workflow, text_config=config,
                                     focus=focus, findings=changes.get("findings"), dismissal_note=note,
-                                    before_summary=before_summary)
+                                    before_summary=before_summary, summary_fields=summary_fields)
 
         try:
             prompt = render(review_context)
@@ -5416,7 +5421,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         fallback = expected and not final_reviewer and chosen is None and len(configured) > 1
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
                 "launch": "native", "route": route,
-                **full_review_reason,
+                **full_review_reason, **summary_fields,
                 **({"focused": focus} if focus else {}),
                 **({"final_review": final} if final else {}),
                 "message": bootstrap("reviewer", artifact), "input": artifact,
@@ -5663,7 +5668,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             elif manifest_sha256 is not None:
                 with contextlib.suppress(AgentBoxError, OSError):
                     cleanup_input_directory(package_path, manifest_sha256=manifest_sha256)
-    return {**review_result(root, binding, adapter, task, config, round_id, reconcile=True), **full_review_reason}
+    return {**review_result(root, binding, adapter, task, config, round_id, reconcile=True),
+            **full_review_reason, **summary_fields}
 
 
 def require_pending_native(state, task, requested):

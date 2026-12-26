@@ -200,6 +200,37 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
         self.assertEqual(Path(result["response_path"]).read_text(), report)
 
+    def test_summary_scout_fallback_reports_unsupported_freehand_speed_outside_the_text_budget(self):
+        """The fallback's summary can fill the budget and still explain why the first scout could not run."""
+        from test_external_config import external_config
+
+        self.config.agents.external_apis = external_config().agents.external_apis
+        self.config.workflow.scout.models.insert(0, dict(candidate("freehand", "external-small", "high"),
+                                                         api_provider="deepseek", speed="fast"))
+        report = "x" * 70000
+        prefix = f"Scout summary of worker report ({len(report)} source UTF-8 bytes; original retained):\n\n"
+        answer = "y" * (self.config.workflow.text_max_bytes - len(prefix))
+
+        def run(route, role, *args, **kwargs):
+            if role == "worker":
+                return report
+            if route["provider"] == "freehand":
+                return provider_runner.run(route, role, *args, **kwargs)
+            return answer
+
+        with (patch("agent_box.config.effective_config", return_value=self.config),
+              patch.object(workflow, "run", side_effect=run)):
+            result = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                       "--managed", "--output", "inline")
+        self.assertEqual(result["response"], prefix + answer)
+        self.assertEqual(result["summary"]["route"]["provider"], "codex")
+        failure, = result["summary"]["failures"]
+        self.assertEqual((failure["provider"], failure["api_provider"], failure["category"], failure["stage"]),
+                         ("freehand", "deepseek", "unsupported", "preflight"))
+        self.assertRegex(failure["reason"], "Freehand Anthropic.*fast.*inherit")
+        self.assertNotIn("private-api-key", json.dumps(failure))
+        self.assertNotIn("artifact", failure)
+
     def test_oversized_worker_answer_without_a_scout_is_paged_once_in_both_output_modes(self):
         """A completed worker's last byte must be recoverable without another paid run."""
         report = "!" + "é" * 32768
@@ -853,6 +884,21 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "review notes: 2000 UTF-8 bytes.*1500-byte.*cut at least 500"):
                 self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
             run.assert_not_called()
+
+    def test_review_notes_keep_scout_fallback_diagnostics_outside_the_reviewer_prompt(self):
+        """Both handoffs and managed results must surface a skipped scout even when the notes fit after fallback."""
+        self.review_brief.write_text("x" * 70000)
+        self.config.workflow.scout.models.insert(0, dict(candidate("agy", "gemini-helium", "high"), speed="fast"))
+        failure = provider_runner.ProviderFailure("Unavailable", "unsupported", stage="preflight")
+        failure.diagnostic = {"stage": "preflight", "reason": "Unsupported speed", "private": "sensitive"}
+        for flag in ("--managed", "--native"):
+            with self.subTest(flag=flag), patch.object(workflow, "run", side_effect=[failure, "Notes.", answer()]) as run:
+                result = self.run_workflow("review", "1", flag, "--brief", str(self.review_brief))
+                prompt = delivered_bytes(result["input"]).decode() if flag == "--native" else run.call_args.args[3]
+                self.assertIn("Notes.", prompt)
+                self.assertNotIn("Unsupported speed", prompt)
+                self.assertEqual(result["assignment_summary"]["failures"], [
+                    {"provider": "agy", "category": "unsupported", "stage": "preflight", "reason": "Unsupported speed"}])
 
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""

@@ -106,6 +106,8 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
     provenance = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
                   "bytes": len(summary.encode("utf-8")), "route": output["route"],
                   "usage": output["diagnostics"].get("usage")}
+    if output.get("failures"):
+        provenance["failures"] = [workflow.diagnostic_path(item) for item in output["failures"]]
     if issues := tool_issue_fields(output["diagnostics"].get("provider_tool_issues")):
         provenance["provider_tool_issues"] = issues
     if entries := output["diagnostics"].get("tool_diagnostics"):

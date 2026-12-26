@@ -149,9 +149,18 @@ def check_route(config, route):
     identity = route_identity(config, route['api_provider'], route['provider'])
     if route.get('api_fingerprint') and route['api_fingerprint'] != identity['api_fingerprint']:
         raise AgentBoxError('External API definition changed after prepare; prepare a new route before execution')
-    if route['provider'] == 'freehand' and route.get('speed', 'inherit') != 'inherit':
+    check_freehand_speed(config, route)
+
+
+def check_freehand_speed(config, route):
+    """Inspection needs only the selected transport, even when the snapshot omits the key."""
+    if (route['provider'] != 'freehand' or route.get('speed', 'inherit') == 'inherit'
+            or not valid_name(route.get('api_provider'))):
+        return
+    spec = config.agents.external_apis.get(route['api_provider'])
+    if spec and spec.enabled:
         from .speed import launch_error
-        _, endpoint = connection(config, route['api_provider'], 'freehand')
+        endpoint = freehand.external_route(spec)
         if error := launch_error('freehand', route['speed'], transport=endpoint.provider):
             raise AgentBoxError(error)
 

@@ -376,6 +376,27 @@ class FreehandManagedTests(unittest.TestCase):
         with self.assertRaisesRegex(provider_runner.ProviderFailure, "Freehand Anthropic.*fast.*inherit"):
             provider_runner.preflight(dict(ROUTE, effort="default", speed="fast"))
 
+    def test_freehand_speed_warnings_use_the_supplied_transport_without_credentials_or_probes(self):
+        """Inspection can flag Anthropic in a rendered snapshot while Chat and the plan remain usable."""
+        settings = named_settings()
+        settings.workflow.enabled = True
+        api = settings.agents.external_apis["team-a"]
+        api.api_key = ""
+        settings.workflow.scout.models = [dict(ROUTE, speed=speed) for speed in ("inherit", "standard", "fast")]
+        settings.workflow.pins["worker"] = [dict(PLAN, speed="fast")]
+        with (patch.object(freehand, "keyed_connection") as key, patch.object(workflow, "preflight") as probe,
+              patch.object(config, "effective_config") as load):
+            self.assertEqual(workflow.candidate_preflight_issues(settings), [])
+            api.mcode.api_format = "openai-responses"
+            issues = workflow.candidate_preflight_issues(settings)
+            self.assertEqual(len(issues), 2)
+            for item, speed in zip(issues, ("standard", "fast")):
+                self.assertIn(f"freehand@team-a:role-model:high speed={speed}", item["candidate"])
+                self.assertRegex(item["reason"], f"Freehand Anthropic.*{speed}.*inherit")
+            key.assert_not_called()
+            probe.assert_not_called()
+            load.assert_not_called()
+
     def test_named_pins_tiers_and_saved_models_share_validation_and_billing_identity(self):
         """Freehand shares the selected endpoint's catalog without a separate subscription usage lookup."""
         spec, = launch_options.parse_spec("--worker", "freehand@team-a:role-model:high")
