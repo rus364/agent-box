@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_writes
 from .config import K3sConfig
-from .errors import AgentBoxError, LaunchRaced
+from .errors import AgentBoxError, LaunchRaced, retried
 from .host_podman import WORKSPACE_PATH_LABEL, settled_status, volume_state_label
 from . import migrations, networking, paths
 from .paths import cluster_admission_path
@@ -565,18 +565,24 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     Returns whether anything was running.
     """
     record = _admission(workspace_id)
-    container = inspect(workspace_id)
-    was_running = _running(container)
+
+    def inspect_status():
+        current = inspect(workspace_id)
+        if current is not None:
+            return settled_status(current, "k3s cluster") or "unknown state"
+
+    # A rollback owns only the start it already verified. Never wait to stop a replacement.
+    initial = inspect_status() if rollback else retried(inspect_status, LaunchRaced)
+    was_running = initial == "running"
+
     def stop_sidecar():
-        current = container
+        status = initial
         if was_running:
             _checked("stop", "--time=10", name(workspace_id))
-            current = inspect(workspace_id)
-        if current is not None:
-            status = settled_status(current, "k3s cluster")
-            if status not in {"exited", "stopped", "created", "configured", "initialized"}:
-                raise AgentBoxError(f"k3s: cannot confirm stop of {name(workspace_id)} "
-                                    f"({status or 'unknown state'}). Check local Podman and retry")
+            status = retried(inspect_status, LaunchRaced)
+        if status not in {None, "exited", "stopped", "created", "configured", "initialized"}:
+            raise AgentBoxError(f"k3s: cannot confirm stop of {name(workspace_id)} "
+                                f"({status}). Check local Podman and retry")
 
     # A disabled launch can stop a concurrent preparation before admission.
     # Only an admitted profile can withdraw ownership and revoke rollback.

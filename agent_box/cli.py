@@ -25,6 +25,11 @@ from .config import (
 from .errors import AgentBoxError
 from .paths import CLAUDE_HOME
 
+BOX_STOP = "agent-box [--workspace PATH] stop [--cluster-data] [--podman-data]"
+HOST_STOP = "agent-box --host [--workspace PATH] stop"
+CONFIG_SET = "agent-box config set --project|--personal|--global [--dry-run] (PATH=JSON | --reset PATH)..."
+WORKSPACES = "agent-box workspaces [(rm ID|PATH... | prune | revoke-recovery ID) [--yes]]"
+
 
 def die(message: str) -> NoReturn:
     print(f"agent-box: {message}", file=sys.stderr)
@@ -36,11 +41,16 @@ def usage_text() -> None:
     agents = "|".join(LAUNCH_AGENTS)
     external = "|".join(EXTERNAL_AGENTS)
     print(f"""Usage:
-  agent-box [OPTIONS] [{agents}|shell|doctor] [AGENT ARGS...]
+  agent-box [OPTIONS] [{agents}] [AGENT ARGS...]
   agent-box [OPTIONS] ext API [{external}] [AGENT ARGS...]
-  agent-box [--host] [--workspace PATH] attach [SESSION] | stop
+  agent-box [OPTIONS] shell [BASH ARGS...]
+  agent-box [OPTIONS] doctor
+  agent-box [--host] [--workspace PATH] attach [SESSION]
+  {BOX_STOP}
+  {HOST_STOP}
+  {WORKSPACES}
   agent-box config [--project | --personal | show | describe [PATH] | check [mcode|agy] | apply]
-  agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]...
+  {CONFIG_SET}
   agent-box config proposal [apply | discard]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
   agent-box usage --panel
@@ -80,8 +90,9 @@ Sessions:
   stop [--cluster-data] [--podman-data]
                           Remove the box and its sessions and stop its k3s cluster; --cluster-data also
                           deletes the cluster's data, --podman-data the nested Podman data even when
-                          box.podman.persistent_data keeps it; with --host, this project's host sessions
-  workspaces [rm ID|PATH... | prune] [--yes]
+                          box.podman.persistent_data keeps it
+  --host stop             End this project's host sessions
+  workspaces [(rm ID|PATH... | prune) [--yes]]
                           Every project's box, k3s cluster, nested Podman data and state on this host;
                           rm deletes all of it for the named workspaces, prune for every workspace
                           whose directory is gone; both confirm first unless --yes
@@ -157,7 +168,7 @@ COMMAND_HELP = {
     "notify": "Usage: agent-box notify test\nSend a test Telegram notification.\n"
               "notify claude|codex|agy|freehand are entry points for notification hooks.",
     "config": "Usage: agent-box config [--project | --personal | show | describe [PATH] | check [mcode|agy] | apply]\n"
-              "       agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]...\n"
+              f"       {CONFIG_SET}\n"
               "       agent-box config proposal [apply | discard]\n"
               "Without arguments: interactive setup. See agent-box help for each form.",
     "selftest": "Usage: agent-box selftest\nFast checks without Podman.",
@@ -167,13 +178,15 @@ COMMAND_HELP = {
     "rebuild": "Usage: agent-box rebuild\nPull the base image and rebuild with refreshed tools.",
     "uninstall": "Usage: agent-box uninstall [--purge] [--yes]\nRemove agent-box integrations and every box.\n"
                  "--purge also deletes config, state and listed Podman volumes; --yes skips its confirmation.",
-    "workspaces": "Usage: agent-box workspaces [rm ID|PATH... | prune | revoke-recovery ID] [--yes]\n"
+    "workspaces": f"Usage: {WORKSPACES}\n"
                   "List or delete every project's box, k3s cluster, nested Podman data and state on this host.",
     "attach": "Usage: agent-box [--host] [--workspace PATH] attach [SESSION]\n"
               "Reattach to a detached session; detach with C-\\ d.",
-    "stop": "Usage: agent-box [--host] [--workspace PATH] stop [--cluster-data] [--podman-data]\n"
-            "Remove the box and its sessions and stop its k3s cluster; with --host, this project's host sessions.\n"
-            "--cluster-data also deletes the cluster's data, --podman-data the nested Podman data.",
+    "stop": f"Usage: {BOX_STOP}\n"
+            f"       {HOST_STOP}\n"
+            "Remove the box and its sessions and stop its k3s cluster.\n"
+            "--cluster-data also deletes the cluster's data, --podman-data the nested Podman data.\n"
+            "--host stop ends this project's host sessions.",
     "ext": f"Usage: agent-box [--host] ext API [{'|'.join(EXTERNAL_AGENTS)}] [AGENT ARGS...]\n"
            "Start an agent against an enabled external API provider.",
     "shell": "Usage: agent-box [OPTIONS] shell [BASH ARGS...]\nOpen a shell in this workspace's box.\n"
@@ -657,7 +670,7 @@ def config_describe(prefix: str = "") -> None:
     print("]}")
 
 
-CONFIG_SET_USAGE = "expected: agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]..."
+CONFIG_SET_USAGE = f"expected: {CONFIG_SET}"
 CONFIG_PROPOSAL_USAGE = "expected: agent-box config proposal [apply | discard]"
 
 

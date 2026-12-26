@@ -16,6 +16,7 @@ from agent_box import (
     statusline, usage,
 )
 from agent_box.config import AGENT_PROXY_FILE, Config
+from agent_box.errors import SharedFileConflict
 from agent_box.usage_config import Layout
 from agent_box.workspace import Workspace
 from test_external_config import agy_config
@@ -41,6 +42,20 @@ class AgyUsageTests(unittest.TestCase):
         return subprocess.CompletedProcess([], 0, json.dumps({
             "quota": {"gemini-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 600}},
         }), "")
+
+    def test_a_save_during_usage_rechecks_billing_and_identity_without_repeating_the_query(self):
+        """A login can be saved on either side of the live probe. Redraws cannot wait for a save."""
+        conflict = SharedFileConflict("concurrent save")
+        with (mock.patch.object(agy, "native_model_provider", side_effect=[conflict, None]),
+              mock.patch.object(usage, "_agy_file_identity", side_effect=[conflict, "same", conflict, "same"]),
+              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run,
+              mock.patch("time.sleep")):
+            self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+            run.assert_called_once()
+        with (mock.patch.object(agy, "native_model_provider", side_effect=conflict),
+              mock.patch("time.sleep") as pause):
+            self.assertFalse(usage.usage_snapshot("agy", _cache_only=True)["fresh"])
+            pause.assert_not_called()
 
     def test_cli_quota_preserves_both_pools_and_untouched_windows(self):
         """The CLI and cache preserve both pools, exact percentages and partial quotas."""

@@ -1437,12 +1437,32 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                     edited = True
                 exchange(staged, destination)
 
-            with (mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
+            with (mock.patch.object(runtime, "retire_abandoned_host_environments", return_value=["handoff failed"]),
+                  mock.patch("agent_box.delegation_grant.reconcile", side_effect=AgentBoxError("grant failed")),
+                  mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(self._uninstall(), 1)
             self.assertIn("changed during apply", output.getvalue())
+            self.assertIn("handoff failed", output.getvalue())
+            self.assertIn("grant failed", output.getvalue())
             self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in files], original)
         self.assertEqual(settings.read_text(), '{"edited":true}\n')
+
+    def test_a_late_minimax_save_reports_an_earlier_account_failure(self):
+        """An interrupted account scan must name the profiles already found to need repair."""
+        from agent_box import mcode_bridge as bridge
+
+        self._installed_state()
+        second = self.root / "second"
+        second.mkdir()
+        with (mock.patch.object(bridge, "selected_directory", return_value=self.root / "first"),
+              mock.patch.object(bridge.mcode, "native_profile_paths", return_value=[second]),
+              mock.patch.object(bridge, "cleanup_profile",
+                                side_effect=[["first profile preserved"], bridge.SharedFileConflict("second save")]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self._uninstall(), 1)
+        self.assertIn("first profile preserved", output.getvalue())
+        self.assertIn("second save", output.getvalue())
 
     def test_package_refresh_and_first_desktop_registration_wait_for_uninstall(self):
         """While purge awaits the operator, neither startup path can reinstall shared files."""

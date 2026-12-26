@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import io
+from itertools import chain, repeat
 import json
 import os
 from pathlib import Path
@@ -668,6 +669,33 @@ input()
             published = hooks.read_bytes()
             self.assertIn(str(hook_marker), str(bridge.check_profile()[1]))
             self.assertEqual(hooks.read_bytes(), published)
+
+    def test_a_save_during_check_or_plain_launch_retries_without_registering_a_browser(self):
+        """A launch can read both files even when it requests no hooks or browsers."""
+        before = self.registry.read_bytes()
+        for check in (True, False):
+            saving = bridge.SharedFileConflict("saving")
+            with (self.subTest(check=check), mock.patch.object(bridge, "selected_directory", return_value=self.root),
+                  mock.patch.object(bridge.atomicio, "read_shared_file", wraps=bridge.atomicio.read_shared_file,
+                                    side_effect=chain([saving, mock.DEFAULT, saving], repeat(mock.DEFAULT))),
+                  mock.patch("time.sleep") as pause):
+                if check:
+                    self.assertEqual(bridge.check_profile(), (self.root, []))
+                else:
+                    with bridge.registrations(self.root, (), launch={}) as report:
+                        self.assertEqual(report, [])
+                self.assertEqual(pause.call_count, 2)
+                self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_a_late_hook_save_keeps_the_registry_error_for_the_same_account(self):
+        """Cleanup may discover a broken registration before a second file interrupts retirement."""
+        self.registry.write_text("[")
+        bridge.pending_registration(self.registry).symlink_to(self.registry.name)
+        with (mock.patch.object(bridge, "reconcile_hooks", side_effect=bridge.SharedFileConflict("hook save")),
+              self.assertRaises(bridge.SharedFileConflict) as failure):
+            runtime.apply_config(None, mcode_session=(self.root, (), (), True))
+        self.assertIn("hook save", str(failure.exception))
+        self.assertIn(str(self.registry), str(failure.exception))
 
     def test_check_uses_the_saved_account_before_inspecting_registration_conflicts(self):
         """A clean shell profile cannot prove browser availability in the launch profile."""

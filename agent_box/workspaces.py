@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import k3s, links, runtime
+from .cli import WORKSPACES
 from .errors import AgentBoxError
 
 WORKSPACE_ID = re.compile(r"[0-9a-f]{16}")
-USAGE = "usage: agent-box workspaces [rm ID|PATH... | prune | revoke-recovery ID] [--yes]"
+USAGE = f"usage: {WORKSPACES}"
 
 
 @dataclass

@@ -360,6 +360,27 @@ class UsageFormattingTests(unittest.TestCase):
 
 
 class MiniMaxLoginTests(unittest.TestCase):
+    def test_billing_and_login_share_one_retry_budget_and_redraws_never_wait(self):
+        """A replacement billing file can select an API key between login attempts."""
+        from pathlib import Path
+        from agent_box import mcode_account, runtime
+        from agent_box.config import Config
+        from agent_box.errors import SharedFileConflict
+
+        for cache_only in (False, True):
+            reads = [SharedFileConflict("billing changed"), (None, None), (b"new source", None)]
+            with (self.subTest(cache_only=cache_only), mock.patch("time.sleep") as pause,
+                  mock.patch.object(runtime, "runtime_config_base", return_value=Config()),
+                  mock.patch.object(mcode_account, "configured_environment", return_value={}),
+                  mock.patch.object(mcode_account, "profile_directory", return_value=Path("/nonexistent")),
+                  mock.patch.object(mcode_account, "read_shared_file", side_effect=reads),
+                  mock.patch.object(mcode_account, "billing_key", side_effect=[None, "api-key"]),
+                  mock.patch.object(mcode_account, "login", side_effect=SharedFileConflict("refreshing")) as login):
+                snapshot = usage.usage_snapshot("mcode", _cache_only=cache_only)
+            self.assertIn("billing changed" if cache_only else "API-key billing", snapshot["error"])
+            self.assertEqual(pause.call_count, 0 if cache_only else 2)
+            self.assertEqual(login.call_count, 0 if cache_only else 1)
+
     def test_a_renewal_in_progress_is_waited_for_except_on_a_redraw(self):
         """mcode writes its renewal in two files; a redraw keeps its cache instead of sleeping."""
         from pathlib import Path

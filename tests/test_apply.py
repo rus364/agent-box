@@ -1888,6 +1888,90 @@ class ApplyConfigTests(unittest.TestCase):
             runtime.apply_config(Config())
         sync.assert_called_once()
 
+    def test_a_competing_profile_writer_only_delays_apply_while_it_holds_the_directory(self):
+        """A workspace has no host package lock. Recheck the shared lock before writing any roles."""
+        directory = runtime.CODEX_HOME / "agents"
+        directory.mkdir(parents=True)
+        profile = directory / "ab-worker-1.toml"
+        fd = os.open(directory, os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with (mock.patch("time.sleep") as pause, mock.patch.object(runtime, "warn"),
+              self.assertRaisesRegex(ProfileRefreshError, "busy")):
+            runtime.apply_config(self._fully_enabled())
+        self.assertEqual(pause.call_count, 2)
+        self.assertFalse(profile.exists())
+        with (mock.patch("time.sleep", side_effect=lambda _: fcntl.flock(fd, fcntl.LOCK_UN)) as pause,
+              mock.patch.object(runtime, "warn")):
+            runtime.apply_config(self._fully_enabled())
+        pause.assert_called_once()
+        self.assertIn("chosen-model", profile.read_text())
+
+    def test_a_profile_save_before_reconciliation_rechecks_ownership(self):
+        """A single save must leave the user's edit in place without deferring every native role."""
+        config = self._fully_enabled()
+        runtime.apply_config(config)
+        path = runtime.CODEX_HOME / "agents/ab-worker-1.toml"
+        marker = path.with_name(path.name + ".agent-box")
+        with self.editor_save(path), mock.patch("time.sleep", side_effect=lambda _: marker.unlink()):
+            report = runtime.apply_config(Config())
+        self.assertIn(f"Preserved user-owned or edited agent profile: {path}", report)
+        self.assertIn("chosen-model", path.read_text())
+        with self.editor_save(path, contents=b"# mine\n"):
+            report = runtime.apply_config(config)
+        self.assertIn(f"Preserved user-owned or edited agent profile: {path}", report)
+        self.assertEqual(path.read_bytes(), b"# mine\n")
+
+    def test_a_later_failure_keeps_independent_profile_and_desktop_errors_visible(self):
+        """A broken menu, native profile or Codex config must not hide an earlier repair."""
+        config = self._fully_enabled()
+        config_module.save_config(config)
+        toml = runtime.CODEX_HOME / "config.toml"
+        toml.parent.mkdir(parents=True)
+        toml.write_text("model = [\n")
+        hooks = paths.agy_hooks_path()
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text("[")
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            with self.assertRaises(AgentBoxError) as failure:
+                upgrades.reconcile(force=True)
+        for message in (log.getvalue(), str(failure.exception)):
+            self.assertIn(str(toml), message)
+            self.assertIn(str(hooks), message)
+        self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+        with (mock.patch("agent_box.agent_profiles.sync", side_effect=ProfileRefreshError("role problem")),
+              self.assertRaisesRegex(ProfileRefreshError, "role problem") as failure):
+            runtime.apply_config(config)
+        self.assertIn(str(hooks), str(failure.exception))
+        self.assertIn(str(toml), str(failure.exception))
+
+    def test_a_desktop_failure_keeps_collected_repairs_from_all_earlier_steps(self):
+        """Desktop registration errors and failed host checks can precede a fatal hook error."""
+        config = self._fully_enabled()
+        config.host.herdr_desktop = True
+        toml = runtime.CODEX_HOME / "config.toml"
+        toml.parent.mkdir(parents=True)
+        toml.write_text("model = [\n")
+        profile = paths.agy_state_root(self.state, "0123456789abcdef")
+        profile.mkdir(parents=True)
+        self.claude.mkdir(parents=True)
+        settings = self.claude / "settings.json"
+        settings.write_text("[")
+        with (mock.patch.object(runtime.herdr, "remembered_registrations",
+                                side_effect=lambda *args, errors: errors.append("broken registration") or {}),
+              self.assertRaises(HerdrApplyError) as failure):
+            runtime.apply_config(config)
+        message = str(failure.exception)
+        for detail in (str(toml), "Podman is unavailable", "broken registration", str(settings)):
+            self.assertIn(detail, message)
+        with (mock.patch.object(runtime, "sync_tracker_runtime", side_effect=PermissionError(13, "Permission denied")),
+              self.assertRaises(AgentBoxError) as failure):
+            upgrades.reconcile(force=True)
+        self.assertIn(str(toml), str(failure.exception))
+        self.assertIn("Permission denied", str(failure.exception))
+
     def test_broken_codex_config_does_not_block_other_launches(self):
         """A Claude launch has no use for the Codex file, so its repair is deferred and retried, not demanded."""
         saved = self._enabled()

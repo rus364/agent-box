@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
-from .errors import AgentBoxError, SharedFileConflict, retried
+from .errors import AgentBoxError, FILE_RACE_DELAYS, SharedFileConflict, retried
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
 from . import agy, mcode_account, paths, usage_auth, usage_display
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
@@ -767,6 +767,12 @@ def _agy_display(payload, *, allow_refresh=True, report=None):
     return _agy_segments(windows, time.time())
 
 
+def _usage_read(operation, cache_only):
+    """Redraws never wait for a save. An account change during renewal must stay visible."""
+    return retried(operation, SharedFileConflict, delays=() if cache_only else FILE_RACE_DELAYS,
+                   lasting=mcode_account.RenewalConflict)
+
+
 def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
     from .runtime import (
         PROVIDER_API_KEY_ENV, provider_transport_environment, runtime_config_base,
@@ -781,11 +787,11 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
         if bundled and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
         env = dict(os.environ)
-        if agy.native_model_provider() == "gemini":
+        if _usage_read(agy.native_model_provider, cache_only) == "gemini":
             if not agy.native_api_key(config, env, bundled=bundled):
                 raise AgentBoxError(agy.API_KEY_REQUIRED)
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
-        identity = _agy_file_identity()
+        identity = _usage_read(_agy_file_identity, cache_only)
         cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else _agy_native_cache()
         try:
             saved = _read_usage_cache(cache, bounded=True)[0] if cache_only else read_json(cache)
@@ -800,7 +806,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
         complete = bool(cached_windows) and all(current_window(window, now) for window in cached_windows)
         # Without a token file only a redraw may trust the cache; other callers verify the account first.
         if (not no_cache and complete and 0 <= now - observed < ttl and (identity or cache_only)
-                and identity == _agy_file_identity()):
+                and identity == _usage_read(_agy_file_identity, cache_only)):
             return {"provider": "agy", "fresh": True, "source": "cache", "observed_at": observed,
                     "windows": cached_windows}
         if cache_only:
@@ -847,7 +853,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
         after = agy.oauth_status_fingerprint(executable, env) if status is not None else None
         if after == agy.UNKNOWN_LOGIN:
             raise AgentBoxError(login_check_failed)
-        if identity != _agy_file_identity() or after != status:
+        if identity != _usage_read(_agy_file_identity, cache_only) or after != status:
             discard_cached_quota()
             # Its quota belongs to neither account: ask again for the one signed in now.
             if lookups > 1:
@@ -869,7 +875,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
 
     if cached_windows:
         try:
-            if (identity is None and not status) or identity != _agy_file_identity():
+            if (identity is None and not status) or identity != _usage_read(_agy_file_identity, cache_only):
                 cached_windows = []
         except (AgentBoxError, OSError, ValueError):
             cached_windows = []
@@ -1027,15 +1033,15 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             config = runtime_config_base()
             environment = mcode_account.configured_environment(config)
             directory = mcode_account.profile_directory(environment)
-            raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
-            if mcode_account.billing_key(raw or b"", environment):
-                raise AgentBoxError("API-key billing has no Token Plan quota")
-            # mcode publishes a renewal in two files; a read between them is worth repeating,
-            # except on a status redraw, which must not wait.
-            login = retried(lambda: mcode_account.login(directory, environment, allow_refresh=allow_refresh,
-                                                        allow_expired=_cache_only),
-                            SharedFileConflict, delays=() if _cache_only else (0.2, 1.0),
-                            lasting=mcode_account.RenewalConflict)
+
+            def subscription_login():
+                # A save between reads can switch from a subscription to API-key billing.
+                raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
+                if mcode_account.billing_key(raw or b"", environment):
+                    raise AgentBoxError("API-key billing has no Token Plan quota")
+                return mcode_account.login(directory, environment, allow_refresh=allow_refresh, allow_expired=_cache_only)
+
+            login = _usage_read(subscription_login, _cache_only)
         except (OSError, AgentBoxError, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, AgentBoxError) else "cannot read billing source"
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,

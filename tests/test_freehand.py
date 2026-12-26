@@ -43,7 +43,7 @@ class FreehandCommandTests(TestCase):
         self.assertIn("freehand", config.AGENT_PROVIDERS)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.usage_text()
-        self.assertIn("|freehand|shell", output.getvalue())
+        self.assertRegex(output.getvalue(), r"agent-box \[OPTIONS\] \[.*\bfreehand\b.*\] \[AGENT ARGS")
         self.assertIn("--freehand-state", output.getvalue())
 
     def test_explicit_agent_keeps_native_options_out_of_launcher_parsing(self):
@@ -225,6 +225,27 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(env, {variable: SECRET})
                 with self.assertRaisesRegex(AgentBoxError, "agent-box ext team-a freehand --resume " + SESSION_ID):
                     self.prepare_named(*args, name="team_a")
+
+    def test_a_save_during_resume_rechecks_the_session_before_granting_a_key(self):
+        """The retry still needs the saved connection to match the one supplying the key."""
+        self.named()
+        self.session()
+        for name in ("team-a", "team_a"):
+            with (self.subTest(name=name), mock.patch("time.sleep") as pause,
+                  mock.patch.object(freehand, "read_shared_file", wraps=freehand.read_shared_file,
+                                    side_effect=[freehand.SharedFileConflict("saving"), mock.DEFAULT, mock.DEFAULT])):
+                if name == "team-a":
+                    command, _ = self.prepare_named("--resume", SESSION_ID, name=name)
+                    self.assertEqual(command[-2:], ["--resume", SESSION_ID])
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "belongs to connection team-a"):
+                        self.prepare_named("--resume", SESSION_ID, name=name)
+                pause.assert_called_once()
+        with (mock.patch("time.sleep") as pause,
+              mock.patch.object(freehand, "read_shared_file", side_effect=freehand.SharedFileConflict("saving")),
+              self.assertRaisesRegex(AgentBoxError, "Freehand session metadata")):
+            self.prepare_named("--resume", SESSION_ID, name="team-a")
+        self.assertEqual(pause.call_count, 2)
 
     def test_named_resume_keeps_the_session_model_unless_one_is_given(self):
         """Freehand applies --model to a resumed session; a connection default would switch it silently."""

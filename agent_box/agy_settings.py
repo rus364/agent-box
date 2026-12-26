@@ -604,12 +604,24 @@ def clear_workspace_setup(root):
 def check_profile(root=None):
     from . import agy_bridge
     from .config import effective_config, session_snapshot_only
+    from .runtime import retry_shared_change
 
     warnings, errors = [], []
     config = effective_config(include_project=False)
     check_saved_permissions = (root is None and not getattr(config, "_session_container", False)
                                and not session_snapshot_only())
     root = paths.CONTAINER_AGY_ROOT if root is None else root
+
+    def snapshot(path, marker):
+        with _locked(root, path, create=False) as locked:
+            if not locked:
+                return None
+            if marker is None:
+                return agy_bridge._read_registry(path, settle=False)[0], None
+            content, original, _ = _read(path)
+            owned, _, _ = _ownership(marker, path, original, settle=False)
+            return content, owned
+
     for name, path, marker in (
         ("settings", paths.agy_settings_path(root), paths.agy_permissions_marker_path(root)),
         ("hooks", paths.agy_hooks_path(root), paths.agy_hooks_marker_path(root)),
@@ -617,14 +629,10 @@ def check_profile(root=None):
         ("skills", paths.agy_skills_config_path(root), paths.agy_skills_marker_path(root)),
     ):
         try:
-            with _locked(root, path, create=False) as locked:
-                if not locked:
-                    continue
-                if marker is None:
-                    content, _, _, _ = agy_bridge._read_registry(path, settle=False)
-                else:
-                    content, original, _ = _read(path)
-                    owned, _, _ = _ownership(marker, path, original, settle=False)
+            checked = retry_shared_change(snapshot, path, marker)
+            if checked is None:
+                continue
+            content, owned = checked
             if name == "settings":
                 _permissions(content, path)
                 statusline = content.get("statusLine")

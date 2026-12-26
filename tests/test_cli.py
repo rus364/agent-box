@@ -299,6 +299,21 @@ class LaunchOptionDispatchTests(unittest.TestCase):
         for command in cli.NON_RUNTIME - {"-h", "--help"}:
             self.assertRegex(output.getvalue(), rf"\b{command}\b")
 
+    def test_help_separates_host_stop_and_other_forms_with_different_arguments(self):
+        """Only a box stop can delete volumes. Listing workspaces takes no confirmation flag."""
+        from agent_box import cli, workspaces
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.usage_text()
+        for text in (output.getvalue(), cli.command_help(["stop", "--help"])):
+            self.assertRegex(text, r"(?m)agent-box --host \[--workspace PATH\] stop$")
+            self.assertRegex(text, r"(?m)agent-box \[--workspace PATH\] stop \[--cluster-data\] \[--podman-data\]$")
+        self.assertRegex(output.getvalue(), r"(?m)agent-box \[OPTIONS\] doctor$")
+        self.assertIn("shell [BASH ARGS...]", output.getvalue())
+        for text in (output.getvalue(), cli.command_help(["workspaces", "--help"]), workspaces.USAGE):
+            self.assertIn("workspaces [(rm ID|PATH... | prune | revoke-recovery ID) [--yes]]", text)
+        for text in (output.getvalue(), cli.command_help(["config", "--help"]), cli.CONFIG_SET_USAGE):
+            self.assertIn("(PATH=JSON | --reset PATH)...", text)
+
 
 class HostSessionDispatchTests(unittest.TestCase):
     def test_host_attach_and_stop_never_dispatch_to_container_commands(self):

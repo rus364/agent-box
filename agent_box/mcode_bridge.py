@@ -238,8 +238,9 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
 
 
 def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None,
-              active_scout=None, *, check=False):
-    report = []
+              active_scout=None, retry_reads=True, *, check=False, report=None):
+    if report is None:
+        report = []
 
     def reconcile_scout():
         from .agent_profiles import sync_mcode
@@ -274,9 +275,9 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             if only_pending and not pending:
                 continue
             if filename == "mcp.json":
-                report.extend(reconcile_servers(directory, names, retiring, check, added=added))
+                report.extend(reconcile_servers(directory, names, retiring, check, added=added, retry=retry_reads))
             else:
-                report.extend(reconcile_hooks(directory, events, retiring, check))
+                report.extend(reconcile_hooks(directory, events, retiring, check, retry=retry_reads))
             if retiring and not wanted and pending and not check:
                 atomicio.retire_shared_symlink(marker, lambda dest: dest == filename)
         except SharedFileConflict:
@@ -397,9 +398,10 @@ def handler_count(hooks):
     return count
 
 
-def reconcile_hooks(directory, events, retiring, check):
+def reconcile_hooks(directory, events, retiring, check, *, retry):
+    from .runtime import retry_shared_change
     path = directory / "hooks.json"
-    data, info = atomicio.read_shared_file(path)
+    data, info = retry_shared_change(atomicio.read_shared_file, path, retry=retry)
     if data is not None and len(data) > HOOK_BYTES:
         # Reformatting an ignored file could activate unrelated commands.
         raise ValueError("hook settings exceed 256 KiB")
@@ -441,11 +443,11 @@ def reconcile_hooks(directory, events, retiring, check):
     return report
 
 
-def reconcile_servers(directory, names, retiring, check, *, added=None, scope=None):
+def reconcile_servers(directory, names, retiring, check, *, added=None, scope=None, retry=False):
     """Only the last launch removes exact registrations. Preserve edited entries."""
-    from .runtime import BROWSER_MCP_SERVER_NAME
+    from .runtime import BROWSER_MCP_SERVER_NAME, retry_shared_change
     path = directory / "mcp.json"
-    data, info = atomicio.read_shared_file(path)
+    data, info = retry_shared_change(atomicio.read_shared_file, path, retry=retry)
     doc = atomicio.parse_shared_json(data) if data is not None else {}
     if not isinstance(doc, dict) or not isinstance(doc.setdefault("mcpServers", {}), dict):
         raise ValueError("expected an mcpServers object")
@@ -608,13 +610,13 @@ def check_profile():
 
 
 def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None,
-                  preserved=None, active_scout=None):
+                  preserved=None, active_scout=None, retry_reads=True):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
         notices = [] if preserved is not None else None
-        session = (pinned, names, events, retiring, skills, only_pending, scout, notices, active_scout)
+        session = (pinned, names, events, retiring, skills, only_pending, scout, notices, active_scout, retry_reads)
         report = runtime.apply_config(None, mcode_session=session)
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
@@ -629,7 +631,10 @@ def cleanup_profile(directory, *, only_pending=False, preserved=None):
         # Opening without O_CREAT distinguishes an absent lock from an
         # inaccessible one even where Path.exists() suppresses both errors.
         with profile_lock(directory, create=False) as (folder, lock):
-            return apply_profile(directory, folder, only_pending=only_pending, preserved=preserved) if idle(lock) else []
+            if not idle(lock):
+                return []
+            # Host apply already retries the whole scan. Uninstall stops on a contested file.
+            return apply_profile(directory, folder, only_pending=only_pending, preserved=preserved, retry_reads=False)
     except (FileNotFoundError, BlockingIOError):
         return []
     except SharedFileConflict:
@@ -662,7 +667,11 @@ def cleanup_profiles(state_root, config=None, *, preserved=None):
     report = []
 
     def cleanup(directory, *, only_pending=False):
-        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved))
+        try:
+            report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved))
+        except SharedFileConflict as exc:
+            exc.add_report(report)
+            raise
 
     try:
         selected = selected_directory(environment=mcode_account.configured_environment(config))

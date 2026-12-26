@@ -13,7 +13,7 @@ from . import paths
 from .atomicio import json_bytes, read_shared_file, retire_shared_file, write_shared_text
 from .config import TIERED_ROLES, TIERS
 from .delegation import profile_instructions
-from .errors import AgentBoxError, ProfileRefreshError, SharedFileConflict
+from .errors import AgentBoxError, FILE_RACE_DELAYS, ProfileRefreshError, SharedFileConflict, retried
 from .external_config import has_toml_spelling, toml_string
 from .speed import configuration_error, native_limitation
 
@@ -205,13 +205,24 @@ def _report_survivors(path, marker, messages):
 
 def reconcile_file(path, content, messages, *, temporary=False, check=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
+    from .runtime import retry_shared_change
+
     marker = path.with_name(path.name + ".agent-box")
-    saved, stamp = read_shared_file(marker, preserve_special=True)
-    digests = ownership_digests(saved)
-    if temporary and content is None and not digests:
+
+    def snapshot():
+        # A new save can withdraw ownership as well as replace the profile.
+        saved, stamp = read_shared_file(marker, preserve_special=True)
+        digests = ownership_digests(saved)
+        if temporary and content is None and not digests:
+            return None
+        original, info = read_shared_file(path, preserve_special=True)
+        return saved, stamp, digests, original, info
+
+    observed = retry_shared_change(snapshot)
+    if observed is None:
         _report_survivors(path, marker, messages)
         return
-    original, info = read_shared_file(path, preserve_special=True)
+    saved, stamp, digests, original, info = observed
     current = hashlib.sha256(original).hexdigest() if original is not None else None
     # A marker without its file is an interrupted creation/removal.
     intact = bool(digests) and (current in digests or info is None)
@@ -446,9 +457,16 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
         # The host package lock is absent in a workspace. Both writers
         # share this inode and must serialize discovery through final digest.
         try:
-            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            retried(lambda: fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB),
+                    BlockingIOError, delays=FILE_RACE_DELAYS)
         except BlockingIOError:
             raise ProfileRefreshError(f"Profile directory busy: {directory}. Retry agent-box config apply.") from None
+
+        def verify_directory():
+            if not _still_named(((directory.parent, home), (directory, folder))):
+                raise ProfileRefreshError(f"Profile directory changed: {directory}. Retry agent-box config apply.")
+
+        verify_directory()
         for name in sorted(os.listdir(folder)):
             if name.startswith("ab-") and name.endswith(suffix + ".agent-box"):
                 profiles.setdefault(name.removesuffix(".agent-box"), None)
@@ -462,8 +480,7 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
             except (AgentBoxError, OSError) as exc:
                 conflicts.append(str(exc).replace(str(pinned), str(directory)))
         messages.extend(line.replace(str(pinned), str(directory)) for line in report)
-        if not _still_named(((directory.parent, home), (directory, folder))):
-            raise ProfileRefreshError(f"Profile directory changed: {directory}. Retry agent-box config apply.")
+        verify_directory()
 
 
 def sync(config, codex_home, claude_home, *, retire=True):

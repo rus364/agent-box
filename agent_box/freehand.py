@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import agy, image_build, paths
 from .atomicio import read_shared_file
-from .errors import AgentBoxError, SharedFileConflict
+from .errors import AgentBoxError, FILE_RACE_DELAYS, SharedFileConflict, retried
 from .external_config import FREEHAND_EFFORTS as EFFORTS, Endpoint, anthropic_base, valid_name
 from .mounts import inspected_bind_mounts, verify_mounted_object
 
@@ -242,14 +242,21 @@ def session_configs(selector, cwd):
             if not isinstance(saved.get("provider"), str):
                 raise ValueError
             yield path.name, saved
-    except (OSError, ValueError, SharedFileConflict, RecursionError):
-        raise AgentBoxError("Cannot verify Freehand session metadata. Use --resume ID from agent-box freehand sessions.") from None
+    except (OSError, ValueError, SharedFileConflict, RecursionError) as exc:
+        error = SharedFileConflict if isinstance(exc, SharedFileConflict) else AgentBoxError
+        raise error("Cannot verify Freehand session metadata. Use --resume ID from agent-box freehand sessions.") from None
 
 
 def resume_arguments(call, *, name="", route=None, cwd=None, original=None):
     arguments = original if original is not None else call.arguments
     if call.resume is None or call.info or not name and not call.resume:
         return arguments
+    # A concurrent save can change the matching sessions as well as their accounts.
+    return retried(lambda: _verified_resume(call, name, route, cwd, arguments), SharedFileConflict,
+                   delays=FILE_RACE_DELAYS)
+
+
+def _verified_resume(call, name, route, cwd, arguments):
     checked = False
     for session_id, saved in session_configs(call.resume, cwd or Path.cwd()):
         if call.resume:

@@ -4,6 +4,13 @@ import time
 class AgentBoxError(RuntimeError):
     """A user-facing error; the CLI prints its message and exits(1)."""
 
+    def add_report(self, lines):
+        """Keep earlier diagnostics without changing the exception type that decides retry or deferral."""
+        message = str(self)
+        reported = set(message.splitlines())
+        if missing := [line for line in dict.fromkeys(lines) if line not in reported]:
+            self.args = ("\n".join([message, *missing]),)
+
 
 class LaunchRaced(AgentBoxError):
     """Another command changed the workspace before this one started anything in it; starting over is safe."""
@@ -11,6 +18,8 @@ class LaunchRaced(AgentBoxError):
 
 #: The pauses before the second and third attempt at an action that lost a harmless race.
 RACE_DELAYS = (0.5, 2.0)
+#: An editor's save or a profile lock normally clears faster than a launch.
+FILE_RACE_DELAYS = (0.2, 1.0)
 
 
 def retried(action, races, report=None, delays=RACE_DELAYS, lasting=()):

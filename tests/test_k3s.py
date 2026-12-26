@@ -542,6 +542,21 @@ class EnsureTests(SidecarTestCase):
 
 
 class StopAndRemoveTests(SidecarTestCase):
+    def test_an_in_flight_transition_is_rechecked_before_stopping_or_releasing_the_owner(self):
+        """Podman may still be starting the sidecar or finishing the only requested stop."""
+        config = K3sConfig(enabled=True)
+        k3s.ensure(WID, config, self.state, self.root)
+        k3s.admit(self.root / WID, config)
+        with (mock.patch.object(k3s, "inspect", wraps=k3s.inspect,
+                                side_effect=[{"State": {"Status": "starting"}}, mock.DEFAULT,
+                                             {"State": {"Status": "stopping"}}, mock.DEFAULT]),
+              mock.patch("time.sleep") as pause):
+            self.assertTrue(k3s.stop(WID, config, self.state))
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(len(self.podman.did("stop")), 1)
+        self.assertIsNone(k3s.last_admission(WID)[1])
+        self.assertTrue(self.podman.volumes)
+
     def test_paused_and_unconfirmed_stops_preserve_the_original_owner_until_retry(self):
         """A paused kubelet may resume and cannot surrender its volume to another profile."""
         config = K3sConfig(enabled=True)

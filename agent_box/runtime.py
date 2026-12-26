@@ -47,7 +47,7 @@ from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AG
 from .config import AgentProxyConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FreehandRefreshError, HerdrApplyError,
+from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FILE_RACE_DELAYS, FreehandRefreshError, HerdrApplyError,
                      HerdrStateUnavailable, LaunchRaced, ProfileRefreshError, SharedFileConflict, retried)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
@@ -5947,14 +5947,10 @@ def _allow_host_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
 
-#: Shorter than a launch's pauses: an editor's save takes a moment.
-APPLY_RACE_DELAYS = (0.2, 1.0)
-
-
 def retry_shared_change(operation, *args, retry=True, **kwargs):
     """Retry before an integration collects errors as text. Uninstall keeps its original stop conditions."""
     return retried(lambda: operation(*args, **kwargs), SharedFileConflict, warn,
-                   delays=APPLY_RACE_DELAYS if retry else ())
+                   delays=FILE_RACE_DELAYS if retry else ())
 
 
 def apply_config(config: Config, **options) -> list[str]:
@@ -5963,23 +5959,39 @@ def apply_config(config: Config, **options) -> list[str]:
     Retries skip changes already made. Keep their messages even if a later step fails.
     """
     report: list[str] = []
+    deferred = []
+    agy_errors = []
+
+    def attempt():
+        # Completed changes survive a retry. Only the last attempt knows what still needs repair.
+        deferred.clear()
+        agy_errors.clear()
+        return _apply_config(config, report, deferred, agy_errors, **options)
+
     try:
         # A CLI saving its own settings meanwhile is routine, and every step here can be repeated.
         # Native profile errors include edits only the owner can resolve, and are deferred anyway.
         # A MiniMax registration rolls itself back and leaves the next step to its observer.
-        delays = () if options.get("mcode_session") is not None else APPLY_RACE_DELAYS
-        lines = retried(lambda: _apply_config(config, report, **options), SharedFileConflict, warn,
-                        delays=delays, lasting=ProfileRefreshError)
+        delays = () if options.get("mcode_session") is not None else FILE_RACE_DELAYS
+        lines = retried(attempt, SharedFileConflict, warn, delays=delays, lasting=ProfileRefreshError)
         return list(dict.fromkeys(lines))
-    except AgentBoxError as exc:
-        message = str(exc)
-        reported = set(message.splitlines())
-        if missing := [line for line in dict.fromkeys(report) if line not in reported]:
-            exc.args = ("\n".join([message, *missing]),)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        report.extend(error.pending for error in deferred if error is not exc)
+        if agy_errors and not isinstance(exc, AgyRefreshError):
+            report.extend(agy_errors)
+        if not isinstance(exc, AgentBoxError):
+            if not report:
+                raise
+            # A parser's exception can contain the value it failed to read.
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+            error = AgentBoxError(f"Could not apply configuration ({detail}). Check access and run agent-box config apply")
+            error.add_report(report)
+            raise error from exc
+        exc.add_report(report)
         raise
 
 
-def _apply_config(config: Config, report: list[str], *, session=False, saved_host=False,
+def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[str], *, session=False, saved_host=False,
                   desktop_first_use=False, desktop_only=False, desktop_app_dir=None, mcode_session=None,
                   agy_workspace=None, agy_skills_dir=None, agy_workflow_box=None,
                   agy_workspace_ready=False) -> list[str]:
@@ -6004,11 +6016,10 @@ def _apply_config(config: Config, report: list[str], *, session=False, saved_hos
     Returns the human-facing lines describing what happened, so every caller
     renders the same report instead of each narrating its own.
     """
-    agy_errors: list[str] = []
     apply_host = not session and _allow_host_apply(saved_host)
     agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
-        return mcode_bridge.reconcile(*mcode_session)
+        return mcode_bridge.reconcile(*mcode_session, report=report)
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True,
                                       report=report)
@@ -6075,7 +6086,6 @@ def _apply_config(config: Config, report: list[str], *, session=False, saved_hos
     profiles = {}
     saved = getattr(config, "_project_base", config)
     include_freehand = False
-    freehand_error = codex_error = None
     if not session:
         if not inside_box():
             # Freehand has one shared profile, so a host session can apply
@@ -6084,13 +6094,14 @@ def _apply_config(config: Config, report: list[str], *, session=False, saved_hos
             try:
                 _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
             except FreehandRefreshError as exc:
-                freehand_error = exc
+                deferred.append(exc)
+                include_freehand = False
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         try:
             report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
         except CodexRefreshError as exc:
-            codex_error = exc
+            deferred.insert(0, exc)
         if config.agents.codex.remote_control:
             from . import remote_control
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
@@ -6131,21 +6142,13 @@ def _apply_config(config: Config, report: list[str], *, session=False, saved_hos
                 agy_errors.extend(agy_bridge.cleanup(root, report=report, retry=True))
     # Shared homes use saved settings. A conflict in either profile must leave
     # the other usable, but neither failure can advance the package marker.
-    if include_freehand and freehand_error is None:
+    if include_freehand:
         try:
             _freehand_integrations(shared, report, removable=removable)
         except FreehandRefreshError as exc:
-            freehand_error = exc
+            deferred.append(exc)
     from . import agent_profiles
-    deferred = [error for error in (codex_error, freehand_error) if error is not None]
-    try:
-        report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
-    except ProfileRefreshError as exc:
-        if not deferred:
-            raise
-        raise ProfileRefreshError("\n".join([str(exc), *(error.pending for error in deferred)])) from exc
-    if len(deferred) > 1:
-        raise CodexRefreshError("\n".join([str(codex_error), freehand_error.pending]))
+    report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
     if deferred:
         raise deferred[0]
     check_agy_errors()
@@ -6176,6 +6179,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
     if report is None:
         report = []
     errors = []
+    agy_mount_errors = []
     try:
         profiles = {}
         if enabled and first_use:
@@ -6216,15 +6220,13 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                                   + ("" if statusline is not None else " (status line left untouched)"))
                 elif statusline is None:
                     report.append(f"status line left untouched in {settings}")
-        if manage:
-            agy_mount_errors = []
-            if _allow_host_apply(saved_host):
-                if agy_profiles is None:
-                    agy_profiles = agy_box_apply_targets(agy_mount_errors)
-                report.extend(herdr.reconcile_agy_hooks(enabled, paths.CONTAINER_AGY_ROOT, cleanup_errors=agy_errors))
-                for root, profile in agy_profiles.items():
-                    if not enabled or profile is not None:
-                        report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
+        if manage and _allow_host_apply(saved_host):
+            if agy_profiles is None:
+                agy_profiles = agy_box_apply_targets(agy_mount_errors)
+            report.extend(herdr.reconcile_agy_hooks(enabled, paths.CONTAINER_AGY_ROOT, cleanup_errors=agy_errors))
+            for root, profile in agy_profiles.items():
+                if not enabled or profile is not None:
+                    report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
         if manage or not (first_use or hooks_only):
             notifications = None if first_use or hooks_only else config.host.notifications.enabled
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(
@@ -6239,14 +6241,17 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
             else:
                 app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
                 herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, report=report, cleanup_errors=errors)
-            errors.extend(agy_mount_errors)
-        if errors:
-            raise AgentBoxError("; ".join(errors))
-    except HerdrApplyError:
+    except HerdrApplyError as exc:
+        exc.add_report([*errors, *agy_mount_errors])
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
         error = _DesktopFileConflict if isinstance(exc, SharedFileConflict) else HerdrApplyError
-        raise error(f"{exc}. Resolve the reported problem and run agent-box config apply") from exc
+        failure = error(f"{exc}. Resolve the reported problem and run agent-box config apply")
+        failure.add_report([*errors, *agy_mount_errors])
+        raise failure from exc
+    if errors or agy_mount_errors:
+        details = "; ".join([*errors, *agy_mount_errors])
+        raise HerdrApplyError(f"{details}. Resolve the reported problem and run agent-box config apply")
     return report
 
 
@@ -6319,12 +6324,14 @@ def uninstall_main(args: list[str]) -> int:
     try:
         with host_k3s.admission_lock(exclusive=True), mount_admission_lock(shared=False, timeout=5):
             done: list[str] = []
+            cleanup_errors: list[str] = []
+            profile_errors: list[str] = []
             try:
-                return _uninstall(purge, assume_yes, done)
-            finally:
+                return _uninstall(purge, assume_yes, done, cleanup_errors, profile_errors)
+            except BaseException:
                 # A retry finds these resources gone and could no longer name them.
-                for line in done:
-                    print(f"agent-box: {line}")
+                _report_uninstall(done, cleanup_errors, profile_errors)
+                raise
     except (SharedFileConflict, TimeoutError) as exc:
         print(f"agent-box: {exc}; rerun agent-box uninstall")
         return 1
@@ -6422,7 +6429,15 @@ def _uninstall_tree(root, *, remove, credentials=False, directory=None):
     return errors
 
 
-def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
+def _report_uninstall(done, cleanup_errors, profile_errors):
+    for line in done:
+        print(f"agent-box: {line}")
+    for line in (*cleanup_errors, *profile_errors):
+        print(f"agent-box: {line}; repair the file and rerun agent-box uninstall")
+
+
+def _uninstall(purge: bool, assume_yes: bool, done: list[str],
+               cleanup_errors: list[str], profile_errors: list[str]) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
     admissions = host_k3s.uninstall_admissions()
@@ -6464,7 +6479,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
 
     from . import upgrades
     herdr.retire_records()
-    cleanup_errors = retire_abandoned_host_environments()
+    cleanup_errors.extend(retire_abandoned_host_environments())
     upgrades.forget()
 
     for name in names:
@@ -6483,7 +6498,6 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
             done.append(message)
 
     settings = CLAUDE_HOME / "settings.json"
-    profile_errors = []
     include_freehand = os.path.lexists(paths.FREEHAND_HOME)
     _delegation_grants(False, done, include_freehand=include_freehand, cleanup_errors=profile_errors)
     try:
@@ -6532,7 +6546,6 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     if not credential_errors:
         done.append("removed retired notification credentials and rendered tracker, registry, kubeconfig and cloud CLI credentials")
     profile_errors.extend(credential_errors)
-    cleanup_errors.extend(profile_errors)
 
     if purge and profile_errors:
         print("Keeping agent-box configuration and state until profile cleanup succeeds.")
@@ -6595,11 +6608,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
                 if root == private:
                     with suppress(OSError):
                         private.parent.rmdir()
-    for line in done:
-        print(f"agent-box: {line}")
-    done.clear()
-    for line in cleanup_errors:
-        print(f"agent-box: {line}; repair the file and rerun agent-box uninstall")
+    _report_uninstall(done, cleanup_errors, profile_errors)
     print()
     print("Remaining, deliberately left for you:")
     if not purge:
@@ -6611,7 +6620,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
                   + " ".join(nested_podman_volume(w) for w in podman_data))
     print(f"  container image           podman rmi {IMAGE}")
     print("  Python package            uv tool uninstall agent-box-tool (or pipx uninstall agent-box-tool)")
-    return int(bool(cleanup_errors))
+    return int(bool(cleanup_errors or profile_errors))
 
 
 def prepare_repository_guidance(config, workspace, agent, rest):

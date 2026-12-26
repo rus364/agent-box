@@ -542,6 +542,19 @@ class AgySettingsTests(unittest.TestCase):
                 self.assertIn(expected, "\n".join(errors))
             self.assertEqual([path.read_bytes() for path in files], before)
 
+    def test_a_save_during_config_check_is_not_a_broken_profile(self):
+        """Read the replacement without ever settling ownership in a diagnostic command."""
+        from agent_box.errors import SharedFileConflict
+        path = self.write(paths.agy_settings_path(), {})
+        from itertools import chain, repeat
+        with (mock.patch.object(settings, "read_shared_file", wraps=settings.read_shared_file,
+                                side_effect=chain([SharedFileConflict("saving")], repeat(mock.DEFAULT))),
+              mock.patch.object(config_module, "effective_config", return_value=Config()),
+              mock.patch("time.sleep") as pause):
+            self.assertEqual(settings.check_profile(self.root)[2], [])
+        pause.assert_called_once()
+        self.assertEqual(self.read(path), {})
+
     def test_check_accepts_only_a_zero_byte_mcp_placeholder(self):
         """Antigravity's placeholder is valid without a write. Other invalid files still need repair."""
         registry = paths.agy_mcp_path()
