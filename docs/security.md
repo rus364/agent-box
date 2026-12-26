@@ -16,7 +16,8 @@ The box sees:
 - `--mount` paths;
 - a linked worktree's common Git directory, writable unless one of those mounts covers it;
 - writable `~/.claude`, its existing default `~/.claude.json` and `~/.codex`
-  (a real `~/.codex/packages` directory is read-only), plus the shared
+  (a real `~/.codex/packages` directory is read-only unless you mount it yourself
+  with `--mount`), plus the shared
   [`~/.agents` tree](integrations/skills.md) and its symlink targets;
 - your host MiniMax and Antigravity logins, with their conversations and settings
   kept separately per workspace;

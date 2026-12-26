@@ -314,8 +314,10 @@ with `agents.host_env.api_keys` (`--api-keys`, off by default).
 For MiniMax, Antigravity and Freehand in a box, grant keys explicitly. Nested
 `--host agy` and `--host freehand` filter inherited provider keys. Use
 `--env NAME` or save names in `box.env.forward`. Assignments in `box.env.set`
-apply after filtering. Either saved choice can select metered billing without
-a launch flag. All processes in a box share one trust boundary.
+apply after filtering when you launch the agent from the host. A nested launch
+keeps only forwarded names and an assigned `GEMINI_API_KEY`. Either saved choice
+can select metered billing without a launch flag. All processes in a box share
+one trust boundary.
 
 ## Host mode
 

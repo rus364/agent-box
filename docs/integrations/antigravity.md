@@ -43,7 +43,8 @@ candidates in the same list can still run as native subagents.
 
 ## Capability matrix
 
-Use the command fragments below after `agent-box` (or `agent-box --host`).
+Use the command fragments below after `agent-box`. Launch and resume commands also
+work after `agent-box --host`; `usage` commands do not take it.
 Resume in the original mode, directory and account.
 
 | | Claude Code | Codex CLI | MiniMax Code | Antigravity CLI | Freehand |
