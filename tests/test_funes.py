@@ -8,10 +8,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from agent_box import config, funes, mounts, paths, personal_config, project_config, runtime
+from agent_box import agy_settings, atomicio, cli, config, funes, mounts, paths, personal_config, project_config, runtime
 from agent_box.funes import _install
 from agent_box.errors import AgentBoxError, FunesRefreshError
 from agent_box.workspace import Workspace
@@ -807,6 +808,132 @@ else:
         self.refresh_with(start.call_args.kwargs["env"])
         self.assertEqual([name for name, *_ in self.calls()], ["claude", "funes"])
         self.assertIn("agent-box stop", (self.reader / "status").read_text())
+
+    def test_agy_funes_only_uses_the_session_snapshot_and_selected_local_reader(self):
+        """The CLI must find this memory even if the agent's environment points at a different home."""
+        project = self.launch_workspace()
+        self.add(self.home / "memory/chunks.lance/turn")
+        self.settings.box.env.set["FUNES_HOME"] = str(self.root / "unselected")
+        args = ["--print", "--settings=prompt"]
+        with (mock.patch.object(runtime, "launch_config", return_value=self.settings),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(funes, "launch", return_value=[]),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as launch):
+            runtime.host_main("agy", args, runtime.LaunchOptions(tmux=False))
+        command = launch.call_args.args[0]
+        self.assertEqual(command[1], "--settings")
+        self.assertEqual(command[3:], args)
+        env = launch.call_args.kwargs["env"]
+        snapshot = Path(env["AGENT_BOX_RUNTIME_CONFIG"])
+        self.assertTrue(snapshot.is_relative_to(runtime.POLICY_RUNTIME_DIR))
+        expected = [snapshot, self.private / "active", self.reader, self.home / "memory"]
+        self.assertEqual(json.loads(Path(command[2]).read_text()),
+                         {"permissions": {"allow": [f"read_file({path})" for path in expected]}})
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch.object(cli.sys, "argv", ["agent-box", "funes", "recall", "topic"]),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(personal_config, "project_root", return_value=project),
+              mock.patch.object(config, "read_json", wraps=config.read_json) as read_config,
+              mock.patch.object(atomicio, "read_owned_path", wraps=atomicio.read_owned_path) as read_selection,
+              self.assertRaises(SystemExit) as exit_code):
+            cli.main()
+        self.assertEqual(exit_code.exception.code, 0)
+        read_config.assert_called_once_with(snapshot)
+        read_selection.assert_called_once_with(self.private / "active")
+        name, arguments, environment = self.calls()[0]
+        self.assertEqual((name, arguments[0]), ("funes", "recall"))
+        self.assertEqual(environment["HOME"], str(self.reader))
+        self.assertEqual(environment["FUNES_HOME"], str(self.home))
+
+    def test_agy_box_reads_only_the_two_admitted_funes_destinations(self):
+        """An absent, writable or stale mount must not authorize a different directory in the box."""
+        self.launch_workspace()
+        self.settings.agents.agy.workflow_permissions = True
+        with (mock.patch.object(runtime, "launch_config", return_value=self.settings),
+              mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture"),
+              mock.patch.object(funes, "launch", return_value=[]),
+              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch,
+              self.assertRaises(SystemExit)):
+            runtime.runtime_main(["agy", "-p", "search"], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
+        spec = launch.call_args.args[0]
+        command, flags, _, _ = launch.call_args.kwargs["prepare_invocation"]()
+        target = Path(next(item.split("=", 1)[1] for item in flags if item.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+        mount = runtime.CONTAINER_POLICY_RUNTIME_DIR
+        source, readonly = spec.binds[mount]
+        self.assertTrue(readonly)
+        snapshot = source / target.relative_to(mount)
+        overlay = source / Path(command[2]).relative_to(mount)
+        reader, memory = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory"
+        self.assertEqual(json.loads(overlay.read_text()), {"permissions": {
+            "allow": [f"read_file({path})" for path in (target, reader, memory)]}})
+        for replacement in (None, (self.home / "memory", False), (self.root / "old", True)):
+            binds = spec.binds.copy()
+            if replacement is None:
+                del binds[memory]
+            else:
+                binds[memory] = replacement
+            with self.subTest(replacement=replacement):
+                self.assertEqual(agy_settings.session_permissions(self.settings, [], snapshot, spec=replace(spec, binds=binds),
+                                                                  target=target, report=[]),
+                                 {"allow": [f"read_file({target})"]})
+        # The mount inspection can keep the original path even when the host replaces the directory.
+        joined = replace(spec, admitted_id="fixture", mount_inspection={"State": {"Pid": os.getpid()}})
+        report = []
+        with mock.patch.object(os.path, "samefile", side_effect=lambda source, mounted: source != self.home / "memory"):
+            self.assertEqual(agy_settings.session_permissions(self.settings, [], snapshot, spec=joined,
+                                                              target=target, report=report),
+                             {"allow": [f"read_file({target})"]})
+        self.assertIn("Funes reads omitted", report[0])
+
+    def test_named_agy_inside_a_box_keeps_only_read_only_current_memory(self):
+        """The external wrapper sees the box namespace, including stale or absent mounts on a joined box."""
+        from agent_box import external_launch
+        from test_external_config import agy_config
+
+        self.prepare()
+        self.add(self.home / "memory/chunks.lance/saved")
+        self.settings.agents.external_apis.update(agy_config().agents.external_apis)
+        snapshot = runtime.session_runtime(self.settings, runtime_state=runtime.workspace_runtime_state(
+            Workspace(self.root, self.root)))
+        env = {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}
+        memory = self.home / "memory"
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home),
+              mock.patch.object(paths, "funes_root", side_effect=AssertionError("host lookup in box")),
+              mock.patch.object(runtime.agy, "mount_entries") as mounted):
+            settings = config.effective_config(include_project=False)
+            for mode, nested in ((b"ro", False), (b"rw", False), (b"ro", True)):
+                with self.subTest(mode=mode, nested=nested):
+                    settings._funes_nested = nested
+                    mounted.return_value = [(self.reader, [b"ro"]), (memory, [mode])]
+                    command, _ = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, env)
+                    overlay = json.loads(Path(command[command.index("--settings") + 1]).read_text())
+                    if nested or mode == b"rw":
+                        self.assertNotIn("permissions", overlay)
+                    else:
+                        self.assertEqual(overlay["permissions"], {
+                            "allow": [f"read_file({path})" for path in (snapshot, self.reader, memory)]})
+                        self.assertEqual(funes.main(["sessions"]), 0)
+
+    def test_agy_rejects_pattern_syntax_without_expanding_the_grant(self):
+        """Unsafe memory paths leave workflow usable, but an unsafe snapshot cannot authorize either."""
+        with mock.patch.object(paths, "FUNES_HOME", self.root / "history*"):
+            self.prepare()
+        snapshot = runtime.session_runtime(self.settings, container=False)
+        report = []
+        self.assertIsNone(agy_settings.session_settings(self.settings, [], snapshot, report=report))
+        self.assertIn("Funes", report[0])
+        self.settings.agents.agy.workflow_permissions = True
+        self.assertEqual(agy_settings.session_permissions(self.settings, [], snapshot, report=[]),
+                         {"allow": [f"read_file({snapshot})"]})
+        pattern = self.add(self.root / "sessions*)/config.json")
+        link = self.root / "config.json"
+        link.symlink_to(snapshot)
+        for path in (pattern, link):
+            report = []
+            self.assertIsNone(agy_settings.session_settings(self.settings, [], path, report=report))
+            self.assertIn("session reads omitted", report[0])
 
     def test_all_five_ordinary_launchers_request_refresh_with_normal_or_named_apis(self):
         """Stop before executing the model. Every path should reach the same host helper."""

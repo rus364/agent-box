@@ -243,11 +243,20 @@ def cleanup_workspace_states(state_root, *, report=None):
     return [error for root in workspace_states(state_root) for error in cleanup(root, report=report)]
 
 
-def command(argv, browsers, *, container=False):
-    if not browsers or agy.invocation(argv[1:]).info:
+def command(argv, browsers, *, container=False, settings=None, remote=False):
+    if agy.invocation(argv[1:]).info:
+        return argv
+    options = {"browsers": browsers}
+    if settings:
+        if remote:
+            # Remote Control preflight must still see only user-specified --settings.
+            options["settings"] = settings
+        else:
+            argv = [argv[0], "--settings", settings, *argv[1:]]
+    if not browsers and "settings" not in options:
         return argv
     from . import runtime
-    return [*runtime.helper(container), "_agy-start", json.dumps({"browsers": browsers}), *argv]
+    return [*runtime.helper(container), "_agy-start", json.dumps(options), *argv]
 
 
 def split_command(argv):
@@ -358,6 +367,9 @@ def _start_observer(folder, lock, browsers):
 
 @contextmanager
 def _registration(root, browsers):
+    if not browsers:
+        yield []
+        return
     from .agent_profiles import warn_preserved_edits
     from .runtime import retry_shared_change
     if not _usable_interpreter(sys.executable):
@@ -406,7 +418,10 @@ def _registration(root, browsers):
 def start(options_json, argv):
     from .runtime import warn
     try:
-        browsers = json.loads(options_json)["browsers"]
+        options = json.loads(options_json)
+        browsers = options["browsers"]
+        if settings := options.get("settings"):
+            argv = [argv[0], "--settings", settings, *argv[1:]]
         with ExitStack() as stack:
             try:
                 report = stack.enter_context(_registration(paths.CONTAINER_AGY_ROOT, browsers))

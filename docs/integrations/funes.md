@@ -47,6 +47,15 @@ A workspace box started inside another box gets no Funes mounts. Search in
 the outer workspace or on the host. Running `agent-box --host` inside the
 outer workspace uses that workspace's existing read-only mounts.
 
+In ordinary Antigravity conversations, Funes enables
+[session reads](antigravity.md#native-sandbox-reads) for the launch snapshot
+and, on the host, the private `active` file, the `read/` directory with its
+model cache and the selected `memory/` directory. In a box the two read-only
+mount destinations replace those host paths. This leaves the rest of the
+standalone Funes home outside the grant. You can use search with Antigravity
+workflow permissions off. Relaunch after switching stores so the sandbox
+can read the new selection.
+
 ## What gets indexed
 
 Ordinary launches, including `ext NAME`, start a background refresh on the

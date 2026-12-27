@@ -41,6 +41,31 @@ model IDs, effort and fallback:
 [managed Antigravity roles](workflow.md#managed-antigravity-roles). Claude and Codex
 candidates in the same list can still run as native subagents.
 
+## Native sandbox reads
+
+For ordinary `agent-box` conversations, either
+[workflow permissions](../configuration.md#antigravity-cli) or
+[Funes search](funes.md#setup-and-search) lets Antigravity read the current
+launch's `AGENT_BOX_RUNTIME_CONFIG` file. Tracker, workflow and Funes commands
+load it before they run. **This snapshot can contain credentials for enabled
+tracker and API connections.** The rule covers only this file. Funes adds
+its own local reads and does not enable workflow or Git permissions.
+
+Host and box launches pass the current native permission rules and the extra
+`read_file` entries in a private session settings file. Named API launches
+use their existing settings file. The saved profile stays unchanged. Native
+ask and deny rules still apply, and Antigravity can ask before running a
+terminal command. Managed roles use their own policy.
+
+On a built-in launch, agent-box warns and skips the extra reads if you
+supply `--settings`, change the profile directory or use `--remote-agent`.
+Omit those options to use automatic rules. `ext NAME agy` owns its settings
+and rejects a second `--settings`.
+
+Use absolute paths without symlinks and with only ASCII letters, digits,
+spaces and `._-/` for the state directory and local memory. Paths that
+could be interpreted as permission patterns are skipped.
+
 ## Capability matrix
 
 Use the command fragments below after `agent-box`. Launch and resume commands also

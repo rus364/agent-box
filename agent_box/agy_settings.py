@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import stat
 
-from . import claude_settings, paths
-from .atomicio import (UnpublishedChange, json_bytes, parse_shared_json, read_shared_file, retire_shared_file,
+from . import agy, claude_settings, funes, paths
+from .atomicio import (UnpublishedChange, atomic_write_json, json_bytes, parse_shared_json, read_shared_file, retire_shared_file,
                        write_shared_json, write_shared_text)
 from .errors import AgentBoxError
 from .mounts import verify_mounted_object
@@ -182,6 +182,102 @@ def _permissions(data, path):
     for key in ("allow", "ask", "deny"):
         _string_list(permissions.get(key, []), path, f"permissions.{key}")
     return permissions
+
+
+def session_candidate(config, args):
+    return ((config.agents.agy.workflow_permissions or config.agents.funes)
+            and not os.environ.get("AGENT_BOX_MANAGED_ROLE") and agy.invocation(args).conversation)
+
+
+def _funes_reads(config, spec):
+    from .runtime import inside_box
+
+    if getattr(getattr(config, "_project_base", config), "_funes_nested", False):
+        return ()
+    reader, memory = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory"
+    if inside_box():
+        if spec is not None:  # Launching an inner box, which has no Funes mounts.
+            return ()
+        # A named launch or --host in a box already sees the provider's mount namespace.
+        mounted = {path: flags for path, flags in agy.mount_entries(Path("/proc/self/mountinfo"))}
+        if (all(b"ro" in mounted.get(path, ()) for path in (reader, memory))
+                and funes._matches_memory(reader, memory.parent)):
+            return reader, memory
+        return ()
+    selected = funes.mounts(config)
+    if not selected:
+        return ()
+    if spec is not None:
+        for path in (reader, memory):
+            if spec.binds.get(path) != selected[path]:
+                return ()
+            if spec.admitted_id:
+                verify_mounted_object(spec.mount_inspection, selected[path][0], path)
+        return reader, memory
+    source = selected[reader][0]
+    return source.parent / "active", source, selected[memory][0]
+
+
+def session_permissions(config, args, snapshot, *, spec=None, target=None, report):
+    """Carry forward the selected profile's rules, including any removals since apply."""
+    if not session_candidate(config, args):
+        return None
+    for name, _ in agy.native_options(args):
+        if name in {"settings", "remote-agent", "app-data-dir", "app_data_dir", "cli_dir_name", "gemini-dir", "gemini_dir"}:
+            report.append(f"Antigravity --{name} selects its own policy. Omit it to add session reads for workflow or Funes.")
+            return None
+    visible = target or snapshot
+    try:
+        if (not _literal_sandbox_path(visible) or visible.name != "config.json"
+                or not snapshot.is_file() or snapshot.resolve(strict=True) != snapshot):
+            raise ValueError
+        if spec is not None and spec.admitted_id:
+            verify_mounted_object(spec.mount_inspection, snapshot, visible)
+    except (OSError, ValueError, RuntimeError):
+        report.append("Antigravity session reads omitted. Check the snapshot mount and use an unlinked state path "
+                      "with only ASCII letters, digits, spaces and ._-/")
+        return None
+    try:
+        root = paths.CONTAINER_AGY_ROOT if spec is None else spec.binds[paths.CONTAINER_AGY_ROOT][0]
+        profile = paths.agy_settings_path(root)
+        _check_directory(root, profile)
+        permissions = _permissions(_read(profile)[0], profile)
+    except (AgentBoxError, OSError, ValueError):
+        report.append("Antigravity session reads omitted. Check native permissions with agent-box config check agy.")
+        return None
+    extra = ()
+    if config.agents.funes:
+        try:
+            extra = _funes_reads(config, spec)
+            if not all(_literal_sandbox_path(path) and (spec is not None or path.resolve(strict=True) == path)
+                       for path in extra):
+                raise ValueError
+        except (OSError, ValueError, RuntimeError):
+            report.append("Antigravity Funes reads omitted. Check the memory mounts and use unlinked paths "
+                          "with only ASCII letters, digits, spaces and ._-/")
+            extra = ()
+    if not extra and not config.agents.agy.workflow_permissions:
+        return None
+    allowed = permissions.get("allow", [])
+    explicit = {rule for key in ("allow", "ask", "deny") for rule in permissions.get(key, [])}
+    reads = (f"read_file({path})" for path in (visible, *extra))
+    additions = [rule for rule in reads if rule not in explicit]
+    return {**permissions, "allow": [*allowed, *additions]} if additions else None
+
+
+def session_settings(config, args, snapshot, *, spec=None, target=None, report):
+    permissions = session_permissions(config, args, snapshot, spec=spec, target=target, report=report)
+    if permissions is None:
+        return None
+    # Rules can contain private command arguments. Keep them off argv and
+    # use the snapshot's lifetime and read-only box mount for detached sessions.
+    path = snapshot.with_name("agy-settings.json")
+    try:
+        atomic_write_json(path, {"permissions": permissions}, 0o600, exclusive=True)
+    except (AgentBoxError, OSError):
+        report.append("Antigravity session reads omitted. Cannot create the private session settings file.")
+        return None
+    return str((target or snapshot).with_name(path.name))
 
 
 def _skill_entries(data, path):

@@ -5106,6 +5106,8 @@ def _runtime_main(
     agy_git = (agent == "agy" and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
                and config.workflow.enabled
                and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest))
+    # Read native rules only after the admitted workspace profile has been reconciled.
+    agy_reads = agent == "agy" and not api_provider and agy_settings.session_candidate(config, rest)
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
     herdr_rollback = ExitStack()
     started_cluster = None
@@ -5228,7 +5230,14 @@ def _runtime_main(
                     command = [command[0], *agy.workflow_git_args(command[1:], agy_dir)]
                 browsers = {name: browser.box_client(directory) for name, directory in
                             ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-                command = agy_bridge.command(command, browsers, container=True)
+                settings_path = None
+                if agy_reads:
+                    report = []
+                    settings_path = agy_settings.session_settings(config, rest, snapshot, spec=spec,
+                                                                  target=snapshot_target, report=report)
+                    for problem in report:
+                        warn(problem)
+                command = agy_bridge.command(command, browsers, container=True, settings=settings_path, remote=remote)
                 if config.box.links.enabled and agy_call.command == "login" and not agy_call.read_only:
                     command = [*BOX_HELPER, "_session", "agy", "--login-links", *command]
             prefix = []
@@ -5373,7 +5382,7 @@ def _runtime_main(
                 launch_args["prepare_notifications"] = prepare_notifications
             else:
                 warn("This workspace box has no notification event socket. Stop it and relaunch to enable Telegram notices.")
-        if scoped_git or agy_git or herdr_terminal or probe_local_codex or "prepare_notifications" in launch_args:
+        if scoped_git or agy_git or agy_reads or herdr_terminal or probe_local_codex or "prepare_notifications" in launch_args:
             try:
                 rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
             finally:
@@ -7091,7 +7100,14 @@ def _host_main(
                 roots = [directory] if (directory := agy_workflow_git(config, workspace.cwd, env)) else []
                 if roots:
                     command = [command[0], *agy.workflow_git_args(command[1:], roots[0])]
-            command = agy_bridge.command(command, browsers)
+            settings_path = None
+            if not api_provider:
+                report = []
+                settings_path = agy_settings.session_settings(config, rest, Path(env["AGENT_BOX_RUNTIME_CONFIG"]),
+                                                              report=report)
+                for problem in report:
+                    warn(problem)
+            command = agy_bridge.command(command, browsers, settings=settings_path, remote=remote)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         codex_no_daemon = agent == "codex" and (
