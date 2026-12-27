@@ -84,7 +84,7 @@ else:
                                                              roots=(project,), history=True)
         return protected, git
 
-    def check_box_exclusions(self, project, snapshot, head, entries):
+    def check_box_exclusions(self, project, snapshot, head, entries, neighbors=("work.md",)):
         from agent_box import role_tools
 
         protected, git = self.box_scope(project, snapshot)
@@ -94,10 +94,11 @@ else:
                     role_tools.file_tool(project, [], tool, dict(path=name, text="changed"), ["."], protected)
             with self.subTest(name=name, source="Git"), self.assertRaises(role_tools.ScopeRejection):
                 role_tools.history(project, {"entry": name}, git, review_head=head, protected=protected)
-        role_tools.file_tool(project, [], "save_file", dict(path="work.md", text="updated"), ["."], protected)
-        self.assertIn("updated", role_tools.file_tool(project, [], "inspect_path", dict(path="work.md"), protected=protected))
-        self.assertIn("public work", role_tools.history(project, {"entry": "work.md"}, git,
-                                                       review_head=head, protected=protected))
+        for name in neighbors:
+            role_tools.file_tool(project, [], "save_file", dict(path=name, text="updated"), ["."], protected)
+            self.assertIn("updated", role_tools.file_tool(project, [], "inspect_path", dict(path=name), protected=protected))
+            self.assertIn("public work", role_tools.history(project, {"entry": name}, git,
+                                                           review_head=head, protected=protected))
 
     def box_sessions(self, *, mounts=(), overlays=None):
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
@@ -778,31 +779,40 @@ else:
         from workflow_fixtures import repository
 
         source = repository(self.root, remote=False)
-        entries = ("bound", "memory/chunks.lance/entry", "store/old", "state.json", "index-coverage.json")
+        entries = ("bound", "memory/chunks.lance/entry", "pushed/test", "store/old", "state.json", "index-coverage.json")
+        fixed = ("agents/claude.json", "agents/claude/manifest.json", "install-id")
         with mock.patch.object(paths, "FUNES_HOME", source):
             self.prepare()
             for name in entries:
                 self.add(source / name).write_text("private " + name)
-            (source / "work.md").write_text("public work")
+            for name in ("work.md", *fixed):
+                self.add(source / name).write_text("public work " + name)
             gw.git(source, "add", ".")
             gw.git(source, "commit", "-m", "fixture")
             head = gw.head_sha(source)
             self.prepare()
             self.assertEqual(funes._home(self.reader), self.private / "local")
-            private = workflow.private_inputs(source, self.settings)
 
         self.settings.agents.funes = False
         funes.reconcile(False)
         project = self.root / "mounted"
         shutil.copytree(source, project)
         directory = self.root / "session"
-        runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds={project: (source, False)})
-        snapshot = directory / "config.json"
-        self.assertNotIn(str(source), snapshot.read_text())
-        for name in entries:
-            self.assertTrue(workflow.private_input(source / name, private), name)
-        self.assertFalse(workflow.private_input(source / "work.md", private))
-        self.check_box_exclusions(project, snapshot, head, entries)
+
+        def check(excluded, neighbors):
+            private = workflow.private_inputs(source, self.settings)
+            for name in excluded:
+                self.assertTrue(workflow.private_input(source / name, private), name)
+            for name in neighbors:
+                self.assertFalse(workflow.private_input(source / name, private), name)
+            runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds={project: (source, False)})
+            snapshot = directory / "config.json"
+            self.assertNotIn(str(source), snapshot.read_text())
+            self.check_box_exclusions(project, snapshot, head, excluded, neighbors)
+
+        with mock.patch.multiple(paths, DEFAULT_FUNES_HOME=source, FUNES_HOME=source):
+            check((*entries, *fixed), ("work.md",))
+        check(entries, ("work.md", *fixed))
 
     def test_existing_store_without_transcripts_primes_the_model_for_offline_boxes(self):
         self.add(self.home / "memory/chunks.lance/existing")

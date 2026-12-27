@@ -738,8 +738,12 @@ def freehand_private_files(home):
 def funes_private_files(home):
     """A checkout can itself be a Funes home, so name its private entries separately."""
     yield home
-    for name in ("bound", "memory", "store", "state.json", "index-coverage.json"):
+    for name in ("bound", "memory", "pushed", "store", "state.json", "index-coverage.json"):
         yield home / name
+    # FUNES_HOME moves the state, but the plugin registry and install ID stay in ~/.funes.
+    if home == DEFAULT_FUNES_HOME:
+        yield home / "agents"
+        yield home / "install-id"
 
 
 def funes_private_paths(environ, homes=()):
