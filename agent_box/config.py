@@ -130,10 +130,12 @@ class ClaudeConfig:
     #: Container isolation does not imply consent to bypass CLI permissions.
     bypass_permissions: bool = False
     statusline: StatuslineConfig = field(default_factory=StatuslineConfig)
+    host_bypass_permissions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"remote_control": self.remote_control,
                 "bypass_permissions": self.bypass_permissions,
+                "host_bypass_permissions": self.host_bypass_permissions,
                 "statusline": self.statusline.to_dict()}
 
     @classmethod
@@ -141,6 +143,7 @@ class ClaudeConfig:
         return cls(
             remote_control=_bool(data, "remote_control", False),
             bypass_permissions=_bool(data, "bypass_permissions", False),
+            host_bypass_permissions=_bool(data, "host_bypass_permissions", False),
             statusline=StatuslineConfig.from_dict(_mapping(data).get("statusline")),
         )
 
@@ -173,13 +176,15 @@ class NativeAgentWaitConfig:
 class CodexConfig:
     #: Remote access is opt-in; a session never switches the shared daemon.
     remote_control: bool = False
-    #: Keep native sandbox/approval choices unless container bypass is requested.
+    #: The box and the host need independent consent to disable the sandbox.
     bypass_permissions: bool = False
     native_agent_wait: NativeAgentWaitConfig = field(default_factory=NativeAgentWaitConfig)
+    host_bypass_permissions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"remote_control": self.remote_control,
                 "bypass_permissions": self.bypass_permissions,
+                "host_bypass_permissions": self.host_bypass_permissions,
                 "native_agent_wait": self.native_agent_wait.to_dict()}
 
     @classmethod
@@ -187,6 +192,7 @@ class CodexConfig:
         return cls(
             remote_control=_bool(data, "remote_control", False),
             bypass_permissions=_bool(data, "bypass_permissions", False),
+            host_bypass_permissions=_bool(data, "host_bypass_permissions", False),
             native_agent_wait=NativeAgentWaitConfig.from_dict(_mapping(data).get("native_agent_wait")),
         )
 
@@ -1449,17 +1455,37 @@ class AgyConfig:
     bypass_permissions: bool = False
     workflow_permissions: bool = False
     statusline: bool = False
+    host_bypass_permissions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"remote_control": self.remote_control, "bypass_permissions": self.bypass_permissions,
+                "host_bypass_permissions": self.host_bypass_permissions,
                 "workflow_permissions": self.workflow_permissions, "statusline": self.statusline}
 
     @classmethod
     def from_dict(cls, data: Any) -> "AgyConfig":
         return cls(remote_control=_bool(data, "remote_control", False),
                    bypass_permissions=_bool(data, "bypass_permissions", False),
+                   host_bypass_permissions=_bool(data, "host_bypass_permissions", False),
                    workflow_permissions=_bool(data, "workflow_permissions", False),
                    statusline=_bool(data, "statusline", False))
+
+
+@dataclass
+class McodeConfig:
+    """Only exec exposes a per-launch permission policy. The TUI owns its profile."""
+
+    bypass_permissions: bool = False
+    host_bypass_permissions: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"bypass_permissions": self.bypass_permissions,
+                "host_bypass_permissions": self.host_bypass_permissions}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "McodeConfig":
+        return cls(bypass_permissions=_bool(data, "bypass_permissions", False),
+                   host_bypass_permissions=_bool(data, "host_bypass_permissions", False))
 
 
 @dataclass
@@ -1491,6 +1517,7 @@ class AgentsConfig:
     proxy: AgentProxyConfig = field(default_factory=AgentProxyConfig)
     external_apis: dict[str, ExternalProvider] = field(default_factory=dict)
     agy: AgyConfig = field(default_factory=AgyConfig)
+    mcode: McodeConfig = field(default_factory=McodeConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1499,6 +1526,7 @@ class AgentsConfig:
             "claude": self.claude.to_dict(),
             "codex": self.codex.to_dict(),
             "agy": self.agy.to_dict(),
+            "mcode": self.mcode.to_dict(),
             "host_env": self.host_env.to_dict(),
             "proxy": self.proxy.to_dict(),
             "external_apis": {name: spec.to_dict() for name, spec in self.external_apis.items()},
@@ -1514,6 +1542,7 @@ class AgentsConfig:
             claude=ClaudeConfig.from_dict(data.get("claude")),
             codex=CodexConfig.from_dict(data.get("codex")),
             agy=AgyConfig.from_dict(data.get("agy")),
+            mcode=McodeConfig.from_dict(data.get("mcode")),
             host_env=HostEnvConfig.from_dict(data.get("host_env")),
             proxy=AgentProxyConfig.from_dict(data.get("proxy")),
             external_apis=parse_connections(data.get("external_apis")),

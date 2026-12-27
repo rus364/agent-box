@@ -2,6 +2,15 @@
 
 ## 0.7.0
 
+- Under **Agents**, each supported CLI now has a separate global **Bypass
+  permissions (--host)** switch. Commands can run with your host permissions. Claude
+  Code and Antigravity skip permission prompts. Codex skips approvals and
+  sandboxing, which can prevent remote `/resume`. MiniMax Code has separate
+  host and container switches for `exec --permission full` only. Its TUI
+  has no bypass flag. Freehand already runs without sandboxing or approval
+  prompts. All new switches default to off. Existing container choices stay
+  independent, explicit permission options win and managed roles keep their
+  policies. See [CLI permissions](docs/configuration.md#defaults).
 - Opt in to [Shared memory (Funes)](docs/integrations/funes.md) under
   **Agents → General** to let all five CLIs search local history across
   projects on the host and in workspace boxes. Ordinary launches index

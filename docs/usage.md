@@ -22,8 +22,18 @@ Options after the agent name are CLI options, so `agent-box codex --version`
 asks Codex. `--` ends agent-box options early.
 `agent-box version` prints `unknown` if the bundle lacks package metadata.
 
-[Container bypass](configuration.md#defaults) is off by default and never
-applies to `--host`. Workflows can grant [additional access](configuration.md#antigravity-cli).
+**Permissions.** In `agent-box config`, open **Agents** and choose the CLI.
+[Bypass permissions (container) and Bypass permissions (--host)](configuration.md#defaults)
+are independent and off by default. Enabling one skips permission prompts for
+Claude Code and Antigravity, disables Codex approvals and sandboxing, or grants
+MiniMax Code full access for `exec`, depending on the CLI you chose. Host bypass
+can run commands with your account's permissions.
+
+These settings apply to ordinary sessions, including named APIs, batch commands
+and supported resumes. An explicit policy such as `codex --sandbox read-only`,
+`claude --permission-mode plan` or `claude --safe-mode` wins for that launch.
+Agent-box leaves native permission settings on disk and managed role policies
+unchanged. Keep Codex bypass off to use remote `/resume`.
 
 ### MiniMax Code
 
@@ -36,6 +46,12 @@ agent-box mcode login --region global --no-browser
 Follow the device verification instructions and keep the link and code private.
 Use the same `--profile NAME` for login, prompts and resume. Integrations and
 limits are in the [MiniMax Code page](integrations/minimax.md).
+
+Under **Agents → MiniMax Code**, each bypass switch adds `--permission full`
+only to `mcode exec` in its own mode. An explicit `--permission` wins, as in
+`agent-box --host mcode exec --permission smart "inspect this repository"`.
+Interactive sessions have no bypass flag. Use `/permission full` in the TUI
+if you want full access there.
 
 New boxes mount private state at `~/.minimax` and `~/.minimax-NAME` for each
 existing profile and any requested at creation. Only the host's `auth/` is
@@ -106,9 +122,10 @@ from a box it uses the box's CLI and account.
 
 Interactive and resume sessions can detach. Print, JSON and ACP commands run
 directly. Give `-p`, `--print` or `--prompt` its prompt immediately, as in
-`-p 'inspect this repository'`. Container bypass and workflow allow rules are
-separate settings under **Agents → Antigravity CLI**; `--settings`, `--mode` and
-`--sandbox` pass through. Refresh the bundled CLI with `agent-box update` and a
+`-p 'inspect this repository'`. The two bypass switches and the
+[workflow allow rules](configuration.md#antigravity-cli) are separate settings
+under **Agents → Antigravity CLI**. Explicit `--sandbox`, `--mode` and permission
+settings take precedence. Refresh the bundled CLI with `agent-box update` and a
 box restart. Workflow roles:
 [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles).
 
@@ -143,8 +160,10 @@ choices. Trust the repository in Freehand to load its `AGENTS.md`. The
 and [image paste](integrations/clipboard.md) work with it.
 
 Interactive sessions can detach. Print, JSON, ACP and management commands run
-directly. `-p -` reads the task from stdin. Freehand has no sandbox. Agent-box
-forces `FREEHAND_HOME` to the account's `~/.freehand` even with `--env`.
+directly. `-p -` reads the task from stdin. **Freehand has no sandbox or approval
+prompts.** Commands run automatically with your permissions on the host or
+within the box's limits. There is no bypass switch. Agent-box forces
+`FREEHAND_HOME` to the account's `~/.freehand` even with `--env`.
 Workspace cleanup and uninstall preserve that account and its conversations.
 
 ## The workspace box
@@ -347,7 +366,7 @@ network access.
 | Area | In host mode |
 | --- | --- |
 | CLI, tools, sign-in | Yours. Install Freehand with `uv tool install freehand-ai` and update with `uv tool upgrade freehand-ai`. Its commands run with your permissions |
-| Permissions | The CLI's settings and your arguments. Fresh local Codex sessions in a bound checkout can get two writable [workflow handoff directories](integrations/workflow.md#delegation-approvals) |
+| Permissions | Native by default. [Host bypass](configuration.md#defaults) is global per CLI. Inside a box, `--host` adds neither bypass. Fresh local Codex sessions in a bound checkout can get two writable [workflow handoff directories](integrations/workflow.md#delegation-approvals) |
 | Tracker, workflow, project settings | The same as in a box |
 | Environment, Git, `gh` | Inherited plus `--env`; box credential switches do not restrict you |
 | Skills and integrations | Installed by `config apply` and after package updates |
