@@ -234,7 +234,7 @@ class CodexBrowserInjectionTests(IsolatedRuntimeTest):
 class ClaudeBrowserInjectionTests(unittest.TestCase):
     def test_disabled_adds_no_arguments(self):
         self.assertEqual(runtime.browser_claude_args(None), [])
-        self.assertEqual(runtime.claude_session_args(["hi"], []), ["hi"])
+        self.assertEqual(runtime.claude_session_args(["hi"], [], config=Config(), profiles=None), ["hi"])
 
     def test_enabled_writes_an_invocation_scoped_mcp_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,13 +265,14 @@ class ClaudeBrowserInjectionTests(unittest.TestCase):
         """--mcp-config is variadic: placed before a prompt it would swallow
         it and try to load the prompt as a second config file."""
         argv = runtime.claude_session_args(
-            ["--print", "explain this"], ["--mcp-config", "/state/mcp.json"])
+            ["--print", "explain this"], ["--mcp-config", "/state/mcp.json"],
+            config=Config(), profiles=None)
         self.assertEqual(argv, ["--print", "explain this", "--mcp-config", "/state/mcp.json"])
 
     def test_mcp_config_is_inserted_before_an_explicit_separator(self):
         argv = runtime.claude_session_args(
             ["--model", "opus", "--", "a prompt --with-dashes"],
-            ["--mcp-config", "/state/mcp.json"])
+            ["--mcp-config", "/state/mcp.json"], config=Config(), profiles=None)
         self.assertEqual(argv, [
             "--model", "opus",
             "--mcp-config", "/state/mcp.json", "--", "a prompt --with-dashes"])
