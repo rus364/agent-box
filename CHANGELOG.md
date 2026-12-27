@@ -1,11 +1,15 @@
 # Release notes
 
-## Unreleased
+## 0.6.8
 
-- Fixed HTTP 400 errors that could occur before the first Codex subagent
-  launch in 0.6.7. Interactive workflow sessions now leave the reserved
-  `spawn_agent` schema to Codex. Reopen host sessions and run `agent-box stop`
-  before relaunching existing boxes.
+- Fixed a regression in 0.6.7 that could cause an HTTP 400 error on the first
+  request in an interactive Codex workflow session, even if you never launched
+  a subagent. agent-box now leaves the reserved `spawn_agent` schema to Codex.
+- You can still choose Fast or standard speed for a Codex subagent. If
+  `spawn_agent` lacks `service_tier`, the coordinator uses the printed
+  `managed_retry` command to launch the subagent at your chosen speed.
+- After updating agent-box, reopen host sessions. For running boxes, save
+  your work, run `agent-box stop` and relaunch each box to pick up the fix.
 
 ## 0.6.7
 
