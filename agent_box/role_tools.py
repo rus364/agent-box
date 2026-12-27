@@ -142,16 +142,18 @@ def private_profile_paths(original, config):
 def private_locations(original, config, root):
     """Use the same private names for live tools, deleted paths and review inputs."""
     from .external_launch import BASELINE_ENV
-    from .paths import funes_root, launcher_private_paths, private_path_overrides, selected_funes_home
+    from .funes import standalone_homes
+    from .paths import funes_root, launcher_private_paths, private_path_overrides
     from .runtime import inside_box
     paths = set(launcher_private_paths(original))
     if config is not None:
         paths.update(private_path_overrides(config, original))
     paths.update(private_profile_paths(original, config))
-    # The shell may have changed FUNES_HOME since apply. Keep the host's
-    # selection out of rendered snapshots, even when the account is offline.
-    if not inside_box() and (home := selected_funes_home(funes_root())):
-        paths.update((home, home / "memory"))
+    # Only the host knows which standalone stores still contain history.
+    if not inside_box():
+        for directory in {funes_root(), funes_root(config)}:
+            for home in standalone_homes(directory):
+                paths.update((home, home / "memory"))
     if baseline := os.environ.get(BASELINE_ENV):
         paths.add(Path(baseline))
     # A deleted file can have no current target. Keep both spellings.

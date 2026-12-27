@@ -2003,6 +2003,10 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                 base._private_paths = tuple(exclusions)
                 base._session_container = bool(rendered.get("container", False))
                 base._funes_nested = rendered.get("funes_nested") is True
+                if "funes_profile" in rendered:
+                    if base._session_container or not re.fullmatch(r"[0-9a-f]{64}", rendered["funes_profile"]):
+                        raise ValueError
+                    base._funes_profile = rendered["funes_profile"]
                 if isinstance(rendered.get("workflow_guidance"), dict):
                     base._workflow_guidance = rendered["workflow_guidance"]
                 if "network" in rendered.get("box", {}):

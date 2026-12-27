@@ -535,8 +535,14 @@ def agy_state_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(host_private_state(state_root), "agy", workspace_id)
 
 
-def funes_root() -> Path:
-    return _private_workspace_path(host_private_state(), "funes", "")
+def funes_profile(config=None) -> str:
+    """A host session's environment can select different state from its launcher."""
+    base = getattr(config, "_project_base", config)
+    return getattr(base, "_funes_profile", None) or _profile_key(None)
+
+
+def funes_root(config=None) -> Path:
+    return _private_workspace_path(HOST_PRIVATE_STATE_ROOT / funes_profile(config), "funes", "")
 
 
 def selected_funes_home(root: Path) -> Path | None:

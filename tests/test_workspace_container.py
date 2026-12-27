@@ -192,6 +192,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         container, _ = self._live_box()
         codex = self.workspace.cwd / "original"
         selected = self.workspace.cwd / "selected"
+        container["State"]["Pid"] = os.getpid()
         container["Config"]["Env"] = [f"CODEX_HOME={codex}", "CLAUDE_CONFIG_DIR=/previous", "TOKEN=secret"]
         self.config.agents.funes = True
         with (mock.patch.object(runtime.host_podman, "require"),
@@ -208,6 +209,8 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
               self.assertRaisesRegex(AgentBoxError, "refresh")):
             runtime.runtime_main(["claude"], self.script_dir, LaunchOptions(env=[("CLAUDE_CONFIG_DIR", str(selected))]))
         self.assertEqual(refresh.call_args.kwargs["profiles"], {"CODEX_HOME": codex, "CLAUDE_CONFIG_DIR": selected})
+        self.assertEqual(refresh.call_args.kwargs["running"]["State"]["Pid"], os.getpid())
+        self.assertNotIn("secret", repr(refresh.call_args.kwargs))
 
     def test_join_refuses_a_running_box_from_a_different_installed_runtime(self):
         """A new install must not combine its protocol with a live old Python bundle."""

@@ -114,6 +114,33 @@ else:
         self.assertFalse(current.exists())
         self.assertNotIn(str(selected), (self.reader / "active").read_text())
 
+    def test_scoped_tools_keep_prior_stores_private_after_switch_and_opt_out(self):
+        from agent_box import role_tools
+        project = self.root / "checkout"
+        first, second = project / "first", project / "second"
+        public = self.add(project / "public.txt")
+        for home in (first, second):
+            with mock.patch.object(paths, "FUNES_HOME", home):
+                self.prepare()
+            self.add(home / "memory/chunks.lance/turns")
+        for enabled in (True, False):
+            self.settings.agents.funes = enabled
+            if not enabled:
+                funes.reconcile(False)
+                self.assertFalse(funes.mounts())
+            protected, *_ = role_tools.project_scope(project, {}, self.settings, os.defpath, roots=(project,))
+            for home in (first, second):
+                turns = home / "memory/chunks.lance/turns"
+                with self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(project, [], "inspect_path", {"path": str(turns)}, protected=protected)
+                self.assertEqual(turns.read_text(), "тест")
+            role_tools.file_tool(project, [], "inspect_path", {"path": str(public)}, protected=protected)
+            runtime.sync_tracker_runtime(self.settings, self.root / "box", policy=True, container=True)
+            snapshot = (self.root / "box/config.json").read_text()
+            for path in (first, second, self.private):
+                self.assertNotIn(str(path), snapshot)
+            self.assertNotIn("standalone.json", [item.name for item in self.reader.iterdir()])
+
     def test_wrong_checksum_retains_the_previous_program_and_can_retry(self):
         program = self.add(self.root / "program")
         original = program.read_text()
@@ -279,6 +306,26 @@ else:
         funes.refresh()
         self.assertIn("Refresh complete", (self.reader / "status").read_text())
 
+    def test_hard_linked_transcript_is_reported_and_only_an_independent_copy_is_imported(self):
+        self.prepare()
+        sessions = paths.CODEX_HOME / "sessions"
+        good = self.add(sessions / "rollout-good.jsonl")
+        original = self.add(self.root / "outside")
+        linked = sessions / "rollout-linked.jsonl"
+        linked.hardlink_to(original)
+        funes.refresh()
+        status = (self.reader / "status").read_text()
+        self.assertIn("codex", status)
+        self.assertIn("hard links are skipped", status)
+        self.assertIn("independent", status)
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name == "codex"], [good.name])
+        linked.unlink()
+        shutil.copyfile(original, linked)
+        funes.refresh()
+        self.assertIn("Refresh complete", (self.reader / "status").read_text())
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name == "codex"],
+                         [good.name, linked.name])
+
     def test_revoking_during_index_blocks_more_work_and_store_switch_until_the_writer_exits(self):
         self.add(self.home / "memory/chunks.lance/saved")
         self.prepare()
@@ -417,6 +464,22 @@ else:
                 self.assertFalse(other.exists())
             self.prepare()
         self.assertEqual(funes._home(self.reader), other)
+
+    def test_opt_out_revokes_access_even_if_the_retained_home_cannot_be_recorded(self):
+        selected = self.root / "selected"
+        with mock.patch.object(paths, "FUNES_HOME", selected):
+            self.prepare()
+        saved = self.add(selected / "memory/chunks.lance/turns")
+        with (mock.patch.object(funes, "atomic_write_json", side_effect=OSError("full")),
+              self.assertRaisesRegex(FunesRefreshError, "full")):
+            funes.reconcile(False)
+        self.assertFalse(funes.mounts())
+        funes.refresh()
+        self.assertEqual(self.calls(), [])
+        self.assertIn(selected, funes.standalone_homes(self.private))
+        funes.reconcile(False)
+        self.assertIn(selected, funes.standalone_homes(self.private))
+        self.assertEqual(saved.read_text(), "тест")
 
     def test_only_the_read_only_index_and_reader_cross_into_the_box(self):
         self.prepare()
@@ -595,6 +658,53 @@ else:
                                   CLAUDE_HOME=paths.env_path("CLAUDE_CONFIG_DIR", paths.CLAUDE_HOME, environment))):
             funes.refresh()
 
+    def test_host_reader_and_role_exclusions_follow_launcher_state_despite_per_session_overrides(self):
+        from agent_box import role_tools
+        project = self.launch_workspace()
+        selected = project / "history"
+        with mock.patch.object(paths, "FUNES_HOME", selected):
+            self.prepare()
+        self.add(selected / "memory/chunks.lance/saved")
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "project_root", return_value=project))
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("AGENT_BOX_STATE_DIR", None)
+        for name, personal in (("AGENT_BOX_STATE_DIR", False), ("AGENT_BOX_STATE_DIR", True), ("XDG_DATA_HOME", True)):
+            override = {name: str(self.root / name), "USER_CHOICE": "preserved"}
+            settings = {"box": {"env": {"set": override}}} if personal else {}
+            options = runtime.LaunchOptions(env=[] if personal else list(override.items()), tmux=False)
+            with (self.subTest(name=name, personal=personal),
+                  mock.patch.object(personal_config, "load", return_value=settings),
+                  mock.patch.object(funes, "subprocess", wraps=subprocess) as process,
+                  mock.patch.object(subprocess, "call", return_value=0) as launch):
+                process.Popen.return_value = None
+                self.assertEqual(runtime.host_main("codex", [], options), 0)
+                helper = process.Popen.call_args.kwargs["env"]
+                self.assertEqual(helper["AGENT_BOX_STATE_DIR"], str(paths.STATE_ROOT))
+                env = launch.call_args.kwargs["env"]
+                self.assertTrue(override.items() <= env.items())
+                alternate = paths.state_roots(env)[1]
+                self.assertNotEqual(alternate, paths.STATE_ROOT)
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(paths, "STATE_ROOT", alternate):
+                    self.assertEqual(funes.main(["sessions"]), 0)
+                    self.assertEqual(self.calls()[-1][2]["FUNES_HOME"], str(selected))
+                    session = config.effective_config()
+                    self.assertIn(selected, role_tools.private_locations(env, session, project))
+                    self.assertIn((self.reader, True), funes.mounts(session).values())
+                    runtime.sync_tracker_runtime(session, self.root / "nested-host", policy=True, container=False)
+                    nested = self.root / "nested-host/config.json"
+                    with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(nested)}):
+                        self.assertEqual(funes.main(["sessions"]), 0)
+                        self.assertEqual(self.calls()[-1][2]["FUNES_HOME"], str(selected))
+                    runtime.sync_tracker_runtime(session, self.root / "box", policy=True, container=True)
+                    snapshot = (self.root / "box/config.json").read_text()
+                    self.assertNotIn(self.private.parent.name, snapshot)
+                    self.assertNotIn(str(selected), snapshot)
+                    with mock.patch.dict(os.environ, {"AGENT_BOX_MANAGED_ROLE": "worker"}):
+                        with self.assertRaisesRegex(AgentBoxError, "managed"):
+                            funes.main(["sessions"])
+
     def test_host_and_box_launch_overrides_refresh_the_accounts_the_cli_uses(self):
         project = self.launch_workspace()
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
@@ -643,6 +753,61 @@ else:
             self.refresh_with(start.call_args.kwargs["env"])
         self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"], ["real.jsonl"])
 
+    def test_running_box_checks_pinned_profile_and_history_mounts_without_losing_other_sources(self):
+        self.prepare()
+        account = self.root / "account"
+        old = self.root / "pinned"
+        self.add(account / "nested/sessions/rollout-original.jsonl")
+        account.rename(old)
+        self.add(account / "nested/sessions/rollout-replacement.jsonl")
+        self.add(paths.CLAUDE_HOME / "projects/work/good.jsonl")
+        work = paths.agy_state_root(paths.STATE_ROOT, "a" * 16)
+        for root in (work, paths.agy_state_root(paths.STATE_ROOT, "b" * 16)):
+            self.add(root / "antigravity-cli/brain" / root.name / ".system_generated/logs/transcript_full.jsonl")
+        profiles = {"CODEX_HOME": old / "nested", "CLAUDE_CONFIG_DIR": paths.CLAUDE_HOME}
+        binds = funes.mounts() | {old: (account, False), paths.CLAUDE_HOME: (paths.CLAUDE_HOME, False),
+                                 paths.CONTAINER_AGY_ROOT: (work, False)}
+        # /proc/self/root lets the fixture model a bind still seeing the old directory.
+        running = {"State": {"Pid": os.getpid()}}
+        with mock.patch.object(subprocess, "Popen") as start:
+            report = funes.launch(True, "claude", binds=binds, profiles=profiles, running=running)
+        self.assertIn("skipped CODEX_HOME", " ".join(report))
+        self.assertIn("Antigravity", " ".join(report))
+        self.assertIn("agent-box stop", " ".join(report))
+        self.refresh_with(start.call_args.kwargs["env"])
+        self.assertEqual([name for name, *_ in self.calls()], ["claude", "agy", "funes"])
+        self.assertEqual(self.calls()[1][1][1], "b" * 16)
+        # A nested bind still pins its old object even when its path maps identically.
+        profiles["CODEX_HOME"] = account / "nested"
+        child = account / "nested/sessions"
+        binds = funes.mounts() | {account: (account, False), child: (child, False),
+                                 paths.CLAUDE_HOME: (paths.CLAUDE_HOME, False)}
+        samefile = os.path.samefile
+        with (mock.patch.object(os.path, "samefile", side_effect=lambda src, dest: src != child and samefile(src, dest)),
+              mock.patch.object(subprocess, "Popen") as start):
+            report = funes.launch(True, "codex", binds=binds, profiles=profiles, running=running)
+        self.assertIn("skipped CODEX_HOME", " ".join(report))
+        self.assertEqual(start.call_args.kwargs["env"]["CODEX_HOME"], "")
+        with mock.patch.object(subprocess, "Popen") as start:
+            report = funes.launch(True, "claude", binds=binds, profiles=profiles, running={})
+            self.assertIn("skipped CLAUDE_CONFIG_DIR", " ".join(report))
+            self.assertEqual(start.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], "")
+            self.assertEqual(funes.launch(True, "codex", binds=binds, profiles=profiles), [])
+            self.assertEqual(start.call_args.kwargs["env"]["CODEX_HOME"], str(account / "nested"))
+
+    def test_detached_scan_rechecks_a_mount_replaced_after_launch(self):
+        self.prepare()
+        self.add(paths.CODEX_HOME / "sessions/rollout-before.jsonl")
+        self.add(paths.CLAUDE_HOME / "projects/work/healthy.jsonl")
+        binds = funes.mounts() | {p: (p, False) for p in (paths.CODEX_HOME, paths.CLAUDE_HOME)}
+        with mock.patch.object(subprocess, "Popen") as start:
+            self.assertEqual(funes.launch(True, "claude", binds=binds, running={"State": {"Pid": os.getpid()}}), [])
+        paths.CODEX_HOME.rename(paths.CODEX_HOME.with_name("previous"))
+        self.add(paths.CODEX_HOME / "sessions/rollout-replacement.jsonl")
+        self.refresh_with(start.call_args.kwargs["env"])
+        self.assertEqual([name for name, *_ in self.calls()], ["claude", "funes"])
+        self.assertIn("agent-box stop", (self.reader / "status").read_text())
+
     def test_all_five_ordinary_launchers_request_refresh_with_normal_or_named_apis(self):
         """Stop before executing the model. Every path should reach the same host helper."""
         from agent_box import external_launch
@@ -663,12 +828,82 @@ else:
                         runtime.runtime_main([agent], runtime.PACKAGE_ROOT, api_provider=name)
                     self.assertEqual(start.call_args.args, (True, agent))
 
+    def test_alternate_claude_home_gets_transient_discovery_on_host_and_in_boxes(self):
+        project = self.launch_workspace()
+        alternate = project / "alternate"
+        options = runtime.LaunchOptions(env=[("CLAUDE_CONFIG_DIR", str(alternate))], tmux=False)
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "current", return_value=({}, [])))
+        self.enterContext(mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture"))
+        self.enterContext(mock.patch.object(funes, "launch", return_value=[]))
+        prompt = "--append-system-prompt"
+
+        def command(args, *, box=False):
+            if box:
+                with (mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as start,
+                      self.assertRaises(SystemExit) as result):
+                    runtime.runtime_main(["claude", *args], runtime.PACKAGE_ROOT, options)
+                self.assertEqual(result.exception.code, 0)
+                return start.call_args.args[2][1:]
+            with mock.patch.object(subprocess, "call", return_value=0) as start:
+                self.assertEqual(runtime.host_main("claude", args, options), 0)
+            argv = start.call_args.args[0]
+            self.assertEqual(start.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(alternate))
+            return argv[argv.index("/bin/claude") + 1:]
+
+        for box in (False, True):
+            args = ["-p", "--system-prompt", "chosen", "--", "--help"]
+            received = command(args, box=box)
+            self.assertEqual(received[:4], [*args[:3], prompt])
+            self.assertIn("agent-box funes recall", received[4])
+            self.assertEqual(received[5:], args[3:])
+            custom = ["--append-system-prompt", "custom", "question"]
+            received = command(custom, box=box)
+            self.assertEqual(received.count(prompt), 1)
+            self.assertTrue(received[1].startswith("custom\n\n"))
+            self.assertIn("ab-funes", received[1])
+            self.assertEqual(custom[1], "custom")
+            for args in (["--version"], ["-V"], ["mcp", "list"], ["--safe-mode"], ["--bare", "-p", "query"]):
+                self.assertEqual(command(args, box=box), args)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_MANAGED_ROLE": "worker"}):
+                self.assertEqual(command([], box=box), [])
+            with mock.patch.object(self.settings.host, "claude_skill_links", False):
+                self.assertEqual(command([], box=box), [])
+            with mock.patch.dict(self.settings.box.env.set, {"CLAUDE_CODE_SIMPLE": "1"}):
+                self.assertEqual(command([], box=box), [])
+            with mock.patch.object(self.settings.agents, "funes", False):
+                self.assertEqual(command([], box=box), [])
+        self.assertFalse(alternate.exists())
+
+    def test_claude_preserves_existing_discovery_and_custom_prompt_forms(self):
+        args = ["--append-system-prompt-file", "owner.txt", "--append-system-prompt=keep me"]
+        profile = {"CLAUDE_CONFIG_DIR": paths.CLAUDE_HOME}
+        self.add(paths.CLAUDE_HOME / "skills/ab-funes/SKILL.md")
+        self.assertEqual(funes.claude_arguments(args.copy(), profile), args)
+        alternate = {"CLAUDE_CONFIG_DIR": self.root / "alternate"}
+        received = funes.claude_arguments(args.copy(), alternate)
+        self.assertEqual(received[:2], args[:2])
+        self.assertTrue(received[2].startswith(args[2]))
+        self.assertIn("agent-box funes recall", received[2])
+        self.assertEqual(len(received), 3)
+
     def test_sessions_get_the_switch_and_no_host_memory_path_or_token(self):
         self.prepare()
+        self.settings.host.claude_skill_links = False
+        self.settings.host.notifications.telegram_token = "unrelated-token"
         for box in (True, False):
             directory = self.root / str(box)
             runtime.sync_tracker_runtime(self.settings, directory, policy=True, container=box)
             snapshot = directory / "config.json"
             self.assertNotIn(str(self.home), snapshot.read_text())
+            self.assertNotIn("unrelated-token", snapshot.read_text())
+            self.assertEqual("funes_profile" in json.loads(snapshot.read_text()), not box)
             with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}):
-                self.assertTrue(config.effective_config(include_project=False).agents.funes)
+                settings = config.effective_config(include_project=False)
+                self.assertTrue(settings.agents.funes)
+                self.assertFalse(settings.host.claude_skill_links)
+                invalid = json.loads(snapshot.read_text()) | {"funes_profile": "../other"}
+                snapshot.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(AgentBoxError, "snapshot"):
+                    funes.main(["status"])

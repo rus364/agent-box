@@ -364,7 +364,7 @@ def reopened(base, launch, root=None):
     if not _left(opened, project_root(root)):
         return base, launch
     fresh = config_module.load_config()
-    for name in ("_private_paths", "_workflow_guidance"):
+    for name in ("_private_paths", "_workflow_guidance", "_funes_profile"):
         if hasattr(base, name):
             setattr(fresh, name, getattr(base, name))
     if "tracker" in launch:

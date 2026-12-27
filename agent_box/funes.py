@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -21,6 +22,7 @@ from pathlib import Path
 from . import paths
 from .atomicio import atomic_write_file, atomic_write_json, atomic_write_text, read_json, read_owned_path
 from .errors import AgentBoxError, FunesRefreshError
+from .mounts import verify_mounted_object
 
 _RELEASE = "https://huggingface.co/buckets/huggingface/funes/resolve/v1.15.0/"
 _BINARIES = {
@@ -44,6 +46,8 @@ _NESTED = ("Nested boxes have no Funes mounts. Run agent-box funes status in the
 _MODEL_READY = "hf/hub/.agent-box-model-ready"
 _CODEX_HISTORY = ("sessions", "archived_sessions")
 _CLAUDE_HISTORY = ("projects",)
+_HARD_LINKS = "Files with multiple hard links are skipped. Use independent transcript copies."
+_STALE_MOUNT = "A profile mount changed. Save your work, run agent-box stop and relaunch."
 
 
 def _install(path, url, digest):
@@ -113,24 +117,29 @@ def _preserved(root):
         names = json.loads(read_owned_path(root / "standalone.json"))
     except FileNotFoundError:
         return set()
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot verify protected Funes homes in {root / 'standalone.json'}") from exc
     if not isinstance(names, list) or not all(isinstance(name, str) and "\0" not in name
                                              and Path(name).is_absolute() for name in names):
         raise AgentBoxError("cannot verify protected standalone Funes homes")
     return set(map(Path, names))
 
 
-def _protect_state_home(root, home):
-    # Only collisions need a record. The active marker goes away on opt-out
-    # and the user's next shell may have a different FUNES_HOME.
-    roots = (paths.STATE_ROOT, paths.CONFIG_ROOT, paths.HOST_PRIVATE_STATE_ROOT, paths.HOST_LOCK_ROOT)
-    if not home.is_absolute() or not _overlaps_store(home, roots):
-        return False
-    if os.path.lexists(home):
-        known = _preserved(root)
-        protected = known | {home, home.resolve()}
-        if protected != known:
-            atomic_write_json(root / "standalone.json", sorted(map(str, protected)), 0o600)
-    return True
+def _remember_standalone(root, *homes):
+    # A later shell can change FUNES_HOME. Retain exclusions for scoped
+    # roles and uninstall even after the active marker goes away.
+    known = _preserved(root)
+    protected = known.union(homes)
+    if protected != known:
+        atomic_write_json(root / "standalone.json", sorted(map(str, protected)), 0o600)
+
+
+def standalone_homes(root):
+    active = paths.selected_funes_home(root)
+    homes = _preserved(root)
+    if active and active != root / "local":
+        homes.add(active)
+    return homes
 
 
 def protect_uninstall(roots):
@@ -140,10 +149,7 @@ def protect_uninstall(roots):
     if reader.is_symlink():
         raise AgentBoxError(f"Cannot verify standalone Funes homes through {reader}")
     try:
-        homes = _preserved(root) | {paths.DEFAULT_FUNES_HOME, paths.FUNES_HOME}
-        active = paths.selected_funes_home(root)
-        if active and active != root / "local":
-            homes.add(active)
+        homes = standalone_homes(root) | {paths.DEFAULT_FUNES_HOME, paths.FUNES_HOME}
         for home in homes:
             if home.is_absolute() and _overlaps_store(home, roots) and os.path.lexists(home):
                 raise AgentBoxError(f"Cannot remove a standalone Funes home at {home}. "
@@ -162,7 +168,10 @@ def _select(root, previous, report):
     if home.is_absolute() and _overlaps_store(home, (root,)):
         raise AgentBoxError(f"move FUNES_HOME outside the managed Funes directory {root}")
     profiles = (paths.CODEX_HOME, paths.CLAUDE_HOME, paths.CONTAINER_AGY_ROOT, paths.FREEHAND_HOME)
-    if _protect_state_home(root, home):
+    roots = (paths.STATE_ROOT, paths.CONFIG_ROOT, paths.HOST_PRIVATE_STATE_ROOT, paths.HOST_LOCK_ROOT)
+    if home.is_absolute() and _overlaps_store(home, roots):
+        if os.path.lexists(home):
+            _remember_standalone(root, home, home.resolve())
         reason = "overlaps agent-box state or configuration that purge can delete"
     elif _overlaps_store(home, profiles) or paths.native_profile_entry(home / "memory"):
         reason = "overlaps an agent profile. Boxes may already have write access through that profile"
@@ -179,9 +188,10 @@ def _select(root, previous, report):
 
 def _revoke(root, previous):
     from . import runtime
-    if previous and previous != root / "local":
-        _protect_state_home(root, previous)
+    # Stop reads and new refreshes even if recording the old home fails.
     (root / "read/active").unlink(missing_ok=True)
+    if previous and previous not in (root / "local", paths.DEFAULT_FUNES_HOME):
+        _remember_standalone(root, previous)
     (root / "active").unlink(missing_ok=True)
     # Stop admission before checking the writer. A retry must check again
     # even if an earlier attempt already removed the marker.
@@ -247,10 +257,10 @@ def _home(reader):
     raise AgentBoxError(f"Funes is unavailable or its local memory changed. {_RETRY}")
 
 
-def mounts():
+def mounts(settings=None):
     """Never share the agent registry, Hub credentials, converter inputs or writable host tools."""
     try:
-        reader = paths.funes_root() / "read"
+        reader = paths.funes_root(settings) / "read"
         home = _home(reader)
     except AgentBoxError:
         return {}
@@ -267,7 +277,30 @@ def profile_paths(cwd, *layers):
     return profiles
 
 
-def _host_profile(profile, folders, binds):
+def claude_arguments(args, profiles):
+    """An alternate Claude home may never have received the shared skill link."""
+    home = profiles["CLAUDE_CONFIG_DIR"]
+    if os.environ.get("AGENT_BOX_MANAGED_ROLE") or {"--safe-mode", "--bare", "--disable-slash-commands"}.intersection(args):
+        return args
+    if home == paths.CLAUDE_HOME and (home == paths.DEFAULT_CLAUDE_HOME or os.path.isfile(home / "skills/ab-funes/SKILL.md")):
+        return args
+    hint = ('In ordinary sessions only, use ab-funes or `agent-box funes recall "project and topic"` '
+            'for relevant past decisions. Verify results and keep secrets private. Skip memory in assigned roles.')
+    # Repeating a text option can replace the user's prior value. Claude
+    # accepts the file form alongside a text append without reading it here.
+    option = "--append-system-prompt"
+    for i in reversed(range(len(args))):
+        if args[i] == option:
+            if i + 1 < len(args):
+                args[i + 1] += "\n\n" + hint
+            return args
+        if args[i].startswith(option + "="):
+            args[i] += "\n\n" + hint
+            return args
+    return [*args, option, hint]
+
+
+def _host_profile(profile, folders, binds, check_mount):
     if binds is None:
         return profile
     # Resolve in the box's mount namespace before touching any host path.
@@ -278,14 +311,55 @@ def _host_profile(profile, folders, binds):
     source, _ = binds[mount]
     if not source or not source.is_absolute() or ".." in source.parts:
         return None
+    check_mount(source, mount)
     for target, (other, _) in binds.items():
-        if (any(target.is_relative_to(profile / folder) for folder in folders)
-                and other != source / target.relative_to(mount)):
-            return None
+        if any(target.is_relative_to(profile / folder) for folder in folders):
+            if other != source / target.relative_to(mount):
+                return None
+            check_mount(other, target)
     return source / profile.relative_to(mount)
 
 
-def launch(enabled, agent, *, binds=None, profiles=None):
+def _refresh_environment(profiles, binds, running, report):
+    # Give the detached helper only host paths. Its subprocesses get
+    # an even smaller environment, independent of the user's shell.
+    env = {"PATH": os.defpath, "AGENT_BOX_STATE_DIR": str(paths.STATE_ROOT.absolute()),
+           "AGENT_BOX_CONFIG_DIR": str(paths.CONFIG_ROOT.absolute())}
+    mounted = {}
+
+    def check_mount(source, target):
+        if running is not None:
+            # The host can replace the directory again before the detached scan opens it.
+            info = verify_mounted_object(running, source, target).stat()
+            mounted[str(source)] = [info.st_dev, info.st_ino]
+
+    for key, default, folders in (("CODEX_HOME", paths.CODEX_HOME, _CODEX_HISTORY),
+                                  ("CLAUDE_CONFIG_DIR", paths.CLAUDE_HOME, _CLAUDE_HISTORY)):
+        profile = (profiles or {}).get(key, default.absolute())
+        try:
+            host = _host_profile(profile, folders, binds, check_mount)
+        except (OSError, ValueError):
+            host = None
+            report.append(f"Funes skipped {key} history. Cannot verify the running box's profile mount. {_RESTART}")
+        else:
+            if host is None:
+                report.append(f"Funes skipped {key} history. Use a profile under a host bind mount "
+                              "without conflicting mounts, or launch with --host.")
+        env[key] = str(host) if host else ""
+    source, _ = (binds or {}).get(paths.CONTAINER_AGY_ROOT, (None, False))
+    if running is not None and source:
+        try:
+            check_mount(source, paths.CONTAINER_AGY_ROOT)
+        except (OSError, ValueError):
+            env["AGENT_BOX_FUNES_SKIP_AGY"] = str(source)
+            report.append("Funes skipped this workspace's Antigravity history. "
+                          f"Cannot verify the running box's profile mount. {_RESTART}")
+    if mounted:
+        env["AGENT_BOX_FUNES_MOUNTS"] = json.dumps(mounted)
+    return env
+
+
+def launch(enabled, agent, *, binds=None, profiles=None, running=None, settings=None):
     """A busy indexer or a failed optional setup must never prevent ordinary launches."""
     from . import runtime
     if os.environ.get("AGENT_BOX_MANAGED_ROLE"):
@@ -295,7 +369,7 @@ def launch(enabled, agent, *, binds=None, profiles=None):
     report = []
     if binds is not None:
         actual = {k: v for k, v in binds.items() if k in (paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory")}
-        if actual != (mounts() if enabled else {}):
+        if actual != (mounts(settings) if enabled else {}):
             report.append(_RESTART)
     if enabled and agent and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         if agent == "freehand" and not os.path.lexists(paths.FREEHAND_HOME / "skills/ab-funes"):
@@ -309,18 +383,7 @@ def launch(enabled, agent, *, binds=None, profiles=None):
         try:
             reader = paths.funes_root() / "read"
             _home(reader)
-            # Give the detached helper only host paths. Its subprocesses get
-            # an even smaller environment, independent of the user's shell.
-            env = {"PATH": os.defpath, "AGENT_BOX_STATE_DIR": str(paths.STATE_ROOT.absolute()),
-                   "AGENT_BOX_CONFIG_DIR": str(paths.CONFIG_ROOT.absolute())}
-            for key, default, folders in (("CODEX_HOME", paths.CODEX_HOME, _CODEX_HISTORY),
-                                          ("CLAUDE_CONFIG_DIR", paths.CLAUDE_HOME, _CLAUDE_HISTORY)):
-                profile = (profiles or {}).get(key, default.absolute())
-                host = _host_profile(profile, folders, binds)
-                if host is None:
-                    report.append(f"Funes skipped {key} history. Use a profile under a host bind mount "
-                                  "without conflicting mounts, or launch with --host.")
-                env[key] = str(host) if host else ""
+            env = _refresh_environment(profiles, binds, running, report)
             subprocess.Popen([*runtime.helper(container=False), "_funes-refresh"], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, cwd=reader)
@@ -349,25 +412,38 @@ def _sources():
     if os.environ.get("CLAUDE_CONFIG_DIR") != "":
         yield "claude", paths.CLAUDE_HOME, (*_CLAUDE_HISTORY, "*"), "*.jsonl"
     for root in (paths.CONTAINER_AGY_ROOT, *workspace_states(paths.STATE_ROOT)):
-        yield "agy", root, ("antigravity-cli", "brain", "*", ".system_generated", "logs"), "transcript_full.jsonl"
+        if str(root) != os.environ.get("AGENT_BOX_FUNES_SKIP_AGY"):
+            yield "agy", root, ("antigravity-cli", "brain", "*", ".system_generated", "logs"), "transcript_full.jsonl"
 
 
-def _walk(root, onerror):
+def _check_mounted(mounted, path, fd):
+    if expected := mounted.get(str(path)):
+        info = os.fstat(fd)
+        if [info.st_dev, info.st_ino] != expected:
+            raise OSError(errno.ESTALE, "profile mount changed")
+
+
+def _walk(root, onerror, mounted):
     # The selected profile itself can be below a writable workspace bind.
     # fwalk protects descendants, but a link in the root path could escape it.
     with ExitStack() as stack:
         parent = None
+        current = Path()
         for part in root.absolute().parts:
             parent = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, parent)
+            current /= part
+            _check_mounted(mounted, current, parent)
         yield from os.fwalk(".", dir_fd=parent, onerror=onerror)
 
 
-def _transcripts(failed):
+def _transcripts(skip, mounted):
     for agent, root, folders, filename in _sources():
         def onerror(exc):
-            if not isinstance(exc, FileNotFoundError):
-                failed.add(agent)
+            if exc.errno == errno.ESTALE:
+                skip(agent, _STALE_MOUNT)
+            elif not isinstance(exc, FileNotFoundError):
+                skip(agent)
 
         def inspect(name):
             try:
@@ -376,12 +452,14 @@ def _transcripts(failed):
                 onerror(exc)
                 return None
             if stat.S_ISLNK(info.st_mode):
-                failed.add(agent)
+                skip(agent)
                 return None
             return info
 
         try:
-            for directory, dirs, files, parent in _walk(root, onerror):
+            for directory, dirs, files, parent in _walk(root, onerror, mounted):
+                if mounted:
+                    _check_mounted(mounted, root / directory, parent)
                 depth = len(Path(directory).parts)
                 if depth < len(folders):
                     pattern = folders[depth]
@@ -396,7 +474,10 @@ def _transcripts(failed):
                     dirs[:] = [name for name in dirs if inspect(name)]
                 for name in fnmatch.filter(files, filename):
                     info = inspect(name)
-                    if info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    if info and stat.S_ISREG(info.st_mode):
+                        if info.st_nlink != 1:
+                            skip(agent, _HARD_LINKS)
+                            continue
                         yield agent, root / directory / name, parent, info
         except OSError as exc:
             # fwalk raises errors opening the root directly.
@@ -425,8 +506,15 @@ def _index_changes(root, reader, home, directory, lock):
     pending = {}
     changes = directory / "changes"
     changes.mkdir()
-    failed = set()
-    for agent, path, parent, info in _transcripts(failed):
+    failed, hints = set(), set()
+
+    def skip(agent, hint=None):
+        failed.add(agent)
+        hints.add(hint or "Check directory and file access and jq. Symbolic links are skipped. "
+                  "Use real profile and transcript directories.")
+
+    mounted = json.loads(os.environ.get("AGENT_BOX_FUNES_MOUNTS", "{}"))
+    for agent, path, parent, info in _transcripts(skip, mounted):
         key = hashlib.sha256(os.fsencode(path)).hexdigest()
         stamp = [info.st_ino, info.st_size, info.st_mtime_ns]
         if previous.get(key) == stamp:
@@ -445,7 +533,10 @@ def _index_changes(root, reader, home, directory, lock):
         try:
             fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
             with os.fdopen(fd, "rb") as stream:
-                if not os.path.samestat(info, os.fstat(fd)):
+                _check_mounted(mounted, path, fd)
+                opened = os.fstat(fd)
+                if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                    skip(agent, _HARD_LINKS if opened.st_nlink > 1 else None)
                     continue
                 with raw.open("xb") as copy:
                     shutil.copyfileobj(stream, copy)
@@ -454,8 +545,8 @@ def _index_changes(root, reader, home, directory, lock):
             subprocess.run([*args, raw, output], check=True, env=env, timeout=120)
             output.replace(changes / output.name)
             pending[key] = stamp
-        except (OSError, subprocess.SubprocessError):
-            failed.add(agent)
+        except (OSError, subprocess.SubprocessError) as exc:
+            skip(agent, _STALE_MOUNT if isinstance(exc, OSError) and exc.errno == errno.ESTALE else None)
         finally:
             raw.unlink(missing_ok=True)
             output.unlink(missing_ok=True)
@@ -489,8 +580,7 @@ def _index_changes(root, reader, home, directory, lock):
         atomic_write_json(receipt, {"dataset": current, "transcripts": previous | pending}, 0o600)
     if failed:
         raise AgentBoxError(f"Could not read or convert some {', '.join(sorted(failed))} transcripts. "
-                            "Check directory and file access and jq. Symbolic links are skipped. "
-                            "Use real profile and transcript directories.")
+                            + " ".join(sorted(hints)))
     if not current:
         return "No indexed turns. Start a Claude Code, Codex or Antigravity conversation and launch an agent again."
     return f"Refresh complete. {len(pending)} changed transcripts."
@@ -557,7 +647,7 @@ def main(argv):
             raise AgentBoxError(f"This box lacks the current Funes memory. {_RESTART} "
                                 "If it is still unavailable, run agent-box config apply on the host outside agent-box.")
     else:
-        reader = paths.funes_root() / "read"
+        reader = paths.funes_root(settings) / "read"
         home = _home(reader)
     if args.verb == "status":
         print(f"Local Funes memory in {home}.")

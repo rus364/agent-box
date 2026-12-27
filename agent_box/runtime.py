@@ -1388,6 +1388,12 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["agy_state"] = agy_state
     if freehand_state is not None:
         rendered["freehand_state"] = freehand_state
+    if policy and not container and not inside_box():
+        # Scoped roles still need to exclude retained stores after opt-out.
+        rendered["funes_profile"] = paths.funes_profile(config)
+    if config.agents.funes and not config.host.claude_skill_links:
+        # A nested launch must also respect the owner's discovery opt-out.
+        rendered["host"] = {"claude_skill_links": False}
     if config.agents.funes and (container and inside_box() or getattr(config, "_funes_nested", False)):
         # A nested --host still reads the mounts of the box it runs in.
         rendered["funes_nested"] = True
@@ -1983,7 +1989,7 @@ def workspace_binds(
         if paths.FREEHAND_HOME in binds:
             raise AgentBoxError("A managed mount conflicts with the Freehand home")
         binds[paths.FREEHAND_HOME] = (paths.FREEHAND_HOME, False)
-    if config.agents.funes and not inside_box() and (shared := funes.mounts()):
+    if config.agents.funes and not inside_box() and (shared := funes.mounts(config)):
         try:
             check_funes_sources((src.resolve() for src, ro in binds.values() if not ro),
                                 [src.resolve() for src, _ in shared.values()])
@@ -2820,6 +2826,7 @@ class WorkspaceContainerSpec:
     requires_agy_profile: bool = False
     agy_conversation: bool = False
     profile_env: dict[str, str] = field(default_factory=dict, repr=False)
+    mount_inspection: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def freehand_state(self):
@@ -3417,6 +3424,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             browser_mounts=browser_mounts,
             profile_env=dict(item.split("=", 1) for item in current.get("Config", {}).get("Env") or ()
                              if item.startswith(("CODEX_HOME=", "CLAUDE_CONFIG_DIR="))),
+            mount_inspection={"State": {"Pid": current["State"].get("Pid")}},
             binds={
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") in {"bind", "volume"} and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
@@ -4736,13 +4744,17 @@ def claude_safe_mode_invocation(agent: str, rest: list[str]) -> bool:
     return "--safe-mode" in flags and is_claude_session_invocation(rest)
 
 
-def claude_session_args(rest: list[str], browser: list[str]) -> list[str]:
+def claude_session_args(rest: list[str], browser: list[str], *, config, profiles, host_env=None) -> list[str]:
     """Insert variadic MCP options after the prompt and before any option separator."""
-    try:
-        separator = rest.index("--")
-    except ValueError:
-        return [*rest, *browser]
-    return [*rest[:separator], *browser, *rest[separator:]]
+    separator = rest.index("--") if "--" in rest else len(rest)
+    args = rest[:separator]
+    if profiles and config.host.claude_skill_links:
+        # CLAUDE_CODE_SIMPLE selects the same minimal session as --bare.
+        env = host_env if host_env is not None else forwarded_user_values(config, os.environ)
+        simple = config.box.env.set.get("CLAUDE_CODE_SIMPLE", env.get("CLAUDE_CODE_SIMPLE", ""))
+        if simple.lower() not in {"1", "true", "yes", "on"}:
+            args = funes.claude_arguments(args, profiles)
+    return [*args, *browser, *rest[separator:]]
 
 
 @contextmanager
@@ -5002,14 +5014,15 @@ def _runtime_main(
     admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)
+    profiles = None
     if config.agents.funes or paths.CONTAINER_FUNES in binds:
         ordinary = agent in LAUNCH_AGENTS and not information and host_interactive_invocation(agent, rest, batch=True)
-        profiles = None
         if config.agents.funes and ordinary:
             lifetime = existing.profile_env if existing else {"CODEX_HOME": str(CODEX_HOME), "CLAUDE_CONFIG_DIR": str(CLAUDE_HOME)}
             profiles = funes.profile_paths(workspace.container_cwd, lifetime, forwarded_user_values(config, os.environ),
                                            config.box.env.set)
-        for problem in funes.launch(config.agents.funes, agent if ordinary else None, binds=binds, profiles=profiles):
+        for problem in funes.launch(config.agents.funes, agent if ordinary else None, binds=binds, profiles=profiles,
+                                    settings=config, running=existing.mount_inspection if existing else None):
             warn(problem)
     selected_image = (existing.image if existing is not None else
                       ensure_workspace_image(script_dir, config, allow_pull=not information))
@@ -5132,7 +5145,8 @@ def _runtime_main(
                 command = [
                     "claude", *(["--dangerously-skip-permissions"] if config.agents.claude.bypass_permissions else []),
                     *claude_session_args(rest, [*browser_claude_args(browser_dir),
-                        *browser_claude_args(personal_dir, server_name=personal_browser.SERVER)]),
+                        *browser_claude_args(personal_dir, server_name=personal_browser.SERVER)],
+                        config=config, profiles=profiles if not inside_box() else None),
                 ]
             else:
                 command = ["claude", *rest]
@@ -6867,14 +6881,19 @@ def _host_main(
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     # Only the Podman host can reserve a cluster. Managed boxes already own theirs.
-    reserves = not nested and host_interactive_invocation(agent, rest, batch=True)
+    ordinary = host_interactive_invocation(agent, rest, batch=True)
+    reserves = not nested and ordinary
     if reserves:
         host_k3s.check_launch(config, options, workspace)
     if before_launch:
         before_launch()
-    if config.agents.funes and reserves and not information_invocation(agent, rest):
-        for problem in funes.launch(True, agent, profiles=funes.profile_paths(workspace.cwd, env, config.box.env.set)):
-            warn(problem)
+    profiles = None
+    if (config.agents.funes and ordinary and not information_invocation(agent, rest)
+            and not getattr(getattr(config, "_project_base", config), "_funes_nested", False)):
+        profiles = funes.profile_paths(workspace.cwd, env, config.box.env.set)
+        if reserves:
+            for problem in funes.launch(True, agent, profiles=profiles):
+                warn(problem)
     if agent == "agy" and not nested and agy.invocation(rest).conversation:
         agy_settings.verify_workflow_permissions(paths.CONTAINER_AGY_ROOT)
     prepare_repository_guidance(config, workspace, agent, rest)
@@ -7028,10 +7047,11 @@ def _host_main(
         if agent == "codex":
             workflow_overrides += browser_codex_overrides(browser_dir, browser_command)
             workflow_overrides += browser_codex_overrides(personal_dir, personal_command, server_name=personal_browser.SERVER)
-        browser_args = browser_claude_args(browser_dir, browser_command) if agent == "claude" and is_claude_session_invocation(rest) else []
+        agent_args = rest
         if agent == "claude" and is_claude_session_invocation(rest):
+            browser_args = browser_claude_args(browser_dir, browser_command)
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
-        agent_args = claude_session_args(rest, browser_args) if agent == "claude" else rest
+            agent_args = claude_session_args(rest, browser_args, config=config, profiles=profiles, host_env=env)
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),

@@ -35,8 +35,13 @@ Use the session ID and turn numbers from a hit. Try the original language if
 hits are sparse. New indexes use the multilingual model. Existing local
 indexes keep their own model. The [shared skill](skills.md) is `ab-funes`.
 Keep Claude skill links and MiniMax external skill discovery enabled for
-automatic discovery. If you prefer to leave those off, give the agent the
-commands directly. Freehand gets its own copy in its normal skills directory.
+automatic discovery. With an alternate `CLAUDE_CONFIG_DIR`, agent-box can
+append a short search hint to the Claude session without installing links
+in that profile. If you also pass `--append-system-prompt-file`, combining
+the two [prompt options](https://code.claude.com/docs/en/cli-reference#system-prompt-flags)
+requires Claude Code 2.1.283 or newer. Resumed chats can keep their earlier
+prompt until compaction. If you prefer to leave discovery off, give the
+agent the commands directly. Freehand gets its own copy in its normal skills directory.
 
 A workspace box started inside another box gets no Funes mounts. Search in
 the outer workspace or on the host. Running `agent-box --host` inside the
@@ -58,6 +63,8 @@ Refresh follows the launch's `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, including
 If the host cannot map a profile or another mount hides its history,
 agent-box warns and skips that source. Use a mounted directory or start the
 agent with `--host`. To refresh a custom profile later, select it again.
+If a profile directory was replaced while a box was running, stop the box
+and relaunch so it sees the current directory.
 
 An initial import can take time. When you select an existing index, the
 first refresh also checks its model in the local cache for use in boxes.
@@ -66,8 +73,9 @@ Searches use the index built so far. A launch during another refresh leaves
 it running. Changes since the scan, including your current conversation,
 are picked up on a later launch. Check `agent-box funes status` for errors.
 If some files cannot be read or converted, the others can still be indexed.
-Use real directories and files for profiles and transcripts. Refresh skips
-symbolic links. Fix permissions or install `jq`, then launch again.
+Refresh skips symbolic links and files with multiple hard links. Use real
+directories and independent transcript copies. Fix permissions or install
+`jq` if needed, then launch again.
 
 If setup fails, check disk space, network access and `jq`, then run
 `agent-box config apply` **from a host terminal outside agent-box**.
@@ -87,9 +95,11 @@ in place and can independently publish a store if you later bind it.
 
 The reader, model cache, converters, refresh records and any separate index
 live under `~/.local/state/agent-box-private/<profile>/funes`, keyed by the
-agent-box state directory. Boxes get read-only mounts of the reader with its
-cache and the selected `memory/` directory. The integration shares no Hub
-credentials, standalone plugin registry or raw Antigravity directories.
+launcher's state directory. Changing `AGENT_BOX_STATE_DIR` or `XDG_DATA_HOME`
+for the agent alone does not switch its memory. Boxes get read-only mounts
+of the reader with its cache and the selected `memory/` directory. The
+integration shares no Hub credentials, standalone plugin registry or raw
+Antigravity directories.
 If a workspace or writable mount also covers all or part of the shared
 index, narrow the workspace or mount, use `:ro` for an extra mount or move
 the Funes home and apply again.
@@ -97,7 +107,9 @@ the Funes home and apply again.
 Clear the checkbox and save to stop new refreshes and remove the unchanged
 managed skill. If a refresh is still writing, wait for it to finish and
 retry the change or uninstall from a host terminal outside agent-box.
-Previously indexed turns can outlive their source transcripts.
+Previously indexed turns can outlive their source transcripts. The host keeps
+the locations of previously selected stores private from scoped role tools
+after you switch stores or turn memory off.
 `agent-box uninstall --purge` removes private state, including the separate
 index. It preserves standalone Funes homes. If a standalone home is inside
 a directory marked for deletion, move it elsewhere before retrying purge.

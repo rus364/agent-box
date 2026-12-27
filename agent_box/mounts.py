@@ -113,13 +113,14 @@ def inspected_bind_mounts(container):
 
 
 def verify_mounted_object(container, source, destination):
-    """Inspect records name a source path, but a bind pins the original inode."""
+    """Return the mounted path. Inspect names a source, but a bind pins the original inode."""
     pid = container.get("State", {}).get("Pid")
     if type(pid) is not int or pid <= 0:
         raise ValueError("the running box PID is unavailable")
     mounted = Path(f"/proc/{pid}/root") / destination.relative_to("/")
     if not os.path.samefile(source, mounted):
         raise ValueError("the running mount refers to a different directory")
+    return mounted
 
 
 def shielded_read_only(target: Path | None, source: Path, protected_path: Path, read_only_binds) -> bool:
