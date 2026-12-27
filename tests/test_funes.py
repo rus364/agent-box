@@ -596,7 +596,7 @@ else:
               mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home),
               contextlib.redirect_stdout(io.StringIO()) as output):
             for command in (["sessions"], ["status"]):
-                with self.assertRaisesRegex(AgentBoxError, "agent-box stop and relaunch"):
+                with self.assertRaisesRegex(AgentBoxError, "agent-box stop on the host and relaunch"):
                     funes.main(command)
             self.assertEqual(output.getvalue(), "")
             self.assertEqual(self.calls(), [])
@@ -920,7 +920,7 @@ else:
                       mock.patch.object(subprocess, "call", return_value=0) as launch):
                     self.assertEqual(runtime.host_main("agy", ["-p", "search"], runtime.LaunchOptions(tmux=False)), 0)
                     message = log.getvalue()
-                    self.assertEqual("agent-box stop and relaunch" in message, case in ("stale", "replaced"), message)
+                    self.assertEqual("agent-box stop on the host" in message, case in ("stale", "replaced"), message)
                     self.assertEqual("outer workspace" in message, case == "nested", message)
                     if case == "current":
                         self.assertNotIn("Funes", message)
@@ -963,6 +963,27 @@ else:
                         self.assertEqual(overlay["permissions"], {
                             "allow": [f"read_file({path})" for path in (snapshot, self.reader, memory)]})
                         self.assertEqual(funes.main(["sessions"]), 0)
+
+    def test_named_agy_reports_nested_memory_once_for_each_launch(self):
+        """The box launcher warns before the API wrapper runs. A later --host needs its own notice."""
+        from agent_box import external_launch
+        from test_external_config import agy_config
+
+        self.settings.agents.external_apis.update(agy_config().agents.external_apis)
+        state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        with mock.patch.object(runtime, "inside_box", return_value=True):
+            settings = self.settings
+            for container in (True, False):
+                notices = funes.launch(True, "agy", binds={} if container else None)
+                snapshot = runtime.session_runtime(settings, container=container, runtime_state=state)
+                env = {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}
+                with (self.subTest(container=container), mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(runtime, "warn", side_effect=notices.append)):
+                    settings = config.effective_config(include_project=False)
+                    command, _ = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, env)
+                    self.assertEqual(notices, [funes.NESTED_BOX])
+                    overlay = json.loads(Path(command[command.index("--settings") + 1]).read_text())
+                    self.assertNotIn("permissions", overlay)
 
     def test_named_agy_join_requires_the_host_sessions_selected_store(self):
         """Two valid stores can disagree even when the box reader matches its own memory."""
