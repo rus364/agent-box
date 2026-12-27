@@ -63,8 +63,8 @@ Omit those options to use automatic rules. `ext NAME agy` owns its settings
 and rejects a second `--settings`.
 
 Use absolute paths without symlinks and with only ASCII letters, digits,
-spaces and `._-/` for the state directory and local memory. Paths that
-could be interpreted as permission patterns are skipped.
+spaces and `._-/` for the state directory and local memory. Agent-box skips
+paths with a `.git` component or characters that could act as permission patterns.
 
 ## Capability matrix
 

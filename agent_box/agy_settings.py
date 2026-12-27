@@ -41,6 +41,7 @@ _STATUSLINE_SLOTS = (_STATUSLINE_KEY, _EMPTY_STATUSLINE, _NULL_STATUSLINE, *_NAT
 _SETTINGS_SLOTS = {*_PERMISSION_SLOTS, *_STATUSLINE_SLOTS}
 WORKSPACE_SETUP = ".agent-box-workspace-setup"
 _WORKFLOW_FILE_RULES = ("read_file(", "write_file(")
+_SANDBOX_PATH_HINT = "Use only ASCII letters, digits, spaces and ._-/ and avoid .git path components."
 
 
 def _literal_sandbox_path(path):
@@ -189,11 +190,14 @@ def session_candidate(config, args):
             and not os.environ.get("AGENT_BOX_MANAGED_ROLE") and agy.invocation(args).conversation)
 
 
-def _funes_reads(config, spec):
+def _funes_reads(config, spec, report):
     from .runtime import inside_box
 
     base = getattr(config, "_project_base", config)
-    if getattr(base, "_funes_nested", False) or getattr(base, "_funes_stale", False):
+    nested = getattr(base, "_funes_nested", False)
+    if nested or getattr(base, "_funes_stale", False):
+        if spec is None and inside_box():
+            report.append(funes.NESTED_BOX if nested else funes.BOX_MEMORY_UNAVAILABLE)
         return ()
     reader, memory = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory"
     if inside_box():
@@ -204,6 +208,7 @@ def _funes_reads(config, spec):
         if (all(b"ro" in mounted.get(path, ()) for path in (reader, memory))
                 and funes._matches_memory(reader, memory.parent)):
             return reader, memory
+        report.append(funes.BOX_MEMORY_UNAVAILABLE)
         return ()
     selected = funes.mounts(config)
     if not selected:
@@ -231,8 +236,8 @@ def session_permissions(config, args, snapshot, *, spec=None, target=None, repor
         if spec is not None and spec.admitted_id:
             verify_mounted_object(spec.mount_inspection, snapshot, visible)
     except (OSError, ValueError, RuntimeError):
-        report.append("Antigravity session reads omitted. Check the snapshot mount and use an unlinked state path "
-                      "with only ASCII letters, digits, spaces and ._-/")
+        report.append("Antigravity session reads omitted. Check the snapshot mount and use an unlinked state path. "
+                      + _SANDBOX_PATH_HINT)
         return None
     try:
         root = paths.CONTAINER_AGY_ROOT if spec is None else spec.binds[paths.CONTAINER_AGY_ROOT][0]
@@ -247,13 +252,13 @@ def session_permissions(config, args, snapshot, *, spec=None, target=None, repor
     extra = ()
     if config.agents.funes:
         try:
-            extra = _funes_reads(config, spec)
+            extra = _funes_reads(config, spec, report)
             if not all(_literal_sandbox_path(path) and (spec is not None or path.resolve(strict=True) == path)
                        for path in extra):
                 raise ValueError
         except (OSError, ValueError, RuntimeError):
-            report.append("Antigravity Funes reads omitted. Check the memory mounts and use unlinked paths "
-                          "with only ASCII letters, digits, spaces and ._-/")
+            report.append("Antigravity Funes reads omitted. Check the memory mounts and use unlinked paths. "
+                          + _SANDBOX_PATH_HINT)
             extra = ()
     if not extra and not config.agents.agy.workflow_permissions:
         return None

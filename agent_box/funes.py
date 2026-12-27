@@ -41,8 +41,10 @@ _CONVERTERS = {
 }
 _RETRY = "Run agent-box config apply from a host terminal outside agent-box to retry."
 _RESTART = "Save your sessions, run agent-box stop and relaunch to change Funes access."
-_NESTED = ("Nested boxes have no Funes mounts. Run agent-box funes status in the outer workspace "
-           "or on the host. Use agent-box --host in the outer workspace to keep its mounts.")
+NESTED_BOX = ("Nested boxes have no Funes mounts. Run agent-box funes status in the outer workspace "
+              "or on the host. Use agent-box --host in the outer workspace to keep its mounts.")
+BOX_MEMORY_UNAVAILABLE = (f"This box lacks the current Funes memory. {_RESTART} "
+                          "If it is still unavailable, run agent-box config apply on the host outside agent-box.")
 _MODEL_READY = "hf/hub/.agent-box-model-ready"
 _CODEX_HISTORY = ("sessions", "archived_sessions")
 _CLAUDE_HISTORY = ("projects",)
@@ -376,7 +378,7 @@ def launch(enabled, agent, *, binds=None, profiles=None, running=None, settings=
     if os.environ.get("AGENT_BOX_MANAGED_ROLE"):
         return []
     if runtime.inside_box():
-        return [_NESTED] if enabled and binds is not None else []
+        return [NESTED_BOX] if enabled and binds is not None else []
     report = []
     if binds is not None:
         selected = mounts(settings) if enabled else {}
@@ -661,11 +663,10 @@ def main(argv):
         raise AgentBoxError("Funes is off. Enable Agents > General > Shared memory (Funes) on the host.")
     if runtime.inside_box():
         if getattr(settings, "_funes_nested", False):
-            raise AgentBoxError(_NESTED)
+            raise AgentBoxError(NESTED_BOX)
         reader, home = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME
         if getattr(settings, "_funes_stale", False) or not _matches_memory(reader, home):
-            raise AgentBoxError(f"This box lacks the current Funes memory. {_RESTART} "
-                                "If it is still unavailable, run agent-box config apply on the host outside agent-box.")
+            raise AgentBoxError(BOX_MEMORY_UNAVAILABLE)
     else:
         reader = paths.funes_root(settings) / "read"
         home = _home(reader)

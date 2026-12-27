@@ -890,6 +890,49 @@ else:
                              {"allow": [f"read_file({target})"]})
         self.assertIn("Funes reads omitted", report[0])
 
+    def test_agy_host_in_a_box_reports_unavailable_memory_before_the_sandbox_starts(self):
+        """Without workflow access the sandbox cannot even read the snapshot for Funes recovery advice."""
+        project = self.launch_workspace()
+        self.running_box()
+        self.settings._agy_state_mounted = True
+        memory = self.home / "memory"
+        mounts = [(paths.CONTAINER_AGY_ROOT, [b"rw"]), (self.reader, [b"ro"]), (memory, [b"ro"])]
+        self.enterContext(mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"))
+        self.enterContext(mock.patch.object(runtime.agy, "check_image"))
+        self.enterContext(mock.patch.object(runtime.agy, "mount_entries", return_value=mounts))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "project_root", return_value=project))
+        self.enterContext(mock.patch.object(personal_config, "load", return_value={}))
+        for case in ("current", "stale", "nested", "replaced"):
+            self.settings._funes_nested = case == "nested"
+            self.settings._funes_stale = case in ("stale", "nested")
+            if case == "replaced":
+                memory.rename(self.home / "old")
+                memory.mkdir()
+            for workflow in (False, True):
+                self.settings.agents.agy.workflow_permissions = workflow
+                state = runtime.workspace_runtime_state(Workspace(project, project))
+                parent = runtime.session_runtime(self.settings, runtime_state=state)
+                with (self.subTest(case=case, workflow=workflow),
+                      mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(parent)}),
+                      mock.patch.object(runtime, "inside_box", return_value=True),
+                      contextlib.redirect_stderr(io.StringIO()) as log,
+                      mock.patch.object(subprocess, "call", return_value=0) as launch):
+                    self.assertEqual(runtime.host_main("agy", ["-p", "search"], runtime.LaunchOptions(tmux=False)), 0)
+                    message = log.getvalue()
+                    self.assertEqual("agent-box stop and relaunch" in message, case in ("stale", "replaced"), message)
+                    self.assertEqual("outer workspace" in message, case == "nested", message)
+                    if case == "current":
+                        self.assertNotIn("Funes", message)
+                    command = launch.call_args.args[0]
+                    if case != "current" and not workflow:
+                        self.assertNotIn("--settings", command)
+                        continue
+                    snapshot = launch.call_args.kwargs["env"]["AGENT_BOX_RUNTIME_CONFIG"]
+                    expected = [snapshot, self.reader, memory] if case == "current" else [snapshot]
+                    overlay = json.loads(Path(command[command.index("--settings") + 1]).read_text())
+                    self.assertEqual(overlay["permissions"]["allow"], [f"read_file({path})" for path in expected])
+
     def test_named_agy_inside_a_box_keeps_only_read_only_current_memory(self):
         """The external wrapper sees the box namespace, including stale or absent mounts on a joined box."""
         from agent_box import external_launch
@@ -998,16 +1041,18 @@ else:
         report = []
         self.assertIsNone(agy_settings.session_settings(self.settings, [], snapshot, report=report))
         self.assertIn("Funes", report[0])
+        self.assertIn(".git", report[0])
         self.settings.agents.agy.workflow_permissions = True
         self.assertEqual(agy_settings.session_permissions(self.settings, [], snapshot, report=[]),
                          {"allow": [f"read_file({snapshot})"]})
         pattern = self.add(self.root / "sessions*)/config.json")
         link = self.root / "config.json"
         link.symlink_to(snapshot)
-        for path in (pattern, link):
+        for path in (pattern, link, self.add(self.root / ".git/sessions/config.json")):
             report = []
             self.assertIsNone(agy_settings.session_settings(self.settings, [], path, report=report))
             self.assertIn("session reads omitted", report[0])
+            self.assertIn(".git", report[0])
 
     def test_all_five_ordinary_launchers_request_refresh_with_normal_or_named_apis(self):
         """Stop before executing the model. Every path should reach the same host helper."""
