@@ -14,7 +14,7 @@ agent-box doctor                           # check the box and its integrations
 agent-box version                          # or --version, -v, -V
 ```
 
-A bare `agent-box` starts `agents.default` (**Agents → Default agent**, Claude
+A bare `agent-box` starts `agents.default` (**Agents → General → Default agent**, Claude
 Code unless changed). The default agent receives only options: to pass a prompt,
 name the agent. An unknown word is refused rather than sent as a prompt.
 
@@ -148,6 +148,9 @@ forces `FREEHAND_HOME` to the account's `~/.freehand` even with `--env`.
 Workspace cleanup and uninstall preserve that account and its conversations.
 
 ## The workspace box
+
+[Shared memory (Funes)](integrations/funes.md) is optional. Turning it on or off
+changes which local conversation history a new box can read.
 
 The first box launch in a project creates its box from the current settings and
 flags. Later `claude`, `codex`, `mcode`, `agy`, `freehand`, `shell` and `doctor`

@@ -41,7 +41,7 @@ from . import claude_settings
 from . import notify as notify_module
 from . import notify_service
 from . import agy, agy_bridge, agy_settings, browser, freehand, host_k3s, k3s, mcode, mcode_bridge, paths
-from . import host_podman, nested_podman, runtime_bundle
+from . import funes, host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_owned_path, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
@@ -740,6 +740,8 @@ def remove_managed_skill(name: str, directory: Path | None = None) -> bool:
 def managed_skills(config: Config) -> set[str]:
     """The shipped skills the current configuration asks for."""
     wanted = {"ab-setup"}
+    if config.agents.funes:
+        wanted.add("ab-funes")
     if config.tracker.enabled or config.workflow.enabled:
         wanted.add("ab-tracker")
     if config.workflow.enabled:
@@ -1345,6 +1347,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         "usage": checked_layout(config.usage),
         "agents": {
             "default": config.agents.default,
+            "funes": config.agents.funes,
             "claude": {"remote_control": config.agents.claude.remote_control,
                        "bypass_permissions": config.agents.claude.bypass_permissions},
             "codex": config.agents.codex.to_dict(),
@@ -1977,6 +1980,11 @@ def workspace_binds(
         if paths.FREEHAND_HOME in binds:
             raise AgentBoxError("A managed mount conflicts with the Freehand home")
         binds[paths.FREEHAND_HOME] = (paths.FREEHAND_HOME, False)
+    if config.agents.funes and not inside_box():
+        for target, bind in funes.mounts().items():
+            if any(dst.is_relative_to(target) or target.is_relative_to(dst) for dst in binds):
+                raise AgentBoxError(f"A mount overlaps shared Funes memory at {target}")
+            binds[target] = bind
     return binds
 
 
@@ -4983,6 +4991,10 @@ def _runtime_main(
     admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)
+    if config.agents.funes or paths.CONTAINER_FUNES in binds:
+        ordinary = agent in LAUNCH_AGENTS and not information and host_interactive_invocation(agent, rest, batch=True)
+        for problem in funes.launch(config.agents.funes, agent if ordinary else None, binds=binds):
+            warn(problem)
     selected_image = (existing.image if existing is not None else
                       ensure_workspace_image(script_dir, config, allow_pull=not information))
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
@@ -6059,7 +6071,7 @@ def apply_config(config: Config, **options) -> list[str]:
 def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[str], *, session=False, saved_host=False,
                   desktop_first_use=False, desktop_only=False, desktop_app_dir=None, mcode_session=None,
                   agy_workspace=None, agy_skills_dir=None, agy_workflow_box=None,
-                  agy_workspace_ready=False) -> list[str]:
+                  agy_workspace_ready=False, freehand_memory_only=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -6082,6 +6094,14 @@ def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[
     renders the same report instead of each narrating its own.
     """
     apply_host = not session and _allow_host_apply(saved_host)
+    if freehand_memory_only:
+        if apply_host and config.agents.funes:
+            freehand.prepare_home()
+            skills = paths.FREEHAND_HOME / "skills"
+            if skills.is_symlink():
+                return [f"Preserved symlinked Freehand skills directory {skills}"]
+            install_managed_skill("ab-funes", skills)
+        return report
     agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session, report=report)
@@ -6177,14 +6197,19 @@ def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[
         # Its tools are one project's; the host decides which tool skills the shared tree needs.
         shared = copy.deepcopy(saved)
         shared.host.tool_skills = False
+        # An older session must not restore the global skill after opt-out.
+        shared.agents.funes = False
     else:
         from .personal_config import enabled_anywhere
         shared, problems = enabled_anywhere(saved)
         report.extend(problems)
         retire = not problems
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
-    # Except for the tool skills the owner turned off: no project's settings can turn them back on.
-    removable = retire or (TOOL_SKILLS if not session and not saved.host.tool_skills else ())
+    # A global opt-out applies even when a personal file is unreadable.
+    global_skills = {"ab-funes"}
+    if not saved.host.tool_skills:
+        global_skills.update(TOOL_SKILLS)
+    removable = retire or (global_skills if not session else ())
     if changed := sync_managed_skills(shared, remove=removable):
         report.append(f"skills updated in {AGENT_SKILLS_DIR}: {', '.join(changed)}")
 
@@ -6211,6 +6236,11 @@ def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[
         try:
             _freehand_integrations(shared, report, removable=removable)
         except FreehandRefreshError as exc:
+            deferred.append(exc)
+    if apply_host:
+        try:
+            report.extend(funes.reconcile(saved.agents.funes))
+        except funes.FunesRefreshError as exc:
             deferred.append(exc)
     from . import agent_profiles
     report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
@@ -6590,6 +6620,10 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str],
         profile_errors.append(str(exc))
 
     disabled = Config()
+    try:
+        done.extend(funes.reconcile(False))
+    except funes.FunesRefreshError as exc:
+        profile_errors.append(str(exc))
     if include_freehand:
         _freehand_integrations(None, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False
@@ -6818,6 +6852,9 @@ def _host_main(
         host_k3s.check_launch(config, options, workspace)
     if before_launch:
         before_launch()
+    if config.agents.funes and reserves and not information_invocation(agent, rest):
+        for problem in funes.launch(True, agent):
+            warn(problem)
     if agent == "agy" and not nested and agy.invocation(rest).conversation:
         agy_settings.verify_workflow_permissions(paths.CONTAINER_AGY_ROOT)
     prepare_repository_guidance(config, workspace, agent, rest)

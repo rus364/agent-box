@@ -163,6 +163,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             managed_mcode_profiles[target] = profile
     managed_mcode_auth = {target / "auth": profile for target, profile in managed_mcode_profiles.items()}
     event_target = paths.CONTAINER_NOTIFY_EVENTS
+    funes_targets = (paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory") if any(
+        Path(target) == paths.CONTAINER_FUNES for target in binds) else ()
     resolved_entries = []
     for destination, (source, read_only) in binds.items():
         target = Path(destination)
@@ -178,6 +180,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"mount {target} overlaps notification IPC")
         if target == event_target and not source:
             raise MountError("invalid notification event mount")
+        if target in funes_targets and (not read_only or not source):
+            raise MountError("invalid Funes read-only mount")
+        if any(target != path and (_is_within(path, target) or _is_within(target, path)) for path in funes_targets):
+            raise MountError(f"mount {target} overlaps shared Funes memory")
         if not source:
             if target == agy_root:
                 raise MountError("invalid managed Antigravity CLI state mount")
@@ -197,6 +203,12 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
         # Only the launcher maps a directory to this distinct destination.
         # Explicit mounts, including the browser's, always use identical paths.
         allowed = ()
+        if target in funes_targets:
+            private = paths.HOST_PRIVATE_STATE_ROOT
+            if paths.is_funes_mount(original, source, target):
+                allowed = (private, private.resolve())
+            elif target == paths.CONTAINER_FUNES or source != original or source.name != "memory":
+                raise MountError("invalid shared Funes memory source")
         if target in managed and (
             target != agy_root or original != target or _is_within(source, paths.HOST_PRIVATE_STATE_ROOT)
         ):

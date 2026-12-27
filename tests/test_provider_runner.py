@@ -2466,6 +2466,23 @@ print(json.dumps(dict(type="turn.completed")))
             self.assertNotIn('proxy-secret', result['text'])
             streams.assert_not_called()
 
+    def test_managed_commands_cannot_use_the_coordinators_memory_switch(self):
+        """A role may inherit a snapshot for workflow helpers, including an enabled switch."""
+        from agent_box import config, funes
+        from agent_box.errors import AgentBoxError
+        settings = config.Config()
+        settings.agents.funes = True
+
+        def start(command, *, env, stdout, **kwargs):
+            with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(AgentBoxError, "managed roles"):
+                funes.main(["sessions"])
+            stdout.buffer.write(self.envelope)
+            return unittest.mock.Mock(returncode=0)
+
+        with (patch.object(config, "effective_config", return_value=settings),
+              patch.object(self.r.subprocess, "Popen", side_effect=start)):
+            self.assertEqual(self.r.run(self.route, "reviewer", self.root, "prompt"), self.report)
+
     def test_managed_agents_read_proxy_settings_from_workspace_shells(self):
         """Both managed CLIs combine the proxy handoff with allowed transport overrides."""
         from agent_box import config

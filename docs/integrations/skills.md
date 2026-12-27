@@ -6,6 +6,7 @@ agent-box installs its `ab-*` skills into `~/.agents/skills`
 | Skill | Installed when |
 | --- | --- |
 | `ab-setup` | Whenever saved settings are applied |
+| [`ab-funes`](funes.md) | Shared memory enabled, independent of tool skills |
 | `ab-tracker` | Tracker or workflow enabled |
 | `ab-adopt`, `ab-normalize`, `ab-interview`, `ab-plan`, `ab-work`, `ab-sync`, `ab-review`, `ab-pr`, `ab-land` | Workflow enabled |
 | `ab-kubernetes` | `box.tools.kubernetes` or `box.k3s.enabled` |

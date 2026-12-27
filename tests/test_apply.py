@@ -1482,6 +1482,34 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes()), {})
         self.assertFalse((home / "skills/ab-tracker").exists())
 
+    def test_shared_memory_owns_only_its_skill_in_a_fresh_freehand_home(self):
+        """A global memory choice must not create other grants on an unused profile."""
+        settings = Config()
+        settings.agents.funes = True
+        settings.host.tool_skills = False
+        settings.workflow.delegation_grant = True
+        settings.box.browser.enabled = True
+        home = paths.FREEHAND_HOME
+        with (mock.patch.object(runtime, "MANAGED_SKILLS_SOURCE", paths.MANAGED_SKILLS_SOURCE),
+              mock.patch.object(runtime.funes, "reconcile", return_value=[]) as apply):
+            runtime.apply_config(settings)
+            apply.assert_called_once_with(True)
+            self.assertFalse(home.exists())
+            self.assertTrue((self.shared / "ab-funes/SKILL.md").is_file())
+            self.assertTrue((self.claude / "skills/ab-funes").is_symlink())
+            runtime.apply_config(settings, freehand_memory_only=True)
+            self.assertEqual([entry.name for entry in home.iterdir()], ["skills"])
+            self.assertEqual([entry.name for entry in (home / "skills").iterdir()], ["ab-funes"])
+            custom = home / "skills/ab-funes/SKILL.md"
+            custom.write_text("personal memory skill")
+            runtime.apply_config(Config())
+            self.assertEqual(apply.call_args.args, (False,))
+            self.assertEqual(custom.read_text(), "personal memory skill")
+            self.assertFalse((self.claude / "skills/ab-funes").is_symlink())
+            runtime.apply_config(settings, session=True)
+            self.assertFalse((self.shared / "ab-funes").exists())
+            self.assertEqual(apply.call_count, 2)
+
     def test_freehand_preserves_an_unmarked_skill_even_if_its_name_matches_a_shipped_skill(self):
         """A name collision must neither claim a personal skill on install nor delete it on opt-out."""
         skill = paths.FREEHAND_HOME / "skills/ab-tracker"

@@ -156,7 +156,7 @@ class LaunchOptionDispatchTests(unittest.TestCase):
         from agent_box.completion import COMMANDS, HIDDEN
         from agent_box.config import LAUNCH_AGENTS
 
-        own_parser = {"tracker", "workflow", "text", "links", "completion", "help", *LAUNCH_AGENTS}
+        own_parser = {"tracker", "workflow", "text", "links", "funes", "completion", "help", *LAUNCH_AGENTS}
         self.assertEqual(COMMANDS.keys() | (HIDDEN - {"-h", "--help"}), cli.COMMAND_HELP.keys() | own_parser)
         for command in cli.COMMAND_HELP:
             for flag in ("--help", "-h"):
@@ -175,7 +175,7 @@ class LaunchOptionDispatchTests(unittest.TestCase):
                     cli.main()
                 self.assertIn("Usage: agent-box", output.getvalue())
         for argv in (["help"], ["--help"], ["-h"], ["links", "--help"], ["completion"], ["completion", "-h"],
-                     ["text", "--help"]):
+                     ["text", "--help"], ["funes", "--help"]):
             with (self.subTest(argv=argv),
                   unittest.mock.patch("sys.argv", ["agent-box", *argv]),
                   unittest.mock.patch.object(project_config, "load", side_effect=AgentBoxError("broken project")),

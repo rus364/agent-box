@@ -169,6 +169,7 @@ agent-box config proposal apply   # in your own host terminal; review and confir
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | Default agent | `claude` | What a bare `agent-box` starts |
+| [Shared memory (Funes)](integrations/funes.md) | off | Search local transcripts across projects from all five CLIs |
 | Container permission bypass | off | Claude, Codex and Antigravity keep native permissions |
 | Claude status line | on | Workspace, Git, context and usage in one line |
 | Git identity | on | `user.name` and `user.email` for commits |

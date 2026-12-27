@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- [Shared local memory](docs/integrations/funes.md) is available under
+  **Agents → General**. It starts off. With it enabled, all five CLIs can
+  search across projects. Ordinary launches index Claude Code, Codex and
+  Antigravity CLI history in the background. Install `jq` on the host, save
+  the setting and relaunch affected boxes after `agent-box stop`.
+
 ## 0.6.8
 
 - Fixed a regression in 0.6.7 that could cause an HTTP 400 error on the first

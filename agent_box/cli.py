@@ -56,6 +56,7 @@ def usage_text() -> None:
   agent-box usage --panel
   agent-box notify test
   agent-box links open URL
+  agent-box funes recall QUERY | get SESSION [--from N] [--to N] | sessions | status
   agent-box build | update | rebuild
   agent-box uninstall [--purge] [--yes]
   agent-box completion bash|zsh
@@ -128,6 +129,7 @@ Installation:
 Other:
   tracker, workflow       Task tracker and workflow; see their --help
   text                    Temporary UTF-8 page delivery; see text --help
+  funes                   Search local cross-project memory (opt in under Agents > General)
   selftest                Fast checks without Podman
   statusline, notify claude|codex|agy|freehand
                           Entry points for agent status lines and notification hooks
@@ -1179,7 +1181,7 @@ def selftest() -> None:
 NON_RUNTIME = {
     "usage", "statusline", "notify", "config", "selftest", "version", "help", "-h", "--help",
     "build", "update", "rebuild", "tracker", "workflow", "text", "attach", "stop", "uninstall",
-    "completion", "links", "workspaces",
+    "completion", "links", "workspaces", "funes",
 }
 
 
@@ -1314,6 +1316,10 @@ def main() -> None:
         else:
             usage_refresh.main(*sys.argv[2:])
         return
+    if sys.argv[1:] == ["_funes-refresh"]:
+        from . import funes
+        funes.refresh()
+        return
     if sys.argv[1:2] == ["_browser"]:
         from . import browser
         raise SystemExit(browser.main(sys.argv[2:]))
@@ -1398,6 +1404,9 @@ def _run_command(options, args) -> None:
         if args and args[0] == "links":
             from . import links
             raise SystemExit(links.main(args[1:]))
+        if args and args[0] == "funes":
+            from . import funes
+            raise SystemExit(funes.main(args[1:]))
         if args and args[0] == "config":
             config_command(args[1:]); return
         if args and args[0] == "completion":

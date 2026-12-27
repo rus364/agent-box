@@ -45,6 +45,7 @@ HELP = {
                  "Empty inherits Engineering language; when both are empty, new tasks use your interaction language "
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
     "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. A project file cannot set it.",
+    "agents.funes": "All five CLIs and boxes can search local transcripts across projects, including sensitive tool output. Index Claude Code, Codex and Antigravity CLI in ~/.funes or FUNES_HOME. Bound homes get a separate local index. Requires jq and about 680 MiB of downloads. Off stops refresh and keeps data. Stop and relaunch existing boxes to change access.",
     "agents.claude": "Claude session settings, including --host, and its status line. A project file cannot set it.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
     "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. A project file cannot set it; never adds bypass in --host mode or changes managed workflow role policy.",
@@ -235,7 +236,7 @@ LABELS = {
     "bypass_permissions": "Bypass permissions (container)",
     "agents": "Agents", "box": "Workspace box", "credentials": "Credentials", "host": "Host",
     "language": "Engineering language", "tracker_language": "Tracker language",
-    "default": "Default agent", "statusline": "Status line",
+    "default": "Default agent", "funes": "Shared memory (Funes)", "statusline": "Status line",
     **AGENT_LABELS, "claude": "Claude", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
     "workflow_permissions": "Workflow permissions",
     "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "tool_skills": "Tool skills", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
@@ -385,7 +386,7 @@ MENU_GROUPS = {
         ("", ("agents", "usage", "box", "credentials", "tracker", "workflow", "host")),
     ),
     ("agents",): (
-        ("Launch", ("default",)),
+        ("General", ("default", "funes")),
         ("Agent CLIs", ("claude", "codex", "agy")),
         ("Provider access", ("proxy", "host_env", "external_apis")),
     ),

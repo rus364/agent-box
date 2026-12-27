@@ -54,6 +54,7 @@ Resume in the original mode, directory and account.
 | Resume after a crash | `claude --resume ID` | `codex resume ID` | `mcode --session ID` | `agy --conversation ID` | `freehand -c` or `freehand --resume ID` |
 | Box permission bypass | Setting | Setting | `/permission full` or profile | Setting; workflow allow rules | Commands run with your permissions; the box isolates |
 | Named API | `ext NAME claude` | `ext NAME codex` | `ext NAME mcode` | `ext NAME agy` (Gateway or Gemini) | `ext NAME freehand` |
+| [Shared Funes memory](funes.md) | Search and index | Search and index | Search only | Search and index | Search only |
 | Workflow roles | Native or managed | Native or managed | Native scout, otherwise managed | Managed only | Managed only |
 | Reviewer | Fresh native or managed | Fresh native or managed | Managed | Managed | Managed |
 | Quota and status line | `usage claude`, status line | `usage codex` | `usage mcode` | `usage agy`, status line | `freehand status`, no quota or reserve |

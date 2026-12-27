@@ -409,6 +409,10 @@ def agy_workflow_excluded_paths() -> tuple[Path, ...]:
 MCODE_PROFILES_HOME = HOST_HOME
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 CONTAINER_NOTIFY_EVENTS = CONTAINER_LAUNCH_ENV.with_name("notify-events")
+CONTAINER_FUNES = CONTAINER_LAUNCH_ENV.with_name("funes")
+CONTAINER_FUNES_HOME = CONTAINER_LAUNCH_ENV.with_name("funes-home")
+DEFAULT_FUNES_HOME = HOST_HOME / ".funes"
+FUNES_HOME = env_path("FUNES_HOME", DEFAULT_FUNES_HOME)
 
 
 def notify_events_root(root: Path | None = None) -> Path:
@@ -529,6 +533,19 @@ def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
 
 def agy_state_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(host_private_state(state_root), "agy", workspace_id)
+
+
+def funes_root() -> Path:
+    return _private_workspace_path(host_private_state(), "funes", "")
+
+
+def is_funes_mount(source: Path, resolved: Path, target: Path) -> bool:
+    """Only the reader and the fallback index may leave private host state."""
+    root = HOST_PRIVATE_STATE_ROOT
+    suffix = "read" if target == CONTAINER_FUNES else "local/memory"
+    return (source.is_relative_to(root)
+            and bool(re.fullmatch(r"[0-9a-f]{64}/funes/" + suffix, str(source.relative_to(root))))
+            and _unredirected_private_path(root, source, resolved))
 
 
 def workspace_private_kind(destination: Path) -> str:
@@ -700,7 +717,9 @@ def freehand_private_files(home):
 def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
     if not overrides_only:
-        yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT)
+        yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT, DEFAULT_FUNES_HOME, CONTAINER_FUNES, CONTAINER_FUNES_HOME)
+        if FUNES_HOME.is_absolute():
+            yield FUNES_HOME
         yield from freehand_private_files(FREEHAND_HOME)
     # An inactive native profile still needs review and delegation exclusions.
     if value := environ.get("FREEHAND_HOME"):

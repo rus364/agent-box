@@ -49,6 +49,14 @@ class AgyRefreshError(AgentBoxError):
     """The Antigravity profile needs repair before its integration refresh can finish."""
 
 
+class FunesRefreshError(AgentBoxError):
+    """Local memory setup can retry independently of launching an agent."""
+
+    @property
+    def pending(self):
+        return str(self)
+
+
 class FreehandRefreshError(AgentBoxError):
     """A Freehand profile problem can defer refresh without blocking other agents."""
 

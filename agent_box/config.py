@@ -1483,6 +1483,8 @@ class AgentsConfig:
     #: The agent a bare ``agent-box`` starts; an explicit agent name wins.
     #: Global only: which TUI to open is the user's habit, not a repository's policy.
     default: str = "claude"
+    #: A shared index exposes past transcripts across projects, including to workspace boxes.
+    funes: bool = False
     claude: ClaudeConfig = field(default_factory=ClaudeConfig)
     codex: CodexConfig = field(default_factory=CodexConfig)
     host_env: HostEnvConfig = field(default_factory=HostEnvConfig)
@@ -1493,6 +1495,7 @@ class AgentsConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "default": self.default,
+            "funes": self.funes,
             "claude": self.claude.to_dict(),
             "codex": self.codex.to_dict(),
             "agy": self.agy.to_dict(),
@@ -1507,6 +1510,7 @@ class AgentsConfig:
         agent = _str(data, "default")
         return cls(
             default=agent if agent in LAUNCH_AGENTS else "claude",
+            funes=_bool(data, "funes", False),
             claude=ClaudeConfig.from_dict(data.get("claude")),
             codex=CodexConfig.from_dict(data.get("codex")),
             agy=AgyConfig.from_dict(data.get("agy")),

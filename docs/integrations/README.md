@@ -10,6 +10,7 @@ Use `agent-box config`. Some options can also be set
 | Integration | Default | What it is |
 | --- | --- | --- |
 | [Shared skills](skills.md) | links on | `ab-*` skills shared by the CLIs |
+| [Shared memory (Funes)](funes.md) | off | Local transcript search across projects for all five CLIs |
 | [Tracker](tracker.md) | off | Tasks in Vikunja, Jira and GitHub Projects |
 | [Workflow](workflow.md) | off | Tasks, model routing, fresh review and pull requests |
 | [External API providers](external-providers.md) | off | Your own API keys and endpoints |

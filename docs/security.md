@@ -21,6 +21,8 @@ The box sees:
   [`~/.agents` tree](integrations/skills.md) and its symlink targets;
 - your host MiniMax and Antigravity logins, with their conversations and settings
   kept separately per workspace;
+- when you opt into [Funes](integrations/funes.md), the read-only local index,
+  including Antigravity transcripts from other projects, plus a reader and model cache;
 - what the integrations you enabled expose.
 
 Git identity and provider transport settings are forwarded by default. Check the
