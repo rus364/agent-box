@@ -361,6 +361,26 @@ class ConfigDescribeTests(unittest.TestCase):
             self.assertFalse(fields[path]["default"])
             self.assertFalse(fields[path]["project_allowed"])
 
+    def test_host_permission_grants_are_global_and_unknown_inside_a_box(self):
+        """Neither project layer may grant host access or infer a choice from box settings."""
+        config = Config()
+        for agent in ("claude", "codex", "agy", "mcode"):
+            getattr(config.agents, agent).host_bypass_permissions = True
+        save_config(config, self.global_file)
+        _, saved = self.describe()
+        _, boxed = self.in_session(config, policy=True)
+        for agent in ("claude", "codex", "agy", "mcode"):
+            path = f"agents.{agent}.host_bypass_permissions"
+            self.assertFalse(saved[path]["default"])
+            self.assertTrue(saved[path]["effective"])
+            self.assertFalse(saved[path]["project_allowed"])
+            self.assertFalse(saved[path]["personal_allowed"])
+            self.assertEqual(boxed[path]["source"], "host-only")
+            self.assertNotIn("effective", boxed[path])
+        self.assertFalse(saved["agents.mcode.bypass_permissions"]["personal_allowed"])
+        self.assertFalse(saved["agents.mcode.bypass_permissions"]["project_allowed"])
+        self.assertFalse(boxed["agents.mcode.bypass_permissions"]["effective"])
+
     def test_a_session_snapshot_claims_no_global_value_for_host_only_settings(self):
         """A box can propose grant changes but cannot infer the host's omitted status line or link settings."""
         config = Config()

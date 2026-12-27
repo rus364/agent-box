@@ -124,6 +124,8 @@ terminal):
 
 - `agents.agy.remote_control` asks for native Remote Control where eligible.
 - `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions` in boxes.
+  `agents.agy.host_bypass_permissions` does the same for `--host` on the host.
+  Both are separate from the scoped workflow rules below.
 - `agents.agy.statusline` adds `agent-box statusline` to a free native slot; `/statusline`
   toggles it, and applying again keeps that choice.
 - `agents.agy.workflow_permissions` adds the workflow and tracker commands, routine Git
@@ -161,14 +163,29 @@ profile changes stay pending: restore access and apply again.
 
 ## Defaults
 
-**Container permissions.** Under **Agents → Claude** and **Agents → Codex**,
-`agents.claude.bypass_permissions` and `agents.codex.bypass_permissions` (both
-off) add `--dangerously-skip-permissions` or
-`--dangerously-bypass-approvals-and-sandbox` to new box sessions, including
-external API ones. Off leaves your own CLI configuration and arguments in effect.
-They do not affect `--host` or managed roles. Codex remote `/resume` rejects
-explicit permission overrides, so keep it off with
-[Remote Control](integrations/remote-control.md#codex).
+**CLI permissions.** Under **Agents**, each supported CLI has two independent
+switches, both off by default. **Bypass permissions (container)** sets
+`agents.<cli>.bypass_permissions` for new box launches. **Bypass permissions
+(--host)** sets `agents.<cli>.host_bypass_permissions` for launches on the host.
+**Host bypass can run commands with your account's permissions.** Only global
+settings can grant it. Both MiniMax switches are global too.
+
+| CLI | What enabling either switch adds in that mode |
+| --- | --- |
+| Claude Code (`claude`) | `--dangerously-skip-permissions` for conversations, including print and resume |
+| Codex (`codex`) | `--dangerously-bypass-approvals-and-sandbox` for sessions and batch work |
+| Antigravity CLI (`agy`) | `--dangerously-skip-permissions` for conversations, independently of [workflow permissions](#antigravity-cli) |
+| MiniMax Code (`mcode`) | `--permission full` for `exec` only. The TUI has no bypass flag |
+| Freehand | No switch. Commands already run without a sandbox or approval prompts |
+
+These switches affect ordinary launches, including named APIs. Off leaves
+native settings and arguments in control. Explicit permission options win,
+including Codex approval or sandbox overrides in a named API's **Config**.
+Agent-box also skips bypass for an explicit Codex profile, Claude
+`--safe-mode` or `--settings`, and Antigravity `--mode`, `--sandbox` or a
+settings file. Managed roles keep their own policies. Inside a box, `--host`
+adds neither override. Codex remote `/resume` rejects permission overrides,
+so leave bypass off in the mode you use with [Remote Control](integrations/remote-control.md#codex).
 
 ```bash
 agent-box config set --global agents.claude.bypass_permissions=true agents.codex.bypass_permissions=true
@@ -179,7 +196,7 @@ agent-box config proposal apply   # in your own host terminal; review and confir
 | --- | --- | --- |
 | Default agent | `claude` | What a bare `agent-box` starts |
 | [Shared memory (Funes)](integrations/funes.md) | off | Search local transcripts across projects from all five CLIs |
-| Container permission bypass | off | Claude, Codex and Antigravity keep native permissions |
+| Host and container permission bypass | off | Keep native permissions for Claude, Codex, Antigravity and MiniMax Code |
 | Claude status line | on | Workspace, Git, context and usage in one line |
 | Git identity | on | `user.name` and `user.email` for commits |
 | Provider transport settings | on | Proxy, CA and endpoint variables so a box can reach the network |

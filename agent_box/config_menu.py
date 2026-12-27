@@ -20,6 +20,11 @@ from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAUL
 from .model_catalog import load_model_catalogs
 from .usage_config import STORAGE as USAGE_LAYOUT_PATH
 
+_HOST_BYPASS = (" Global only, off by default. Commands can run with your host permissions. "
+                "Explicit permission options win. Boxes and managed roles keep their own policies.")
+_FREEHAND_PERMISSIONS = ("Freehand has no sandbox or approval prompts. Its commands run automatically "
+                         "with your permissions on the host or within the box's limits.")
+
 HELP = {
     "workflow.text_max_bytes": "Maximum delivered UTF-8 bytes (default 65536). Oversized notes/reports use the configured scout once; requirements stay exact and unresolved overflow stops delivery. Diffs are read on demand. Global only; not a session spending budget.",
     "workflow.text_retention_days": "Keep temporary text pages for this many days (default 7). New entries keep their creation-time expiry; setting changes affect new entries. Writes/preparation silently clean expired owned entries. Reads do not delete files. Global only.",
@@ -32,7 +37,7 @@ HELP = {
         "or create a rotation group. New scripts start disabled. Script text appears only in its editor. "
         "Use environment variables for command secrets. Global only."
     ),
-    "agents": "Which agent starts, how agents run, and which provider APIs and host variables they may use.",
+    "agents": "Choose your CLIs, permissions, provider APIs and host variables. " + _FREEHAND_PERMISSIONS,
     "box": "What the workspace box is built with, the k3s cluster and nested Podman storage beside it, sound, and its environment.",
     "credentials": "Host identity and credentials the box's own tools may use. Everything that exposes a credential is off by default.",
     "host": "Host-owned notifications, personal desktop browser access and Claude skill links. A project file cannot set it.",
@@ -44,17 +49,22 @@ HELP = {
     "workflow.tracker_language": ("Language of tracker tasks, plans, comments, normalization, adoption and plan sync. "
                  "Empty inherits Engineering language; when both are empty, new tasks use your interaction language "
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
-    "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. A project file cannot set it.",
+    "agents.default": "A bare `agent-box` starts this CLI. An explicit name wins. A project file cannot set it. " + _FREEHAND_PERMISSIONS,
     "agents.funes": "All five CLIs on the host and in outer boxes can search local transcripts across projects, including sensitive tool output. Index Claude Code, Codex and Antigravity CLI in ~/.funes or FUNES_HOME. Bound homes and homes inside agent profiles or agent-box state get a separate local index. Requires jq and about 680 MiB of downloads. Off stops new refreshes and keeps data. Stop and relaunch existing boxes to change access.",
     "agents.claude": "Claude session settings, including --host, and its status line. A project file cannot set it.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
-    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. A project file cannot set it; never adds bypass in --host mode or changes managed workflow role policy.",
+    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude box sessions unless you use --safe-mode or --settings. Off keeps native permissions. Explicit permission options win. Independent of --host and managed roles.",
+    "agents.claude.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude --host sessions unless you use --safe-mode or --settings." + _HOST_BYPASS,
     "agents.claude.statusline": "Activate the agent-box renderer in Claude. Existing user-owned status lines stay in place. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
-    "agents.codex": "Codex interactive session settings, including --host.",
+    "agents.codex": "Codex session settings, including --host and exec.",
+    "agents.mcode": "Choose permissions for MiniMax Code exec. Interactive sessions have no bypass flag. Use /permission full in the TUI to grant full access.",
+    "agents.mcode.bypass_permissions": "Add --permission full only to ordinary mcode exec in a box. Global only, off by default. Explicit --permission wins. The TUI, --host and managed roles keep their own policies.",
+    "agents.mcode.host_bypass_permissions": "Add --permission full only to ordinary --host mcode exec. The TUI keeps its own policy." + _HOST_BYPASS,
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
     "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
-    "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to Antigravity container sessions. Host launches keep native permissions.",
+    "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity box sessions unless you use --mode, --sandbox or a --settings file. Off keeps native permissions. Explicit permission options win. Independent of --host and workflow permissions.",
+    "agents.agy.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity --host sessions unless you use --mode, --sandbox or a --settings file. Separate from workflow permissions." + _HOST_BYPASS,
     "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations. Grant its sandbox read/write access to the dedicated workflow state directory. Existing ask and deny rules take precedence.",
     "agents.agy.statusline": "Add the agent-box line alongside Antigravity's native status display in the host and workspace. A native command keeps its slot. Use Antigravity's /statusline toggle to show or hide the custom line and Usage to choose its blocks.",
     "agents.codex.remote_control": (
@@ -63,7 +73,8 @@ HELP = {
         "Remote Control on the native Codex daemon. To use the native daemon for Remote Control again, "
         "turn this off and run codex app-server daemon enable-remote-control."
     ),
-    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to Codex container launches. Off by default; leaves the CLI's own sandbox, approvals and your explicit arguments effective. On can prevent remote /resume. A project file cannot set it; never adds bypass in --host mode or changes managed workflow role policy.",
+    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex box sessions unless you select a profile (--profile or -p). Off keeps native permissions. Explicit permission options win. Can prevent remote /resume. Independent of --host and managed roles.",
+    "agents.codex.host_bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex --host sessions unless you select a profile (--profile or -p). Can prevent remote /resume." + _HOST_BYPASS,
     "agents.codex.native_agent_wait": "Cache-aware waiting for native Codex subagents in tracked workflow sessions. Global only.",
     "agents.codex.native_agent_wait.enabled": "Set the root coordinator's default wait interval for native subagents. Off leaves Codex's native wait default unchanged.",
     "agents.codex.native_agent_wait.interval_seconds": "Seconds between coordinator turns while native subagents are still running, from 10 through 3600. Default 1680 keeps each turn inside the 30-minute prompt-cache guarantee.",
@@ -234,6 +245,7 @@ ACTION_HELP = {
 }
 LABELS = {
     "bypass_permissions": "Bypass permissions (container)",
+    "host_bypass_permissions": "Bypass permissions (--host)",
     "agents": "Agents", "box": "Workspace box", "credentials": "Credentials", "host": "Host",
     "language": "Engineering language", "tracker_language": "Tracker language",
     "default": "Default agent", "funes": "Shared memory (Funes)", "statusline": "Status line",
@@ -259,7 +271,6 @@ PATH_LABELS = {
     "workflow.parallel_tasks": "Parallel tasks",
     "agents.agy": "Antigravity CLI",
     "agents.agy.remote_control": "Remote Control",
-    "agents.agy.bypass_permissions": "Bypass permissions (container)",
     "agents.agy.workflow_permissions": "Workflow permissions",
     "agents.agy.statusline": "Status line",
     "agents.proxy": "HTTP proxy", "agents.proxy.no_proxy": "Bypass proxy for",
@@ -292,7 +303,8 @@ OPTION_HELP = {
     "box.network.mode": {"default": "Separate network namespace using the ordinary rootless backend.",
                          "host": "Share host localhost and ports; all workspace processes gain host network access."},
     "agents.default": {
-        name: f"A bare `agent-box` starts {label}." for name, label in AGENT_LABELS.items()
+        name: f"A bare `agent-box` starts {label}." + (" " + _FREEHAND_PERMISSIONS if name == "freehand" else "")
+        for name, label in AGENT_LABELS.items()
     },
     "tracker.provider": {
         "": "No default tracker. Choose a provider here or in the project before using tracker commands.",
@@ -387,7 +399,7 @@ MENU_GROUPS = {
     ),
     ("agents",): (
         ("General", ("default", "funes")),
-        ("Agent CLIs", ("claude", "codex", "agy")),
+        ("Agent CLIs", ("claude", "codex", "agy", "mcode")),
         ("Provider access", ("proxy", "host_env", "external_apis")),
     ),
     ("box",): (
@@ -411,17 +423,20 @@ MENU_GROUPS = {
     ),
     ("agents", "agy"): (
         ("Remote access", ("remote_control",)),
-        ("Permissions", ("bypass_permissions", "workflow_permissions")),
+        ("Permissions", ("bypass_permissions", "host_bypass_permissions", "workflow_permissions")),
         ("Display", ("statusline",)),
+    ),
+    ("agents", "mcode"): (
+        ("Permissions (exec only)", ("bypass_permissions", "host_bypass_permissions")),
     ),
     ("agents", "codex"): (
         ("Native agents", ("native_agent_wait",)),
         ("Remote access", ("remote_control",)),
-        ("Permissions", ("bypass_permissions",)),
+        ("Permissions", ("bypass_permissions", "host_bypass_permissions")),
     ),
     ("agents", "claude"): (
         ("Remote access", ("remote_control",)),
-        ("Permissions", ("bypass_permissions",)),
+        ("Permissions", ("bypass_permissions", "host_bypass_permissions")),
         ("Display", ("statusline",)),
     ),
     ("workflow", "worker"): (
@@ -617,7 +632,8 @@ def help_for(path):
         if text:
             return text
     if len(path) == 3 and path[:2] == ("box", "tools"):
-        return f"{TOOL_GROUP_HELP.get(path[-1], path[-1])}. A cached build applies this selection before the next new workspace. Stop/relaunch running workspaces explicitly; saving the selection does not interrupt them."
+        detail = " " + _FREEHAND_PERMISSIONS if path[-1] == "freehand" else ""
+        return f"{TOOL_GROUP_HELP.get(path[-1], path[-1])}.{detail} A cached build applies this selection before the next new workspace. Stop/relaunch running workspaces explicitly; saving the selection does not interrupt them."
     if len(path) == 3 and path[:2] == ("tracker", "connections"):
         return f"Connection settings for the {path[-1]} tracker. It is exposed only when tracker integration is enabled."
     if path == ("tracker", "connections", "github", "url"):
@@ -1011,8 +1027,10 @@ def edit(config, *, project=None, personal=None):
         add_line(screen, 0, title, title_width, curses.A_BOLD)
         add_line(screen, 0, count, len(count) + 1, x=width - len(count) - 1)
         add_line(screen, 1, "Up/Down: move  Home/End  PgUp/PgDn", width)
+        # Preserve distinguishing suffixes such as (--host) when values need only three columns.
+        compact = all(isinstance(row, tuple) and row[1] in ("[ ]", "[x]", ">") for row in rows)
         label_width = min(max((display_width(row[0]) for row in rows if isinstance(row, tuple)), default=0),
-                          32, list_width // 2 - 2)
+                          32, list_width - 8 if compact else list_width // 2 - 2)
         # Headings are drawn between rows, never stored in them, so selection and the
         # counter only ever see rows that can be chosen.
         lines = []

@@ -51,6 +51,7 @@ from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FILE_RACE_DELAYS, FreehandRefreshError, HerdrApplyError,
                      HerdrStateUnavailable, LaunchRaced, ProfileRefreshError, SharedFileConflict, retried)
 from .external_config import has_toml_spelling, toml_string
+from .external_launch import value_options as external_value_options
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import CREDENTIAL_SELECTIONS, CREDENTIAL_SNAPSHOTS, LaunchOptions, ineffective
 from .mounts import (
@@ -316,7 +317,7 @@ def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
 
 def codex_command(
     rest: list[str], config: Config,
-    browser_session_dir: Path | None = None,
+    browser_session_dir: Path | None = None, *, api_provider="",
 ) -> list[str]:
     """Build the Codex command, including all container-only config overrides.
 
@@ -333,9 +334,7 @@ def codex_command(
         command += ["-c", override]
     for override in codex_workflow_overrides(rest, config):
         command += ["-c", override]
-    if config.agents.codex.bypass_permissions:
-        command.append("--dangerously-bypass-approvals-and-sandbox")
-    return [*command, *rest]
+    return [*command, *permission_args("codex", rest, config, api_provider=api_provider)]
 
 
 def ensure_state_dirs() -> None:
@@ -1334,6 +1333,12 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         for spec in external.values():
             for cli in EXTERNAL_ENDPOINTS:
                 spec[cli]["url"] = container_tracker_url(spec[cli]["url"])
+    cli_settings = {name: getattr(config.agents, name).to_dict() for name in ("claude", "codex", "agy", "mcode")}
+    del cli_settings["claude"]["statusline"]
+    # A nested --host inside a box still launches the CLI in that box.
+    if container or inside_box():
+        for settings in cli_settings.values():
+            del settings["host_bypass_permissions"]
     rendered = {
         **({"private_paths": private_paths} if private_paths else {}),
         **({"workflow_guidance": guidance} if guidance else {}),
@@ -1348,10 +1353,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         "agents": {
             "default": config.agents.default,
             "funes": config.agents.funes,
-            "claude": {"remote_control": config.agents.claude.remote_control,
-                       "bypass_permissions": config.agents.claude.bypass_permissions},
-            "codex": config.agents.codex.to_dict(),
-            "agy": config.agents.agy.to_dict(),
+            **cli_settings,
             "host_env": config.agents.host_env.to_dict(),
             "external_apis": external,
         },
@@ -5170,27 +5172,26 @@ def _runtime_main(
             command = ["bash", "-c", DOCTOR_SCRIPT]
         elif agent == "claude":
             if is_claude_session_invocation(rest):
-                command = [
-                    "claude", *(["--dangerously-skip-permissions"] if config.agents.claude.bypass_permissions else []),
-                    *claude_session_args(rest, [*browser_claude_args(browser_dir),
-                        *browser_claude_args(personal_dir, server_name=personal_browser.SERVER)],
-                        config=config, profiles=profiles if not inside_box() else None),
-                ]
+                browser_args = browser_claude_args(browser_dir)
+                browser_args += browser_claude_args(personal_dir, server_name=personal_browser.SERVER)
+                command = ["claude", *claude_session_args(permission_args(agent, rest, config), browser_args,
+                                                          config=config, profiles=profiles if not inside_box() else None)]
             else:
                 command = ["claude", *rest]
         elif agent == "mcode":
             browsers = {name: browser.box_client(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=bool(credentials),
+            command = mcode_bridge.command([mcode.BINARY, *permission_args(agent, rest, config)], browsers,
+                                            container=True, notifications=bool(credentials),
                                             desktop=bool(herdr_key),
                                             skills=mcode_bridge.shared_skills() if session_tools else None)
         elif agent == "freehand":
             warn(freehand.BOX_NOTICE)
             command = [freehand.BINARY, *rest]
         elif agent == "agy":
-            command = [agy.BINARY, *agy.container_args(rest, bypass_permissions=config.agents.agy.bypass_permissions)]
+            command = [agy.BINARY, *permission_args(agent, rest, config)]
         elif agent == "codex":
-            command = codex_command(rest, config, browser_dir)
+            command = codex_command(rest, config, browser_dir, api_provider=api_provider)
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         else:
@@ -7079,11 +7080,11 @@ def _host_main(
         if agent == "codex":
             workflow_overrides += browser_codex_overrides(browser_dir, browser_command)
             workflow_overrides += browser_codex_overrides(personal_dir, personal_command, server_name=personal_browser.SERVER)
-        agent_args = rest
+        agent_args = permission_args(agent, rest, config, host=True, api_provider=api_provider)
         if agent == "claude" and is_claude_session_invocation(rest):
             browser_args = browser_claude_args(browser_dir, browser_command)
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
-            agent_args = claude_session_args(rest, browser_args, config=config, profiles=profiles, host_env=env)
+            agent_args = claude_session_args(agent_args, browser_args, config=config, profiles=profiles, host_env=env)
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
@@ -7255,21 +7256,91 @@ def interactive_terminal(agent: str, rest: list[str]) -> bool:
     return host_interactive_invocation(agent, rest)
 
 
-_CODEX_VALUE_OPTIONS = {
-    "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
-    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
-    "--add-dir", "--enable", "--disable", "--local-provider", "--remote",
-    "--remote-auth-token-env",
+_CODEX_VALUE_OPTIONS = external_value_options("codex") | {
+    "-p", "--profile", "--local-provider", "--remote", "--remote-auth-token-env",
 }
+
+
+def _codex_launch_positions(rest):
+    tokens = enumerate(rest[:rest.index("--")] if "--" in rest else rest)
+    for index, arg in tokens:
+        yield index, arg
+        if arg in _CODEX_VALUE_OPTIONS:
+            next(tokens, None)
 
 
 def codex_launch_tokens(rest: list[str]):
     """Option values and arguments after -- cannot select a command or a flag."""
-    tokens = iter(rest[:rest.index("--")] if "--" in rest else rest)
-    for arg in tokens:
+    for _, arg in _codex_launch_positions(rest):
         yield arg
-        if arg in _CODEX_VALUE_OPTIONS:
-            next(tokens, None)
+
+
+_CODEX_PERMISSION_SETTINGS = {"approval_policy", "sandbox_mode", "sandbox_workspace_write",
+                              "permissions", "default_permissions", "profile"}
+
+
+def _codex_permission_args(rest, connection):
+    if not host_interactive_invocation("codex", rest, batch=True):
+        return rest
+    if connection and _CODEX_PERMISSION_SETTINGS.intersection(connection.codex.config):
+        return rest
+    command = None
+    insert = 0
+    for index, arg in _codex_launch_positions(rest):
+        key, equals, value = arg.partition("=")
+        if arg.startswith(("-a", "-s", "-p")) or key in {
+            "--ask-for-approval", "--sandbox", "--profile", "--permissions", "--full-auto",
+            "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--remote",
+        }:
+            return rest
+        if key in {"-c", "--config"} or arg.startswith("-c"):
+            if key not in {"-c", "--config"}:
+                value = arg[2:]
+            elif not equals:
+                value = rest[index + 1] if index + 1 < len(rest) else ""
+            # Only parse the root as TOML. Codex accepts plugin IDs like name@market
+            # in later segments and bare strings as values.
+            root = re.match(r"""\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^.=]*)""", value)[1]
+            try:
+                fields = tomllib.loads(root + "=0")
+            except ValueError:
+                return rest
+            if _CODEX_PERMISSION_SETTINGS.intersection(fields):
+                return rest
+        if command is None and not arg.startswith("-"):
+            command = arg
+            if command in {"app", "mcp-server"}:
+                return rest
+            # exec has its own permission options, including for exec resume and exec review.
+            if command in {"exec", "e"}:
+                insert = index + 1
+    return [*rest[:insert], "--dangerously-bypass-approvals-and-sandbox", *rest[insert:]]
+
+
+def permission_args(agent, rest, config, *, host=False, api_provider=""):
+    """Apply ordinary launch opt-ins before API, browser and Remote Control wrappers."""
+    if agent == "freehand" or (host and inside_box()) or os.environ.get("AGENT_BOX_MANAGED_ROLE"):
+        return rest
+    settings = getattr(config.agents, agent)
+    if not (settings.host_bypass_permissions if host else settings.bypass_permissions):
+        return rest
+    if agent == "codex":
+        return _codex_permission_args(rest, config.agents.external_apis.get(api_provider))
+    if agent == "agy":
+        return agy.permission_args(rest)
+    if agent == "mcode":
+        index = mcode.invocation(rest).permission_index
+        if index is not None:
+            return [*rest[:index], "--permission", "full", *rest[index:]]
+    if agent == "claude" and is_claude_session_invocation(rest) and not information_invocation(agent, rest):
+        flags = rest[:rest.index("--")] if "--" in rest else rest
+        if not any(arg.partition("=")[0] in {
+            "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+            "--permission-mode", "--permission-prompt-tool", "--safe-mode", "--settings",
+            "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools",
+        } for arg in flags):
+            return ["--dangerously-skip-permissions", *rest]
+    return rest
 
 
 def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fresh=False) -> bool:
