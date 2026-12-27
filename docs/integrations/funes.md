@@ -21,8 +21,12 @@ The first refresh that needs embeddings downloads the model. Allow about
 680 MiB on x86-64 for the binary and multilingual model, plus space for the
 index and temporary conversions. No Hub account or separate plugin setup is needed.
 
-Start an ordinary agent on the host or in a new workspace box. Ask it to find
-a past decision or use these commands directly.
+Start an ordinary agent on the host or in a new workspace box. Automatic
+discovery of the [shared skill](skills.md) can vary by model. You can ask
+directly by saying “Use `ab-memory` to find out how we fixed the deployment
+timeout in our last Codex session.”
+
+You can also search from the command line.
 
 ```bash
 agent-box funes status
@@ -33,7 +37,8 @@ agent-box funes sessions
 
 Use the session ID and turn numbers from a hit. Try the original language if
 hits are sparse. New indexes use the multilingual model. Existing local
-indexes keep their own model. The [shared skill](skills.md) is `ab-funes`.
+indexes keep their own model.
+
 Keep Claude skill links and MiniMax external skill discovery enabled for
 automatic discovery. With an alternate `CLAUDE_CONFIG_DIR`, agent-box can
 append a short search hint to the Claude session without installing links

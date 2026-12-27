@@ -1095,6 +1095,14 @@ else:
                         runtime.runtime_main([agent], runtime.PACKAGE_ROOT, api_provider=name)
                     self.assertEqual(start.call_args.args, (True, agent))
 
+    def test_freehand_launch_recognizes_a_personal_memory_skill_without_reapplying(self):
+        """An existing skill should keep ordinary launches out of the first-use installer."""
+        self.prepare()
+        self.add(paths.FREEHAND_HOME / "skills/ab-memory/SKILL.md")
+        with mock.patch.object(runtime, "apply_config") as apply, mock.patch.object(subprocess, "Popen"):
+            self.assertEqual(funes.launch(True, "freehand"), [])
+            apply.assert_not_called()
+
     def test_alternate_claude_home_gets_transient_discovery_on_host_and_in_boxes(self):
         project = self.launch_workspace()
         alternate = project / "alternate"
@@ -1129,7 +1137,7 @@ else:
             received = command(custom, box=box)
             self.assertEqual(received.count(prompt), 1)
             self.assertTrue(received[1].startswith("custom\n\n"))
-            self.assertIn("ab-funes", received[1])
+            self.assertIn("ab-memory", received[1])
             self.assertEqual(custom[1], "custom")
             for args in (["--version"], ["-V"], ["mcp", "list"], ["--safe-mode"], ["--bare", "-p", "query"]):
                 self.assertEqual(command(args, box=box), args)
@@ -1146,7 +1154,7 @@ else:
     def test_claude_preserves_existing_discovery_and_custom_prompt_forms(self):
         args = ["--append-system-prompt-file", "owner.txt", "--append-system-prompt=keep me"]
         profile = {"CLAUDE_CONFIG_DIR": paths.CLAUDE_HOME}
-        self.add(paths.CLAUDE_HOME / "skills/ab-funes/SKILL.md")
+        self.add(paths.CLAUDE_HOME / "skills/ab-memory/SKILL.md")
         self.assertEqual(funes.claude_arguments(args.copy(), profile), args)
         alternate = {"CLAUDE_CONFIG_DIR": self.root / "alternate"}
         received = funes.claude_arguments(args.copy(), alternate)

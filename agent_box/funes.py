@@ -24,6 +24,7 @@ from .atomicio import atomic_write_file, atomic_write_json, atomic_write_text, r
 from .errors import AgentBoxError, FunesRefreshError
 from .mounts import verify_mounted_object
 
+SKILL_NAME = "ab-memory"
 _RELEASE = "https://huggingface.co/buckets/huggingface/funes/resolve/v1.15.0/"
 _BINARIES = {
     "x86_64": "91aacf9a52361dc79cb28c82084f49e29431b16fbdf0b2f0ca61842b0d5eb80e",
@@ -295,10 +296,12 @@ def claude_arguments(args, profiles):
     home = profiles["CLAUDE_CONFIG_DIR"]
     if os.environ.get("AGENT_BOX_MANAGED_ROLE") or {"--safe-mode", "--bare", "--disable-slash-commands"}.intersection(args):
         return args
-    if home == paths.CLAUDE_HOME and (home == paths.DEFAULT_CLAUDE_HOME or os.path.isfile(home / "skills/ab-funes/SKILL.md")):
+    if home == paths.CLAUDE_HOME and (home == paths.DEFAULT_CLAUDE_HOME
+                                      or os.path.isfile(home / "skills" / SKILL_NAME / "SKILL.md")):
         return args
-    hint = ('In ordinary sessions only, use ab-funes or `agent-box funes recall "project and topic"` '
-            'for relevant past decisions. Verify results and keep secrets private. Skip memory in assigned roles.')
+    hint = (f'In ordinary sessions only, use {SKILL_NAME} or `agent-box funes recall "project and topic"` '
+            'for past decisions, preferences, fixes or where we left off. Verify results and keep secrets private. '
+            'Skip memory in assigned roles.')
     # Repeating a text option can replace the user's prior value. Claude
     # accepts the file form alongside a text append without reading it here.
     option = "--append-system-prompt"
@@ -394,7 +397,7 @@ def launch(enabled, agent, *, binds=None, profiles=None, running=None, settings=
             base = getattr(settings, "_project_base", settings)
             base._funes_stale = not selected or not matched
     if enabled and agent and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
-        if agent == "freehand" and not os.path.lexists(paths.FREEHAND_HOME / "skills/ab-funes"):
+        if agent == "freehand" and not os.path.lexists(paths.FREEHAND_HOME / "skills" / SKILL_NAME):
             # A first launch can follow setup on a host with no Freehand profile.
             from . import upgrades
             try:
