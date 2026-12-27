@@ -89,6 +89,31 @@ else:
         self.assertFalse(self.home.exists())
         funes._install.assert_not_called()
 
+    def test_scoped_tools_protect_the_selected_home_after_the_shell_changes(self):
+        from agent_box import role_tools
+        project = self.root / "project"
+        selected, current, default, rendered = (project / name for name in ("selected", "current", "default", "rendered"))
+        with mock.patch.object(paths, "FUNES_HOME", selected):
+            self.prepare()
+        saved = self.add(selected / "memory/chunks.lance/saved")
+        self.settings._private_paths = (str(rendered),)
+        with mock.patch.multiple(paths, DEFAULT_FUNES_HOME=default, FUNES_HOME=current):
+            for env in ({}, {"FUNES_HOME": str(project / "override")}):
+                protected, *_ = role_tools.project_scope(project, env, self.settings, os.defpath, roots=(project,))
+                self.assertTrue({str(selected), str(current), str(default), str(rendered), *env.values()} <= set(protected))
+                with self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(project, [], "inspect_path", {"path": str(saved)}, protected=protected)
+            # A scope rooted at the home itself must still exclude the index.
+            protected, *_ = role_tools.project_scope(selected, {}, self.settings, os.defpath, roots=(selected,))
+            with self.assertRaises(role_tools.ScopeRejection):
+                role_tools.file_tool(selected, [], "inspect_path", {"path": str(saved)}, protected=protected)
+            with (mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(paths, "funes_root", side_effect=AssertionError("host selection in box"))):
+                self.assertIn(rendered, role_tools.private_locations({}, self.settings, project))
+        self.assertEqual(saved.read_text(), "тест")
+        self.assertFalse(current.exists())
+        self.assertNotIn(str(selected), (self.reader / "active").read_text())
+
     def test_wrong_checksum_retains_the_previous_program_and_can_retry(self):
         program = self.add(self.root / "program")
         original = program.read_text()
@@ -209,7 +234,7 @@ else:
         original = os.open
 
         def deny(path, *args, **kwargs):
-            if path == "blocked" or path == str(paths.CODEX_HOME):
+            if path in ("blocked", paths.CODEX_HOME.name):
                 raise PermissionError("transcript directory")
             return original(path, *args, **kwargs)
 
@@ -224,6 +249,35 @@ else:
         self.assertIn("Refresh complete", (self.reader / "status").read_text())
         self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"],
                          ["two.jsonl", "rollout-missed.jsonl", "one.jsonl"])
+
+    def test_linked_homes_and_transcript_directories_report_skips_and_import_healthy_neighbors(self):
+        self.prepare()
+        outside = self.root / "outside"
+        self.add(outside / "sessions/rollout-outside.jsonl")
+        self.add(outside / "other.jsonl")
+        linked = self.root / "linked"
+        linked.symlink_to(outside)
+        self.add(paths.CLAUDE_HOME / "projects/work/healthy.jsonl")
+        redirect = paths.CLAUDE_HOME / "projects/redirect"
+        redirect.symlink_to(outside)
+        with mock.patch.object(paths, "CODEX_HOME", linked):
+            funes.refresh()
+        self.assertEqual([row[0] for row in self.calls()], ["claude", "funes"])
+        status = (self.reader / "status").read_text()
+        self.assertIn("claude, codex", status)
+        self.assertIn("Symbolic links", status)
+        self.assertNotIn("agy", status)
+        redirect.unlink()
+        sessions = paths.CODEX_HOME / "sessions"
+        self.add(sessions / "rollout-real.jsonl")
+        (sessions / "linked").symlink_to(outside)
+        funes.refresh()
+        self.assertIn("codex", (self.reader / "status").read_text())
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name == "codex"],
+                         ["rollout-real.jsonl"])
+        (sessions / "linked").unlink()
+        funes.refresh()
+        self.assertIn("Refresh complete", (self.reader / "status").read_text())
 
     def test_revoking_during_index_blocks_more_work_and_store_switch_until_the_writer_exits(self):
         self.add(self.home / "memory/chunks.lance/saved")
@@ -291,6 +345,22 @@ else:
         funes.refresh()
         self.assertEqual(len(self.calls()), 1)
 
+    def test_restored_dataset_reimports_unchanged_transcripts_and_primes_its_own_model_once(self):
+        self.prepare()
+        self.add(paths.CLAUDE_HOME / "projects/work/same.jsonl")
+        funes.refresh()
+        first = len(self.calls())
+        dataset = self.home / "memory/chunks.lance"
+        dataset.rename(self.root / "previous")
+        self.add(dataset / "restored")
+        funes.refresh()
+        imported = self.calls()[first:]
+        self.assertEqual([name for name, _, _ in imported], ["claude", "funes", "funes"])
+        self.assertEqual([args[0] for _, args, _ in imported[1:]], ["index", "recall"])
+        self.assertNotIn("--multilingual", imported[1][1])
+        funes.refresh()
+        self.assertEqual(self.calls()[first:], imported)
+
     def test_switch_to_existing_store_primes_its_model_even_if_all_imports_are_duplicates(self):
         self.prepare()
         self.add(paths.CLAUDE_HOME / "projects/work/a.jsonl")
@@ -331,6 +401,9 @@ else:
             self.prepare()
         self.assertFalse(redirected.exists())
         self.assertEqual(funes._home(self.reader), self.home)
+        with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": "session"}):
+            funes.reconcile(False)
+        self.assertFalse(funes.mounts())
 
     def test_switch_retires_the_old_selection_before_waiting_for_a_writer(self):
         self.prepare()
@@ -447,6 +520,43 @@ else:
         with mock.patch.dict(os.environ, {"AGENT_BOX_MANAGED_ROLE": "worker"}), self.assertRaisesRegex(AgentBoxError, "managed"):
             funes.main(["sessions"])
 
+    def test_old_box_refuses_the_new_status_and_reads_until_its_memory_mount_changes(self):
+        self.prepare()
+        self.add(self.home / "memory/chunks.lance/saved")
+        other = self.root / "other"
+        self.add(other / "memory/chunks.lance/restored")
+        with mock.patch.object(paths, "FUNES_HOME", other):
+            self.prepare()
+        self.add(self.reader / "status")
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            for command in (["sessions"], ["status"]):
+                with self.assertRaisesRegex(AgentBoxError, "agent-box stop and relaunch"):
+                    funes.main(command)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(self.calls(), [])
+            # A second spelling of the same mounted directory must still work.
+            alias = self.root / "box"
+            alias.symlink_to(other)
+            with mock.patch.object(paths, "CONTAINER_FUNES_HOME", alias):
+                self.assertEqual(funes.main(["sessions"]), 0)
+                self.assertEqual(funes.main(["status"]), 0)
+        self.assertEqual(list((other / "memory").iterdir()), [other / "memory/chunks.lance"])
+
+    def test_unexecutable_or_missing_reader_reports_how_to_repair_setup(self):
+        self.prepare()
+        self.add(self.home / "memory/chunks.lance/saved")
+        reader = self.reader / "funes"
+        reader.chmod(0o600)
+        with self.assertRaisesRegex(AgentBoxError, "execute permissions.*config apply"):
+            funes.main(["sessions"])
+        reader.unlink()
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home),
+              self.assertRaisesRegex(AgentBoxError, "Cannot run.*config apply")):
+            funes.main(["sessions"])
+
     def test_launch_does_not_wait_for_conversion_or_start_it_from_a_snapshot(self):
         self.prepare()
         with mock.patch.object(subprocess, "Popen") as start:
@@ -464,24 +574,84 @@ else:
             funes.launch(False, "mcode")
             self.assertEqual(start.call_count, 1)
 
-    def test_all_five_ordinary_launchers_request_refresh_with_normal_or_named_apis(self):
-        """Stop before executing the model. Every path should reach the same host helper."""
-        from agent_box import external_launch
+    def launch_workspace(self):
         project = self.root / "project"
         project.mkdir()
         workspace = Workspace(project, project)
         self.prepare()
-        self.settings.box.tools.groups["freehand"] = True
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
-        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=self.settings))
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "linked_common_directory", return_value=None))
         self.enterContext(mock.patch.object(runtime, "ensure_refresh_token"))
         self.enterContext(mock.patch.object(runtime, "ensure_state_dirs"))
         self.enterContext(mock.patch.object(runtime.runtime_bundle, "prepare", return_value=runtime.PACKAGE_ROOT))
+        self.enterContext(mock.patch.object(shutil, "which", side_effect=lambda name, **kwargs: "/bin/" + name))
+        return project
+
+    def refresh_with(self, environment):
+        """Replay the detached helper's path selection in the isolated fixture."""
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.multiple(paths, CODEX_HOME=paths.env_path("CODEX_HOME", paths.CODEX_HOME, environment),
+                                  CLAUDE_HOME=paths.env_path("CLAUDE_CONFIG_DIR", paths.CLAUDE_HOME, environment))):
+            funes.refresh()
+
+    def test_host_and_box_launch_overrides_refresh_the_accounts_the_cli_uses(self):
+        project = self.launch_workspace()
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "current", return_value=({}, [])))
+        self.add(paths.CODEX_HOME / "sessions/rollout-wrong.jsonl")
+        self.add(paths.CLAUDE_HOME / "projects/work/wrong.jsonl")
+        for box in (False, True):
+            codex, claude = project / f"codex-{box}", project / f"claude-{box}"
+            self.add(codex / "sessions/rollout-chosen.jsonl")
+            self.add(claude / "projects/work/chosen.jsonl")
+            options = runtime.LaunchOptions(env=[("CODEX_HOME", str(codex)), ("CLAUDE_CONFIG_DIR", None),
+                                                 ("OTHER_TOKEN", "unrelated")])
+            with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude), "HF_TOKEN": "private"}),
+                  mock.patch.object(funes, "subprocess", wraps=subprocess) as process,
+                  self.assertRaisesRegex(RuntimeError, "refresh started")):
+                process.Popen.side_effect = RuntimeError("refresh started")
+                if box:
+                    runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, options)
+                else:
+                    runtime.host_main("codex", [], options)
+            env = process.Popen.call_args.kwargs["env"]
+            self.assertEqual(env["CODEX_HOME"], str(codex))
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(claude))
+            self.assertNotIn("OTHER_TOKEN", env)
+            self.assertNotIn("HF_TOKEN", env)
+            self.refresh_with(env)
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"],
+                         ["rollout-chosen.jsonl", "chosen.jsonl"] * 2)
+
+    def test_unmapped_or_shadowed_box_history_never_falls_back_to_a_host_account(self):
+        self.prepare()
+        other = self.root / "other"
+        self.add(other / "sessions/rollout-private.jsonl")
+        self.add(paths.CODEX_HOME / "sessions/rollout-wrong.jsonl")
+        self.add(self.root / "backing/claude/projects/work/real.jsonl")
+        box = self.root / "box"
+        binds = funes.mounts() | {box: (self.root / "backing", False)}
+        for profile, extra in ((other, {}), (box / "../other", {}), (box / "local", {box / "local": (None, False)}),
+                               (box / "account", {box / "account/sessions": (other, False)})):
+            profiles = {"CODEX_HOME": profile, "CLAUDE_CONFIG_DIR": box / "claude"}
+            with mock.patch.object(subprocess, "Popen") as start:
+                report = funes.launch(True, "codex", binds=binds | extra, profiles=profiles)
+            self.assertIn("skipped CODEX_HOME", " ".join(report))
+            self.assertNotIn("CLAUDE_CONFIG_DIR", " ".join(report))
+            self.refresh_with(start.call_args.kwargs["env"])
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"], ["real.jsonl"])
+
+    def test_all_five_ordinary_launchers_request_refresh_with_normal_or_named_apis(self):
+        """Stop before executing the model. Every path should reach the same host helper."""
+        from agent_box import external_launch
+        self.launch_workspace()
+        self.settings.box.tools.groups["freehand"] = True
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=self.settings))
         self.enterContext(mock.patch.object(runtime, "freehand_arguments", return_value=[]))
         self.enterContext(mock.patch.object(runtime.agy, "executable", return_value="agy"))
         self.enterContext(mock.patch.object(external_launch, "selected_model"))
-        self.enterContext(mock.patch.object(shutil, "which", side_effect=lambda name, **kwargs: "/bin/" + name))
         start = self.enterContext(mock.patch.object(funes, "launch", side_effect=AgentBoxError("memory hook")))
         for agent in config.LAUNCH_AGENTS:
             for name in ("", "lab"):

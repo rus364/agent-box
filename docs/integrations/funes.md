@@ -2,7 +2,10 @@
 
 To let all five agents search earlier work, open `agent-box config` on the
 host, check **Agents → General → Shared memory (Funes)** and save. The global
-setting `agents.funes` defaults to off. Projects cannot enable it.
+setting `agents.funes` defaults to off. Projects cannot enable it. If you first
+enable it inside a `--host` session, the menu saves your choice. Run
+`agent-box config apply` in a host terminal outside agent-box to select storage
+using that terminal's `FUNES_HOME`.
 
 **Every process in an enabled box can read the shared history across projects.**
 It can include prompts, code, tool output and secrets. Text an agent retrieves
@@ -50,13 +53,21 @@ thinking blocks are skipped. MiniMax Code and Freehand only search. Managed
 workflow roles don't start refreshes. Native helpers can share the ordinary
 session's history.
 
+Refresh follows the launch's `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, including
+`--env` overrides. In a box, keep those profiles under host bind mounts.
+If the host cannot map a profile or another mount hides its history,
+agent-box warns and skips that source. Use a mounted directory or start the
+agent with `--host`. To refresh a custom profile later, select it again.
+
 An initial import can take time. When you select an existing index, the
 first refresh also checks its model in the local cache for use in boxes.
+Replacing `memory/chunks.lance` triggers a fresh import and model check.
 Searches use the index built so far. A launch during another refresh leaves
 it running. Changes since the scan, including your current conversation,
 are picked up on a later launch. Check `agent-box funes status` for errors.
 If some files cannot be read or converted, the others can still be indexed.
-Fix file and directory permissions or install `jq`, then launch again.
+Use real directories and files for profiles and transcripts. Refresh skips
+symbolic links. Fix permissions or install `jq`, then launch again.
 
 If setup fails, check disk space, network access and `jq`, then run
 `agent-box config apply` **from a host terminal outside agent-box**.
@@ -93,4 +104,6 @@ a directory marked for deletion, move it elsewhere before retrying purge.
 
 After changing access, save your work and run `agent-box stop` in each
 affected workspace, then relaunch. Running boxes retain their original
-mounts until stopped. Reopen host sessions to pick up the new setting.
+mounts until stopped. If you switch memories, an old box refuses searches
+and status until it has the selected memory mounted. Reopen host sessions
+to pick up the new setting.

@@ -187,6 +187,28 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             admitted = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
             runtime.ensure_workspace_container(admitted)
 
+    def test_funes_on_join_uses_the_box_profiles_and_per_launch_overrides(self):
+        """A new host shell can have different accounts from the box it joins."""
+        container, _ = self._live_box()
+        codex = self.workspace.cwd / "original"
+        selected = self.workspace.cwd / "selected"
+        container["Config"]["Env"] = [f"CODEX_HOME={codex}", "CLAUDE_CONFIG_DIR=/previous", "TOKEN=secret"]
+        self.config.agents.funes = True
+        with (mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(runtime, "linked_common_directory", return_value=None),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch("agent_box.personal_config.current", return_value=({}, [])),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "ensure_state_dirs"),
+              mock.patch.object(runtime, "ensure_refresh_token"),
+              mock.patch.object(runtime, "warn"),
+              mock.patch.object(runtime.funes, "launch", side_effect=AgentBoxError("refresh")) as refresh,
+              self.assertRaisesRegex(AgentBoxError, "refresh")):
+            runtime.runtime_main(["claude"], self.script_dir, LaunchOptions(env=[("CLAUDE_CONFIG_DIR", str(selected))]))
+        self.assertEqual(refresh.call_args.kwargs["profiles"], {"CODEX_HOME": codex, "CLAUDE_CONFIG_DIR": selected})
+
     def test_join_refuses_a_running_box_from_a_different_installed_runtime(self):
         """A new install must not combine its protocol with a live old Python bundle."""
         container, _ = self._live_box()

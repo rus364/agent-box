@@ -1705,7 +1705,7 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         home.mkdir()
         plugin = home / "plugin.json"
         plugin.write_text("personal")
-        marker = paths.funes_root() / "read/active"
+        marker = paths.funes_root() / "active"
         marker.parent.mkdir(parents=True)
         marker.write_text(str(home))
         with self.assertRaisesRegex(AgentBoxError, "standalone Funes home"):
@@ -1735,7 +1735,7 @@ with registrations(Path(sys.argv[1]), (), launch={}):
     def test_purge_waits_for_an_in_flight_funes_refresh_even_after_the_marker_is_gone(self):
         self._installed_state()
         root = paths.funes_root()
-        active = root / "read/active"
+        active = root / "active"
         active.parent.mkdir(parents=True)
         active.write_text(str(root / "local"))
         with (root / "refresh.lock").open("w") as lock:

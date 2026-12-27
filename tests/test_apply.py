@@ -2217,6 +2217,26 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("renewed", (runtime.TRACKER_RUNTIME_DIR / "config.json").read_text())
         self.assertEqual(output.getvalue(), "agent-box: configuration applied\n")
 
+    def test_first_funes_opt_in_in_a_host_session_saves_the_choice_and_defers_home_selection(self):
+        before = Config()
+        config_module.save_config(before)
+        snapshot = runtime.session_runtime(before, container=False)
+        enabled = Config()
+        enabled.agents.funes = True
+        default, override = self.root / "default", self.root / "project"
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              mock.patch.multiple(paths, FUNES_HOME=override, DEFAULT_FUNES_HOME=default),
+              mock.patch("agent_box.config_menu.edit", return_value=EditResult(enabled)),
+              mock.patch.object(runtime, "MANAGED_SKILLS_SOURCE", runtime.PACKAGE_ROOT / "skills"),
+              mock.patch.object(runtime.funes, "_install") as install,
+              self.assertRaisesRegex(runtime.funes.FunesRefreshError, "deferred.*config apply.*outside agent-box")):
+            cli.config_interactive()
+        self.assertTrue(config_module.load_config().agents.funes)
+        install.assert_not_called()
+        self.assertFalse(default.exists())
+        self.assertFalse(override.exists())
+        self.assertFalse(paths.funes_root().exists())
+
     def test_rendered_host_apply_names_skipped_funes_setup_even_when_no_other_changes_are_reported(self):
         """An agent session cannot retry provisioning or infer a trusted FUNES_HOME."""
         saved = Config()

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import paths
@@ -41,6 +42,8 @@ _RESTART = "Save your sessions, run agent-box stop and relaunch to change Funes 
 _NESTED = ("Nested boxes have no Funes mounts. Run agent-box funes status in the outer workspace "
            "or on the host. Use agent-box --host in the outer workspace to keep its mounts.")
 _MODEL_READY = "hf/hub/.agent-box-model-ready"
+_CODEX_HISTORY = ("sessions", "archived_sessions")
+_CLAUDE_HISTORY = ("projects",)
 
 
 def _install(path, url, digest):
@@ -79,11 +82,19 @@ def _local(home):
     return not memory.exists()
 
 
-def _active(reader):
+def _memory_id(home):
+    # A Linux bind pins the directory even if the host path is replaced.
+    info = (home / "memory").lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(home / "memory")
+    return [info.st_dev, info.st_ino]
+
+
+def _matches_memory(reader, home):
     try:
-        return Path(read_owned_path(reader / "active").decode("utf-8"))
-    except FileNotFoundError:
-        return None
+        return json.loads(read_owned_path(reader / "active")) == _memory_id(home)
+    except (OSError, ValueError):
+        return False
 
 
 def _overlaps_store(home, roots):
@@ -130,7 +141,7 @@ def protect_uninstall(roots):
         raise AgentBoxError(f"Cannot verify standalone Funes homes through {reader}")
     try:
         homes = _preserved(root) | {paths.DEFAULT_FUNES_HOME, paths.FUNES_HOME}
-        active = _active(reader)
+        active = paths.selected_funes_home(root)
         if active and active != root / "local":
             homes.add(active)
         for home in homes:
@@ -142,24 +153,25 @@ def protect_uninstall(roots):
 
 
 def _select(root, previous, report):
-    home = paths.FUNES_HOME
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         # Even a host session can inherit a per-project environment override.
-        home = previous or paths.DEFAULT_FUNES_HOME
-    elif home.is_absolute() and _overlaps_store(home, (root,)):
+        if not previous or not _local(previous):
+            raise FunesRefreshError(f"Funes setup deferred. This session cannot select a trusted FUNES_HOME. {_RETRY}")
+        return previous
+    home = paths.FUNES_HOME
+    if home.is_absolute() and _overlaps_store(home, (root,)):
         raise AgentBoxError(f"move FUNES_HOME outside the managed Funes directory {root}")
-    if home != root / "local":
-        profiles = (paths.CODEX_HOME, paths.CLAUDE_HOME, paths.CONTAINER_AGY_ROOT, paths.FREEHAND_HOME)
-        if _protect_state_home(root, home):
-            reason = "overlaps agent-box state or configuration that purge can delete"
-        elif _overlaps_store(home, profiles) or paths.native_profile_entry(home / "memory"):
-            reason = "overlaps an agent profile. Boxes may already have write access through that profile"
-        elif not _local(home):
-            reason = "is bound, redirected or in an unknown format"
-        else:
-            return home
-        report.append(f"Funes home {home} {reason}. Using separate local memory.")
-        home = root / "local"
+    profiles = (paths.CODEX_HOME, paths.CLAUDE_HOME, paths.CONTAINER_AGY_ROOT, paths.FREEHAND_HOME)
+    if _protect_state_home(root, home):
+        reason = "overlaps agent-box state or configuration that purge can delete"
+    elif _overlaps_store(home, profiles) or paths.native_profile_entry(home / "memory"):
+        reason = "overlaps an agent profile. Boxes may already have write access through that profile"
+    elif not _local(home):
+        reason = "is bound, redirected or in an unknown format"
+    else:
+        return home
+    report.append(f"Funes home {home} {reason}. Using separate local memory.")
+    home = root / "local"
     if not _local(home):
         raise AgentBoxError("the separate local memory is bound or unsupported")
     return home
@@ -170,6 +182,7 @@ def _revoke(root, previous):
     if previous and previous != root / "local":
         _protect_state_home(root, previous)
     (root / "read/active").unlink(missing_ok=True)
+    (root / "active").unlink(missing_ok=True)
     # Stop admission before checking the writer. A retry must check again
     # even if an earlier attempt already removed the marker.
     try:
@@ -188,17 +201,17 @@ def reconcile(enabled):
         reader = root / "read"
         if reader.is_symlink():
             raise AgentBoxError(f"refusing a redirected reader at {reader}")
-        previous = _active(reader)
+        previous = paths.selected_funes_home(root)
         if not enabled:
             if previous or (root / "refresh.lock").exists():
                 _revoke(root, previous)
             if previous:
                 return [f"Funes refresh disabled. Existing memory retained. {_RESTART}"]
             return []
-        root.mkdir(parents=True, mode=0o700, exist_ok=True)
         report = []
         home = _select(root, previous, report)
-        changed = home != previous or not (root / "refresh.lock").exists()
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        changed = home != previous or not (root / "refresh.lock").exists() or not _matches_memory(reader, home)
         if changed:
             _revoke(root, previous)
         arch = platform.machine()
@@ -214,7 +227,8 @@ def reconcile(enabled):
         (home / "memory").mkdir(mode=0o700, exist_ok=True)
         if changed:
             (reader / "status").unlink(missing_ok=True)
-            atomic_write_text(reader / "active", str(home), 0o600)
+            atomic_write_text(root / "active", str(home), 0o600)
+            atomic_write_json(reader / "active", _memory_id(home), 0o600)
         return [*report, f"Funes local memory in {home}. Refresh runs on ordinary agent launches. {_RESTART}"]
     except FunesRefreshError:
         raise
@@ -224,8 +238,8 @@ def reconcile(enabled):
 
 def _home(reader):
     try:
-        home = None if reader.is_symlink() else _active(reader)
-        if (home and _local(home) and (home / "memory").is_dir()
+        home = None if reader.is_symlink() else paths.selected_funes_home(reader.parent)
+        if (home and _local(home) and _matches_memory(reader, home)
                 and (reader / "funes").is_file() and not (reader / "funes").is_symlink()):
             return home
     except (OSError, ValueError, RuntimeError):
@@ -244,7 +258,34 @@ def mounts():
             paths.CONTAINER_FUNES_HOME / "memory": (home / "memory", True)}
 
 
-def launch(enabled, agent, *, binds=None):
+def profile_paths(cwd, *layers):
+    """Only the two account selectors belong in the detached refresh."""
+    profiles = {}
+    for name, default in (("CODEX_HOME", paths.DEFAULT_CODEX_HOME), ("CLAUDE_CONFIG_DIR", paths.DEFAULT_CLAUDE_HOME)):
+        layer = next((layer for layer in reversed(layers) if name in layer), {})
+        profiles[name] = cwd / paths.env_path(name, default, layer)
+    return profiles
+
+
+def _host_profile(profile, folders, binds):
+    if binds is None:
+        return profile
+    # Resolve in the box's mount namespace before touching any host path.
+    # A child mount can hide an unrelated host transcript tree.
+    mount = next((p for p in (profile, *profile.parents) if p in binds), None)
+    if mount is None or ".." in profile.parts:
+        return None
+    source, _ = binds[mount]
+    if not source or not source.is_absolute() or ".." in source.parts:
+        return None
+    for target, (other, _) in binds.items():
+        if (any(target.is_relative_to(profile / folder) for folder in folders)
+                and other != source / target.relative_to(mount)):
+            return None
+    return source / profile.relative_to(mount)
+
+
+def launch(enabled, agent, *, binds=None, profiles=None):
     """A busy indexer or a failed optional setup must never prevent ordinary launches."""
     from . import runtime
     if os.environ.get("AGENT_BOX_MANAGED_ROLE"):
@@ -271,9 +312,15 @@ def launch(enabled, agent, *, binds=None):
             # Give the detached helper only host paths. Its subprocesses get
             # an even smaller environment, independent of the user's shell.
             env = {"PATH": os.defpath, "AGENT_BOX_STATE_DIR": str(paths.STATE_ROOT.absolute()),
-                   "AGENT_BOX_CONFIG_DIR": str(paths.CONFIG_ROOT.absolute()),
-                   "CODEX_HOME": str(paths.CODEX_HOME.absolute()),
-                   "CLAUDE_CONFIG_DIR": str(paths.CLAUDE_HOME.absolute())}
+                   "AGENT_BOX_CONFIG_DIR": str(paths.CONFIG_ROOT.absolute())}
+            for key, default, folders in (("CODEX_HOME", paths.CODEX_HOME, _CODEX_HISTORY),
+                                          ("CLAUDE_CONFIG_DIR", paths.CLAUDE_HOME, _CLAUDE_HISTORY)):
+                profile = (profiles or {}).get(key, default.absolute())
+                host = _host_profile(profile, folders, binds)
+                if host is None:
+                    report.append(f"Funes skipped {key} history. Use a profile under a host bind mount "
+                                  "without conflicting mounts, or launch with --host.")
+                env[key] = str(host) if host else ""
             subprocess.Popen([*runtime.helper(container=False), "_funes-refresh"], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, cwd=reader)
@@ -294,50 +341,87 @@ def _environment(reader, home):
 
 def _sources():
     from .agy_settings import workspace_states
-    yield "codex", paths.CODEX_HOME, ("sessions",), "rollout-*.jsonl"
-    yield "codex", paths.CODEX_HOME, ("archived_sessions",), "rollout-*.jsonl"
-    yield "claude", paths.CLAUDE_HOME, ("projects", "*"), "*.jsonl"
+    # An explicit empty selector from launch skips an unmapped box profile.
+    # Falling back to the host default here would index a different account.
+    if os.environ.get("CODEX_HOME") != "":
+        for folder in _CODEX_HISTORY:
+            yield "codex", paths.CODEX_HOME, (folder,), "rollout-*.jsonl"
+    if os.environ.get("CLAUDE_CONFIG_DIR") != "":
+        yield "claude", paths.CLAUDE_HOME, (*_CLAUDE_HISTORY, "*"), "*.jsonl"
     for root in (paths.CONTAINER_AGY_ROOT, *workspace_states(paths.STATE_ROOT)):
         yield "agy", root, ("antigravity-cli", "brain", "*", ".system_generated", "logs"), "transcript_full.jsonl"
 
 
+def _walk(root, onerror):
+    # The selected profile itself can be below a writable workspace bind.
+    # fwalk protects descendants, but a link in the root path could escape it.
+    with ExitStack() as stack:
+        parent = None
+        for part in root.absolute().parts:
+            parent = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        yield from os.fwalk(".", dir_fd=parent, onerror=onerror)
+
+
 def _transcripts(failed):
-    # Homes in a box are writable. Walk via directory descriptors without
-    # following links, including links in the middle of a workspace path.
     for agent, root, folders, filename in _sources():
         def onerror(exc):
             if not isinstance(exc, FileNotFoundError):
                 failed.add(agent)
 
+        def inspect(name):
+            try:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError as exc:
+                onerror(exc)
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                failed.add(agent)
+                return None
+            return info
+
         try:
-            if not stat.S_ISDIR(root.lstat().st_mode):
-                continue
-            for directory, dirs, files, parent in os.fwalk(root, onerror=onerror):
-                depth = len(Path(directory).relative_to(root).parts)
+            for directory, dirs, files, parent in _walk(root, onerror):
+                depth = len(Path(directory).parts)
                 if depth < len(folders):
-                    dirs[:] = fnmatch.filter(dirs, folders[depth])
+                    pattern = folders[depth]
+                    dirs[:] = [name for name in fnmatch.filter(dirs, pattern) if inspect(name)]
+                    # fwalk lists broken directory links among the files.
+                    for name in fnmatch.filter(files, pattern):
+                        inspect(name)
                     continue
                 if agent != "codex":
                     dirs.clear()
+                else:
+                    dirs[:] = [name for name in dirs if inspect(name)]
                 for name in fnmatch.filter(files, filename):
-                    try:
-                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    except OSError as exc:
-                        onerror(exc)
-                        continue
-                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        yield agent, Path(directory) / name, parent, info
+                    info = inspect(name)
+                    if info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        yield agent, root / directory / name, parent, info
         except OSError as exc:
             # fwalk raises errors opening the root directly.
             onerror(exc)
+
+
+def _dataset_id(dataset):
+    try:
+        info = dataset.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(dataset)
+    # A restore can reuse the inode. Record directory changes after indexing.
+    return [info.st_dev, info.st_ino, info.st_ctime_ns]
 
 
 def _index_changes(root, reader, home, directory, lock):
     env = _environment(reader, home)
     dataset = home / "memory/chunks.lance"
     receipt = root / ("indexed-" + hashlib.sha256(os.fsencode(home)).hexdigest() + ".json")
-    existing = dataset.is_dir()
-    previous = read_json(receipt) if existing and receipt.exists() else {}
+    existing = _dataset_id(dataset)
+    saved = read_json(receipt) if existing and receipt.exists() else {}
+    same_dataset = existing is not None and saved.get("dataset") == existing
+    previous = saved["transcripts"] if same_dataset else {}
     pending = {}
     changes = directory / "changes"
     changes.mkdir()
@@ -365,7 +449,7 @@ def _index_changes(root, reader, home, directory, lock):
                     continue
                 with raw.open("xb") as copy:
                     shutil.copyfileobj(stream, copy)
-            if _active(reader) != home:
+            if paths.selected_funes_home(root) != home:
                 return
             subprocess.run([*args, raw, output], check=True, env=env, timeout=120)
             output.replace(changes / output.name)
@@ -377,30 +461,37 @@ def _index_changes(root, reader, home, directory, lock):
             output.unlink(missing_ok=True)
     if _home(reader) != home:
         return
+    current = _dataset_id(dataset)
+    if current != existing:
+        raise AgentBoxError("Funes dataset changed during refresh.")
     if pending:
-        model = [] if dataset.exists() else ["--multilingual"]
+        model = [] if existing else ["--multilingual"]
         # Keep the writer lock even if the detached Python helper exits
         # while the Funes child is still writing the index or model cache.
         subprocess.run([reader / "funes", "index", *model, "--no-thinking", "--yes", changes],
                        env=env, check=True, pass_fds=(lock,))
         if _home(reader) != home:
             return
+        current = _dataset_id(dataset)
+        if existing and (not current or current[:2] != existing[:2]):
+            raise AgentBoxError("Funes dataset changed during indexing.")
     ready = reader / _MODEL_READY
-    if dataset.is_dir() and not ready.is_file():
+    if current and (not same_dataset or not ready.is_file()):
         # Only creating a new index guarantees embedding work. Existing
         # stores can deduplicate every turn, even on the first import.
         if existing or not ready.parent.is_dir():
             subprocess.run([reader / "funes", "recall", "--memory", "local", "--candidates", "1", "-k", "1", "memory"],
                            env=env, check=True, pass_fds=(lock,))
-            if _active(reader) != home:
+            if paths.selected_funes_home(root) != home:
                 return
         ready.touch(mode=0o600)
-    if dataset.is_dir() and (pending or not receipt.exists()):
-        atomic_write_json(receipt, previous | pending, 0o600)
+    if current and (pending or not same_dataset):
+        atomic_write_json(receipt, {"dataset": current, "transcripts": previous | pending}, 0o600)
     if failed:
         raise AgentBoxError(f"Could not read or convert some {', '.join(sorted(failed))} transcripts. "
-                            "Check directory and file access and jq.")
-    if not dataset.is_dir():
+                            "Check directory and file access and jq. Symbolic links are skipped. "
+                            "Use real profile and transcript directories.")
+    if not current:
         return "No indexed turns. Start a Claude Code, Codex or Antigravity conversation and launch an agent again."
     return f"Refresh complete. {len(pending)} changed transcripts."
 
@@ -432,7 +523,7 @@ def refresh():
         except (OSError, ValueError, subprocess.SubprocessError):
             message = ("Refresh failed. Check disk space, index access and the initial model download. "
                        "The next ordinary launch retries.")
-        if message and _active(reader) == home:
+        if message and paths.selected_funes_home(root) == home:
             atomic_write_text(status, message, 0o600)
 
 
@@ -462,15 +553,19 @@ def main(argv):
         if getattr(settings, "_funes_nested", False):
             raise AgentBoxError(_NESTED)
         reader, home = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME
-        if not (reader / "active").is_file() or not (home / "memory").is_dir():
-            raise AgentBoxError(f"Funes is unavailable in this box. {_RETRY} {_RESTART}")
+        if not _matches_memory(reader, home):
+            raise AgentBoxError(f"This box lacks the current Funes memory. {_RESTART} "
+                                "If it is still unavailable, run agent-box config apply on the host outside agent-box.")
     else:
         reader = paths.funes_root() / "read"
         home = _home(reader)
     if args.verb == "status":
         print(f"Local Funes memory in {home}.")
         status = reader / "status"
-        print(status.read_text(encoding="utf-8") if status.exists() else "Launch an agent to refresh the index.")
+        try:
+            print(status.read_text(encoding="utf-8") if status.exists() else "Launch an agent to refresh the index.")
+        except OSError as exc:
+            raise AgentBoxError(f"Cannot read Funes refresh status ({exc}). Check reader permissions. {_RETRY}") from exc
         return 0
     if not (home / "memory/chunks.lance").is_dir():
         raise AgentBoxError("No local index yet. Check agent-box funes status after the next agent launch.")
@@ -484,4 +579,7 @@ def main(argv):
         if args.end is not None:
             command.extend(["--to", str(args.end)])
         command.extend(["--", args.session])
-    return subprocess.run(command, env=_environment(reader, home), cwd=reader).returncode
+    try:
+        return subprocess.run(command, env=_environment(reader, home), cwd=reader).returncode
+    except OSError as exc:
+        raise AgentBoxError(f"Cannot run the Funes reader ({exc}). Check execute permissions and noexec mounts. {_RETRY}") from exc

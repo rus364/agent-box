@@ -2819,6 +2819,7 @@ class WorkspaceContainerSpec:
     setup_agy: bool = False
     requires_agy_profile: bool = False
     agy_conversation: bool = False
+    profile_env: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def freehand_state(self):
@@ -3414,6 +3415,8 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             joined_cluster=cluster,
             recovery_config_hash=labels.get(WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL, ""),
             browser_mounts=browser_mounts,
+            profile_env=dict(item.split("=", 1) for item in current.get("Config", {}).get("Env") or ()
+                             if item.startswith(("CODEX_HOME=", "CLAUDE_CONFIG_DIR="))),
             binds={
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") in {"bind", "volume"} and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
@@ -5001,7 +5004,12 @@ def _runtime_main(
     information = information_invocation(agent, rest)
     if config.agents.funes or paths.CONTAINER_FUNES in binds:
         ordinary = agent in LAUNCH_AGENTS and not information and host_interactive_invocation(agent, rest, batch=True)
-        for problem in funes.launch(config.agents.funes, agent if ordinary else None, binds=binds):
+        profiles = None
+        if config.agents.funes and ordinary:
+            lifetime = existing.profile_env if existing else {"CODEX_HOME": str(CODEX_HOME), "CLAUDE_CONFIG_DIR": str(CLAUDE_HOME)}
+            profiles = funes.profile_paths(workspace.container_cwd, lifetime, forwarded_user_values(config, os.environ),
+                                           config.box.env.set)
+        for problem in funes.launch(config.agents.funes, agent if ordinary else None, binds=binds, profiles=profiles):
             warn(problem)
     selected_image = (existing.image if existing is not None else
                       ensure_workspace_image(script_dir, config, allow_pull=not information))
@@ -6865,7 +6873,7 @@ def _host_main(
     if before_launch:
         before_launch()
     if config.agents.funes and reserves and not information_invocation(agent, rest):
-        for problem in funes.launch(True, agent):
+        for problem in funes.launch(True, agent, profiles=funes.profile_paths(workspace.cwd, env, config.box.env.set)):
             warn(problem)
     if agent == "agy" and not nested and agy.invocation(rest).conversation:
         agy_settings.verify_workflow_permissions(paths.CONTAINER_AGY_ROOT)

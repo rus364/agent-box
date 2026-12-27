@@ -539,6 +539,21 @@ def funes_root() -> Path:
     return _private_workspace_path(host_private_state(), "funes", "")
 
 
+def selected_funes_home(root: Path) -> Path | None:
+    """Keep the host pathname outside the reader mounted in boxes."""
+    from .atomicio import read_owned_path
+    from .errors import AgentBoxError
+    try:
+        name = read_owned_path(root / "active").decode("utf-8")
+        if "\0" not in name and Path(name).is_absolute():
+            return Path(name)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot read the selected Funes home in {root}. Check the active file.") from exc
+    raise AgentBoxError(f"Invalid selected Funes home in {root}. Check the active file.")
+
+
 def is_funes_mount(source: Path, resolved: Path, target: Path) -> bool:
     """Only the reader and the fallback index may leave private host state."""
     root = HOST_PRIVATE_STATE_ROOT
@@ -717,9 +732,10 @@ def freehand_private_files(home):
 def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
     if not overrides_only:
-        yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT, DEFAULT_FUNES_HOME, CONTAINER_FUNES, CONTAINER_FUNES_HOME)
-        if FUNES_HOME.is_absolute():
-            yield FUNES_HOME
+        yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT, CONTAINER_FUNES, CONTAINER_FUNES_HOME)
+        for home in {DEFAULT_FUNES_HOME, FUNES_HOME, env_path("FUNES_HOME", DEFAULT_FUNES_HOME, environ)}:
+            if home.is_absolute():
+                yield from (home, home / "memory")
         yield from freehand_private_files(FREEHAND_HOME)
     # An inactive native profile still needs review and delegation exclusions.
     if value := environ.get("FREEHAND_HOME"):
