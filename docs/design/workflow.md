@@ -424,8 +424,9 @@ These are local fixtures; token savings need matched reviewer runs.
   lack a corresponding control. Keep the requested speed for later launches,
   warn and run the same candidate with its default. A missing speed control
   alone must never consume a fallback or switch the Freehand transport.
-- To recheck with a loopback endpoint, return a synthetic native spawn from
-  the coordinator's first response. Compare child and parent requests in
+- For a loopback check of native Codex speed, first verify that the advertised
+  `spawn_agent` schema includes `service_tier`. Return a synthetic spawn in
+  the first response. Compare child and parent requests in
   both directions and with the field omitted. On Codex 0.180.0 the Fast
   request carried `priority` and standard omitted the tier. On Claude Code
   2.1.358 a same-model child followed its parent's `speed` in both directions.
