@@ -740,7 +740,7 @@ def managed_skills(config: Config) -> set[str]:
     """The shipped skills the current configuration asks for."""
     wanted = {"ab-setup"}
     if config.agents.funes:
-        wanted.add("ab-funes")
+        wanted.add(funes.SKILL_NAME)
     if config.tracker.enabled or config.workflow.enabled:
         wanted.add("ab-tracker")
     if config.workflow.enabled:
@@ -6142,7 +6142,7 @@ def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[
             skills = paths.FREEHAND_HOME / "skills"
             if skills.is_symlink():
                 return [f"Preserved symlinked Freehand skills directory {skills}"]
-            install_managed_skill("ab-funes", skills)
+            install_managed_skill(funes.SKILL_NAME, skills)
         return report
     agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
@@ -6248,7 +6248,7 @@ def _apply_config(config: Config, report: list[str], deferred, agy_errors: list[
         retire = not problems
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
     # A global opt-out applies even when a personal file is unreadable.
-    global_skills = {"ab-funes"}
+    global_skills = {funes.SKILL_NAME}
     if not saved.host.tool_skills:
         global_skills.update(TOOL_SKILLS)
     removable = retire or (global_skills if not session else ())
