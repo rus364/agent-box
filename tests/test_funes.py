@@ -754,8 +754,14 @@ else:
             self.refresh_with(start.call_args.kwargs["env"])
         self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"], ["real.jsonl"])
 
+    def running_box(self):
+        """Let /proc/self/root see the same reader and memory as the simulated box."""
+        self.enterContext(mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home))
+        return {"State": {"Pid": os.getpid()}}
+
     def test_running_box_checks_pinned_profile_and_history_mounts_without_losing_other_sources(self):
         self.prepare()
+        running = self.running_box()
         account = self.root / "account"
         old = self.root / "pinned"
         self.add(account / "nested/sessions/rollout-original.jsonl")
@@ -768,8 +774,6 @@ else:
         profiles = {"CODEX_HOME": old / "nested", "CLAUDE_CONFIG_DIR": paths.CLAUDE_HOME}
         binds = funes.mounts() | {old: (account, False), paths.CLAUDE_HOME: (paths.CLAUDE_HOME, False),
                                  paths.CONTAINER_AGY_ROOT: (work, False)}
-        # /proc/self/root lets the fixture model a bind still seeing the old directory.
-        running = {"State": {"Pid": os.getpid()}}
         with mock.patch.object(subprocess, "Popen") as start:
             report = funes.launch(True, "claude", binds=binds, profiles=profiles, running=running)
         self.assertIn("skipped CODEX_HOME", " ".join(report))
@@ -798,11 +802,12 @@ else:
 
     def test_detached_scan_rechecks_a_mount_replaced_after_launch(self):
         self.prepare()
+        running = self.running_box()
         self.add(paths.CODEX_HOME / "sessions/rollout-before.jsonl")
         self.add(paths.CLAUDE_HOME / "projects/work/healthy.jsonl")
         binds = funes.mounts() | {p: (p, False) for p in (paths.CODEX_HOME, paths.CLAUDE_HOME)}
         with mock.patch.object(subprocess, "Popen") as start:
-            self.assertEqual(funes.launch(True, "claude", binds=binds, running={"State": {"Pid": os.getpid()}}), [])
+            self.assertEqual(funes.launch(True, "claude", binds=binds, running=running), [])
         paths.CODEX_HOME.rename(paths.CODEX_HOME.with_name("previous"))
         self.add(paths.CODEX_HOME / "sessions/rollout-replacement.jsonl")
         self.refresh_with(start.call_args.kwargs["env"])
@@ -915,6 +920,75 @@ else:
                         self.assertEqual(overlay["permissions"], {
                             "allow": [f"read_file({path})" for path in (snapshot, self.reader, memory)]})
                         self.assertEqual(funes.main(["sessions"]), 0)
+
+    def test_named_agy_join_requires_the_host_sessions_selected_store(self):
+        """Two valid stores can disagree even when the box reader matches its own memory."""
+        from agent_box import external_launch
+        from test_external_config import agy_config
+
+        project = self.launch_workspace()
+        self.settings.agents.external_apis.update(agy_config().agents.external_apis)
+        self.add(self.home / "memory/chunks.lance/saved")
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "project_root", return_value=project))
+        self.enterContext(mock.patch.object(personal_config, "load", return_value={}))
+        running = self.running_box()
+        memory = self.home / "memory"
+        same = runtime.session_runtime(self.settings, container=False)
+        other = self.root / "other"
+        with mock.patch.multiple(paths, STATE_ROOT=self.root / "other-state", FUNES_HOME=other):
+            self.prepare()
+            self.add(other / "memory/chunks.lance/saved")
+            retained = runtime.session_runtime(self.settings, container=False)
+            with mock.patch.object(self.settings.agents.agy, "workflow_permissions", True):
+                workflow = runtime.session_runtime(self.settings, container=False)
+            selected = funes.mounts()
+        spec = runtime.workspace_container_spec(Workspace(project, project), [], runtime.PACKAGE_ROOT, self.settings)
+        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
+            creation = config.apply_box_policy(config.Config(), runtime.workspace_box_policy(spec))
+
+        def join(parent, binds):
+            joined = replace(spec, creation_config=creation, admitted_id="running", binds=binds,
+                             mount_inspection=running)
+            with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(parent)}),
+                  mock.patch.object(runtime, "existing_workspace_spec", return_value=joined),
+                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch,
+                  mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit) as result):
+                runtime.runtime_main(["agy", "-p", "search"], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False),
+                                     api_provider="lab")
+            self.assertEqual(result.exception.code, 0)
+            _, _, command, flags, _ = launch.call_args.args
+            target = Path(next(flag.split("=", 1)[1] for flag in flags if flag.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+            mount = runtime.CONTAINER_POLICY_RUNTIME_DIR
+            snapshot = binds[mount][0] / target.relative_to(mount)
+            for path in (self.home, other, paths.HOST_PRIVATE_STATE_ROOT):
+                self.assertNotIn(str(path), snapshot.read_text())
+            self.assertEqual("agent-box stop" in str(warn.call_args_list), parent != same)
+            return snapshot, command[command.index("_external") + 1:]
+
+        # Inspect can report the selected paths even after both bind sources were replaced.
+        for case, parent, binds in (("other profile", retained, spec.binds), ("stale mounts", workflow, spec.binds | selected),
+                                    ("matching", same, spec.binds)):
+            snapshot, (name, cli_name, *native) = join(parent, binds)
+            env = {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}
+            with (self.subTest(case=case), mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(runtime.agy, "mount_entries", return_value=[(self.reader, [b"ro"]), (memory, [b"ro"])])):
+                settings = config.effective_config(include_project=False)
+                argv, _ = external_launch.prepare(native, name, cli_name, settings, self.root, env)
+                overlay = json.loads(Path(argv[argv.index("--settings") + 1]).read_text())
+                if parent == same:
+                    self.assertEqual(overlay["permissions"]["allow"],
+                                     [f"read_file({path})" for path in (snapshot, self.reader, memory)])
+                    self.assertEqual(funes.main(["sessions"]), 0)
+                else:
+                    if parent == workflow:
+                        self.assertEqual(overlay["permissions"], {"allow": [f"read_file({snapshot})"]})
+                    else:
+                        self.assertNotIn("permissions", overlay)
+                    for verb in ("sessions", "status"):
+                        with self.assertRaisesRegex(AgentBoxError, "agent-box stop"):
+                            funes.main([verb])
 
     def test_agy_rejects_pattern_syntax_without_expanding_the_grant(self):
         """Unsafe memory paths leave workflow usable, but an unsafe snapshot cannot authorize either."""

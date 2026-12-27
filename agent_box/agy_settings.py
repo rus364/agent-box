@@ -192,7 +192,8 @@ def session_candidate(config, args):
 def _funes_reads(config, spec):
     from .runtime import inside_box
 
-    if getattr(getattr(config, "_project_base", config), "_funes_nested", False):
+    base = getattr(config, "_project_base", config)
+    if getattr(base, "_funes_nested", False) or getattr(base, "_funes_stale", False):
         return ()
     reader, memory = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory"
     if inside_box():
@@ -208,12 +209,8 @@ def _funes_reads(config, spec):
     if not selected:
         return ()
     if spec is not None:
-        for path in (reader, memory):
-            if spec.binds.get(path) != selected[path]:
-                return ()
-            if spec.admitted_id:
-                verify_mounted_object(spec.mount_inspection, selected[path][0], path)
-        return reader, memory
+        running = spec.mount_inspection if spec.admitted_id else None
+        return (reader, memory) if funes.matches_mounts(selected, spec.binds, running) else ()
     source = selected[reader][0]
     return source.parent / "active", source, selected[memory][0]
 
@@ -243,7 +240,9 @@ def session_permissions(config, args, snapshot, *, spec=None, target=None, repor
         _check_directory(root, profile)
         permissions = _permissions(_read(profile)[0], profile)
     except (AgentBoxError, OSError, ValueError):
-        report.append("Antigravity session reads omitted. Check native permissions with agent-box config check agy.")
+        from .runtime import inside_box
+        check = "Inside the workspace box, run" if spec is not None or inside_box() else "Run"
+        report.append(f"Antigravity session reads omitted. {check} agent-box config check agy.")
         return None
     extra = ()
     if config.agents.funes:

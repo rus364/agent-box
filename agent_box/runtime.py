@@ -1397,6 +1397,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     if config.agents.funes and (container and inside_box() or getattr(config, "_funes_nested", False)):
         # A nested --host still reads the mounts of the box it runs in.
         rendered["funes_nested"] = True
+    if config.agents.funes and getattr(config, "_funes_stale", False):
+        rendered["funes_stale"] = True
     if personal := getattr(config, "_personal", None):
         from .personal_config import snapshot as personal_snapshot
         rendered["personal"] = personal_snapshot(personal, container=container)

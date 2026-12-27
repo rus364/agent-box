@@ -268,6 +268,17 @@ def mounts(settings=None):
             paths.CONTAINER_FUNES_HOME / "memory": (home / "memory", True)}
 
 
+def matches_mounts(selected, binds, running):
+    """A box can retain another profile's reader or a replaced directory at the same path."""
+    actual = {k: v for k, v in binds.items() if k in (paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory")}
+    if actual != selected:
+        return False
+    if running is not None:
+        for target, (source, _) in selected.items():
+            verify_mounted_object(running, source, target)
+    return True
+
+
 def profile_paths(cwd, *layers):
     """Only the two account selectors belong in the detached refresh."""
     profiles = {}
@@ -368,9 +379,18 @@ def launch(enabled, agent, *, binds=None, profiles=None, running=None, settings=
         return [_NESTED] if enabled and binds is not None else []
     report = []
     if binds is not None:
-        actual = {k: v for k, v in binds.items() if k in (paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory")}
-        if actual != (mounts(settings) if enabled else {}):
+        selected = mounts(settings) if enabled else {}
+        try:
+            matched = matches_mounts(selected, binds, running)
+        except (OSError, ValueError):
+            matched = False
+        if not matched:
             report.append(_RESTART)
+        if enabled and settings is not None:
+            # The box cannot tell which host profile selected its mounts.
+            # The session snapshot renders from beneath the project overlay.
+            base = getattr(settings, "_project_base", settings)
+            base._funes_stale = not selected or not matched
     if enabled and agent and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         if agent == "freehand" and not os.path.lexists(paths.FREEHAND_HOME / "skills/ab-funes"):
             # A first launch can follow setup on a host with no Freehand profile.
@@ -643,7 +663,7 @@ def main(argv):
         if getattr(settings, "_funes_nested", False):
             raise AgentBoxError(_NESTED)
         reader, home = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME
-        if not _matches_memory(reader, home):
+        if getattr(settings, "_funes_stale", False) or not _matches_memory(reader, home):
             raise AgentBoxError(f"This box lacks the current Funes memory. {_RESTART} "
                                 "If it is still unavailable, run agent-box config apply on the host outside agent-box.")
     else:
