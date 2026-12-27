@@ -801,13 +801,37 @@ def worktree_names(locations, project, checkouts):
                 yield project.joinpath(*location.parts[len(base.parts):])
 
 
-def _mounted_private_paths(locations, binds, families=()):
+def _private_worktree_names(locations):
+    """A shell can enter any mounted checkout after launch, including one below a bind."""
+    from .git_workflow import _linked_worktree_gitdirs
+    from .workspace import linked_checkout_common
+
+    # A retained home or credential may be gone. Only its checkout and
+    # Git's registrations are needed to find the same name in other trees.
+    commons = set()
+    for root in {parent for path in locations for parent in path.parents}:
+        marker = root / ".git"
+        if (marker / "worktrees").is_dir():
+            commons.add(marker)
+        elif common := linked_checkout_common(root):
+            commons.add(common)
+    for common in commons:
+        checkouts = {path for path, _ in _linked_worktree_gitdirs(common)}
+        if common.name == ".git":
+            checkouts.add(common.parent)
+        roots = set(map(folded_path, checkouts))
+        for project in checkouts:
+            yield from worktree_names(locations, project, roots)
+
+
+def mounted_private_paths(locations, binds):
     """Translate in the source namespace. A closer mount can hide a retained store."""
     if not locations:
         return
     locations = {Path(name) for path in locations for name in (os.path.abspath(path), os.path.realpath(path))}
-    # Unmounted checkouts still share their history with a mounted sibling.
-    locations |= {name for project, roots in families for name in worktree_names(locations, project, roots)}
+    # Every role already knows the default Funes home and its Git-relative names.
+    if locations - {DEFAULT_FUNES_HOME, DEFAULT_FUNES_HOME / "memory"}:
+        locations |= set(_private_worktree_names(locations))
     folded = {path: folded_path(path) for path in locations}
     for target, (source, _) in binds.items():
         # These destinations are already private in every box.
@@ -824,16 +848,11 @@ def _mounted_private_paths(locations, binds, families=()):
                         yield str(mapped)
 
 
-def session_private_paths(config, *, binds=None, standalone=(), families=()):
+def session_private_paths(config, *, inherited=True):
     # Keep the spelling and the target even if a profile link disappears.
     # Arbitrary environment settings must never enter the snapshot.
-    paths = private_path_overrides(config, os.environ, inherited=binds is None)
-    names = {name for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
-    if binds is not None:
-        base = getattr(config, "_project_base", config)
-        previous = set(map(Path, getattr(base, "_private_paths", ())))
-        names.update(_mounted_private_paths(previous.union(standalone), binds, families))
-    return sorted(names)
+    paths = private_path_overrides(config, os.environ, inherited=inherited)
+    return {name for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
 
 
 # Registry and Helm logins, read where podman and Helm read them: their own

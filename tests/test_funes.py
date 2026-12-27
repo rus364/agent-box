@@ -219,7 +219,7 @@ else:
         from agent_box import git_workflow as gw, role_tools
         from workflow_fixtures import repository
 
-        main = repository(self.root, remote=False)
+        main = repository(self.root / "work", remote=False)
         linked = self.root / "area/linked"
         sibling = self.root / "sibling"
         nested = main / paths.MANAGED_WORKTREES / "1-task"
@@ -227,6 +227,7 @@ else:
         for entry in entries:
             self.add(main / entry)
         (main / "credential").write_text("private login")
+        (main / "Login").write_text("private override")
         (main / "token").write_text("private token")
         (main / "work.md").write_text("public work")
         gw.git(main, "add", ".")
@@ -240,26 +241,29 @@ else:
                 self.prepare()
         self.settings.agents.funes = False
         funes.reconcile(False)
-        self.settings._private_paths = (str(main / "credential"), str(nested / "token"), str(unrelated / "work.md"))
-        gw.git(sibling, "rm", "-r", "archive")
+        self.settings._private_paths = (str(main / "credential"), str(nested / "token"),
+                                        str(sibling / "login"), str(unrelated / "work.md"))
+        gw.git(sibling, "rm", "-r", "archive", "Login")
         gw.git(nested, "rm", "token")
 
         def check(project, workspace=None):
-            mount = workspace.host_root if workspace else project
+            workspace = workspace or Workspace(project, project)
+            mount = workspace.host_root
             binds = {mount: (mount, False)}
             if project != main:
                 binds[main / ".git"] = (main / ".git", False)
-            directory = self.root / "session"
-            runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds, workspace=workspace)
-            snapshot = directory / "config.json"
-            self.assertNotIn(str(unrelated), snapshot.read_text())
-            self.assertNotIn(str(sibling), snapshot.read_text())
-            with (mock.patch.object(runtime, "inside_box", return_value=True),
+            with contextlib.chdir(workspace.cwd):
+                state = runtime.workspace_runtime_state(workspace)
+                snapshot = runtime.session_runtime(self.settings, runtime_state=state, binds=binds)
+            rendered = snapshot.read_text()
+            for name in (str(unrelated), str(sibling), "standalone.json"):
+                self.assertNotIn(name, rendered)
+            with (contextlib.chdir(project), mock.patch.object(runtime, "inside_box", return_value=True),
                   mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True)):
                 session = config.effective_config(include_project=False)
                 protected, _, git, _ = role_tools.project_scope(project, {}, session, os.defpath,
                                                                  roots=(project,), history=True)
-            for name in (*entries, "credential", "token"):
+            for name in (*entries, "credential", "Login", "token"):
                 with self.subTest(checkout=project, name=name, source="live"), self.assertRaises(role_tools.ScopeRejection):
                     role_tools.file_tool(project, [], "inspect_path", {"path": name}, protected=protected)
                 with self.subTest(checkout=project, name=name, source="Git"), self.assertRaises(role_tools.ScopeRejection):
@@ -269,13 +273,48 @@ else:
             diff = role_tools.history(project, {"commit": head}, git, protected=protected)
             self.assertIn("public work", diff)
             self.assertNotIn("private login", diff)
+            self.assertNotIn("private override", diff)
             self.assertNotIn("private token", diff)
             self.assertNotIn("chunks.lance", diff)
 
-        check(linked)
-        check(main, Workspace(main, main))
-        check(nested, Workspace(nested, nested))
+        for checkout in (linked, main, nested):
+            check(checkout)
         check(linked, Workspace(linked.parent, linked))
+        # A shell can enter the repository after the snapshot has been rendered.
+        check(main, Workspace(main.parent, main.parent))
+
+    def test_box_snapshot_works_when_only_the_coordinators_path_has_git(self):
+        """A linked checkout with a private sibling needs Git only when the role opens it."""
+        from agent_box import git_workflow as gw, role_tools
+        from workflow_fixtures import repository
+
+        main = repository(self.root, remote=False)
+        linked, sibling = self.root / "linked", self.root / "sibling"
+        for checkout in (linked, sibling):
+            gw.git(main, "worktree", "add", "--detach", checkout)
+        self.settings._private_paths = (str(sibling / "credential"),)
+        binds = {path: (path, False) for path in (linked, main / ".git")}
+        alias = self.root / "remapped"
+        binds[alias] = (main, True)
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        directory = self.root / "session"
+        with (mock.patch.object(os, "defpath", str(self.root / "missing")),
+              mock.patch.dict(os.environ, PATH=str(tools))):
+            with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("launch-time Git probe")):
+                runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds)
+            snapshot = directory / "config.json"
+            self.assertNotIn("funes_unverified", snapshot.read_text())
+            with (mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(snapshot))):
+                session = config.effective_config(include_project=False)
+                search = role_tools.git_path(directory, os.environ)
+                protected, *_ = role_tools.project_scope(linked, {}, session, search, roots=(linked,))
+        self.assertIn(str(alias / "credential"), session._private_paths)
+        self.assertNotIn(str(main / "credential"), session._private_paths)
+        self.assertNotIn(str(sibling), snapshot.read_text())
+        self.assertIn(str(linked / "credential"), protected)
 
     def test_worktree_lookup_failure_defers_scoped_tools_without_stopping_an_ordinary_launch(self):
         from agent_box import git_workflow as gw, role_tools
@@ -286,7 +325,7 @@ else:
         gw.git(main, "worktree", "add", "--detach", linked)
         binds = {path: (path, False) for path in (linked, main / ".git")}
         self.settings.agents.funes = False
-        with mock.patch.object(gw, "worktree_inventory", side_effect=AgentBoxError("private detail")) as probe:
+        with mock.patch.object(gw, "_linked_worktree_gitdirs", side_effect=OSError("private detail")) as probe:
             runtime.sync_tracker_runtime(self.settings, self.root / "ordinary", policy=True, binds=binds)
             probe.assert_not_called()
             self.settings._private_paths = (str(main / "credential"),)
@@ -307,7 +346,7 @@ else:
                      self.root / "other"}
         binds = {target: (source, False), target / "hidden": (None, False),
                  target / "Index": (source / "history/memory", True)}
-        self.assertEqual(set(paths._mounted_private_paths(locations, binds)),
+        self.assertEqual(set(paths.mounted_private_paths(locations, binds)),
                          {str(target / "History"), str(target / "Index")})
 
     def test_unreadable_retained_homes_defer_only_scoped_access_in_a_box(self):

@@ -80,23 +80,28 @@ def linked_common_directory(workspace: Workspace) -> Path | None:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         root = repository_root(workspace.cwd, environ=environment, require_inside=True)
-    except AgentBoxError:
-        return None
-    marker = root / ".git"
-    try:
-        if not root.is_relative_to(workspace.host_root) or marker.is_symlink() or not marker.is_file():
-            return None
-        pointer = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
-        if not pointer.startswith("gitdir: "):
-            return None
-        entry = (root / pointer.removeprefix("gitdir: ")).resolve(strict=True)
-        common = entry.parent.parent
-        # Git follows commondir, so mounting any other directory would not help it.
-        shared = os.fsdecode((entry / "commondir").read_bytes()).rstrip("\r\n")
-        backlink = os.fsdecode((entry / "gitdir").read_bytes()).rstrip("\r\n")
-        if (entry.parent.name == "worktrees" and (entry / shared).resolve() == common
-                and (entry / backlink).resolve() == marker.resolve()):
-            return common
+        if root.is_relative_to(workspace.host_root):
+            return linked_checkout_common(root)
     except (OSError, RuntimeError, ValueError):
         pass
+    return None
+
+
+def linked_checkout_common(root: Path) -> Path | None:
+    """Verify both directions of a linked checkout's registration without invoking Git."""
+    marker = root / ".git"
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    pointer = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
+    if not pointer.startswith("gitdir: "):
+        return None
+    entry = (root / pointer.removeprefix("gitdir: ")).resolve(strict=True)
+    common = entry.parent.parent
+    if entry.parent.name != "worktrees":
+        return None
+    # Git follows commondir, so mounting any other directory would not help it.
+    shared = os.fsdecode((entry / "commondir").read_bytes()).rstrip("\r\n")
+    backlink = os.fsdecode((entry / "gitdir").read_bytes()).rstrip("\r\n")
+    if (entry / shared).resolve() == common and (entry / backlink).resolve() == marker.resolve():
+        return common
     return None

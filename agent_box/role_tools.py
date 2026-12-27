@@ -112,21 +112,6 @@ def _checkout_roots(project, environment):
     return set(map(folded_path, roots))
 
 
-def mounted_worktrees(binds, workspace):
-    """Use the launch directory when a wider workspace or parent bind subsumes the checkout."""
-    from .paths import folded_path
-    if workspace is None:
-        projects = {source for source, _ in binds.values() if source}
-    else:
-        projects = (p for p in (workspace.cwd, *workspace.cwd.parents) if p.is_relative_to(workspace.host_root))
-    for project in projects:
-        marker = project / ".git"
-        if marker.is_file() or (marker / "worktrees").is_dir():
-            roots = _checkout_roots(project, git_environment())
-            if folded_path(project) in roots:
-                yield project, roots
-
-
 def git_path(private, environment):
     """Expose only the coordinator's Git to probes, scoped history and the tracker CLI."""
     from .paths import coordinator_path
