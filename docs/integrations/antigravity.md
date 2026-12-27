@@ -43,6 +43,13 @@ candidates in the same list can still run as native subagents.
 
 ### Recover a linked worktree
 
+Run `umask` in the Antigravity terminal. If it prints `0000`, set a mask
+in the same command as each Git write, for example `umask 0022 && git add file`.
+Use `0077` for owner-only access. The automatic fix needs Bash and leaves
+your `SHELL`, `BASH_ENV` and `ENV` settings alone. If the sandbox hides a
+custom installation, use a standard system or uv installation. For a box
+on an older runtime, save your work, run `agent-box stop` and relaunch.
+
 If the launch warning names a group- or world-writable index, stop writers
 and run `git rev-parse --git-path index` in that worktree on the host. Check
 that the file is yours and review the staged changes with `git diff --cached`.

@@ -2068,13 +2068,9 @@ def workflow_mount_source(binds, cwd, checkout, *, environ=None):
     return source
 
 
-def _box_git_prefix(name, cwd, environment):
-    git_settings = [f"--env={key}" for key in environment if key.startswith("GIT_")]
-    return ["podman", "exec", f"--workdir={cwd}", *git_settings, name]
-
-
 def running_box_checkout(name, cwd, environment):
     """Read the worktree and its metadata using Git and the actual mounts in the admitted box."""
+    git_settings = [f"--env={key}" for key in environment if key.startswith("GIT_")]
     # rev-parse has no NUL output mode. Keep each pathname intact, including a trailing newline.
     probe = r"""for field in --is-inside-work-tree --show-toplevel --git-dir --git-common-dir; do
     git rev-parse --path-format=absolute "$field" || exit 1
@@ -2082,7 +2078,7 @@ def running_box_checkout(name, cwd, environment):
 done"""
     try:
         result = subprocess.run(
-            [*_box_git_prefix(name, cwd, environment), "sh", "-c", probe],
+            ["podman", "exec", f"--workdir={cwd}", *git_settings, name, "sh", "-c", probe],
             env=environment, capture_output=True, timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -2103,31 +2099,35 @@ def box_workflow_storage(config, rest, spec, cwd, git_env):
                                   environ=git_env, writable=writable)
 
 
-def _agy_git_defaults(gitdir, cwd, environment, container):
-    """Use the include only if this launch's Git sees it and no existing sharing policy."""
-    defaults = agy.workflow_git_defaults(gitdir, container=bool(container))
-    if defaults.keys() & environment.keys():
+def agy_workflow_shell(environment, *, spec=None):
+    """Restore safe creation permissions if agy resets its terminal's umask."""
+    advice = "If the terminal reports umask 0000, run umask 0022 before each Git write."
+    if ("BASH_ENV" in environment or "ENV" in environment
+            or Path(environment.get("SHELL", "bash")).name != "bash"):
+        warn(f"Antigravity keeps your shell and startup settings. {advice}")
         return {}
-    probe = environment | defaults
-    probe.pop("GIT_CONFIG", None)  # Only git config would honor this redirect.
-    prefix = _box_git_prefix(container, cwd, probe) if container else []
+    package = CONTAINER_LAUNCHER_ROOT / "agent_box" if spec else paths.PACKAGE_ROOT
+    source = spec.binds.get(package, (None,))[0] if spec else package
+    startup = package / agy.WORKFLOW_STARTUP
+    # Bash expands BASH_ENV, including command substitutions, before opening it.
     try:
-        result = subprocess.run(
-            [*prefix, "git", "config", "--null", "--show-origin", "--get-all", "core.sharedRepository"],
-            cwd=None if container else cwd, env=probe, capture_output=True, timeout=15,
-        )
-        if result.returncode == 0:
-            origin = b"file:" + os.fsencode(defaults["GIT_CONFIG_VALUE_0"])
-            return defaults if result.stdout.split(b"\0") == [origin, b"0600", b""] else {}
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    retry = " For a box on an older runtime, run agent-box stop and relaunch." if container else ""
-    warn(f"Cannot verify Git creation permissions for Antigravity. Use umask 0022 before Git writes.{retry}")
-    return {}
+        available = source and (source / startup.name).is_file() and os.access(source / startup.name, os.R_OK)
+    except OSError:
+        available = False
+    if not available or not re.fullmatch(r"/[\w./ +@-]+", str(startup), re.ASCII):
+        retry = " For an older box, run agent-box stop and relaunch." if spec else ""
+        warn(f"Antigravity cannot use the packaged Bash startup file. {advice}{retry}")
+        return {}
+    # Reading /proc avoids changing the launcher's process-wide umask.
+    try:
+        match = re.search(rb"^Umask:\s*([0-7]{4})$", Path("/proc/self/status").read_bytes(), re.M)
+    except OSError:
+        match = None
+    mask = int(match[1], 8) | 0o022 if match else 0o077
+    return {"BASH_ENV": str(startup), agy.WORKFLOW_UMASK: f"{mask:04o}"}
 
 
 def agy_workflow_git(config, cwd, environment, *, spec=None):
-    """Return the common directory and per-launch Git defaults only after verifying the original environment."""
     from .repo_binding import BINDING_FILE, repository_root
 
     admitted = None
@@ -2163,21 +2163,20 @@ def agy_workflow_git(config, cwd, environment, *, spec=None):
     try:
         if not bound_workflow_checkout(config, root):
             return None
-        linked = agy.linked_git_directory(root / ".git", environment, visible=visible)
-        if linked is None:
-            return None
-        directory, gitdir = linked
-        if spec is not None:
-            checkout = running_box_checkout(admitted["Id"], cwd, environment)
-            verified = checkout == (root, gitdir, directory) and not any(
-                target.is_relative_to(directory) and not visible(target) for target in mounts
-            )
-        else:
-            verified = repository_root(cwd, environ=environment, require_inside=True) == root
-        if not verified:
-            raise AgentBoxError("Antigravity cannot verify linked-worktree Git metadata in the launch environment. "
-                                "Use an ordinary linked worktree with the common .git writable and visible.")
-        return directory, _agy_git_defaults(gitdir, cwd, environment, admitted["Id"] if admitted else None)
+        directory = agy.linked_git_directory(root / ".git", environment, visible=visible)
+        if directory is not None:
+            if spec is not None:
+                checkout = running_box_checkout(admitted["Id"], cwd, environment)
+                verified = checkout is not None and checkout[0] == root and checkout[2] == directory
+                verified = verified and not any(
+                    target.is_relative_to(directory) and not visible(target) for target in mounts
+                )
+            else:
+                verified = repository_root(cwd, environ=environment, require_inside=True) == root
+            if not verified:
+                raise AgentBoxError("Antigravity cannot verify linked-worktree Git metadata in the launch environment. "
+                                    "Use an ordinary linked worktree with the common .git writable and visible.")
+        return directory
     except (AgentBoxError, OSError, ValueError) as exc:
         warn(str(exc))
         return None
@@ -5245,12 +5244,11 @@ def _runtime_main(
                 notification_env.update(grant)
                 yield
 
-        def invocation_for(roots, *, agy_grant=None):
+        def invocation_for(roots, *, agy_dir=None):
             nonlocal provider_gate
             prepare_local_codex()
             command = launch_command
             pane_env = None
-            agy_dir, git_defaults = agy_grant or (None, {})
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             if agent == "agy":
@@ -5285,8 +5283,11 @@ def _runtime_main(
                 process_env[browser.FREEHAND_SOCKET] = str(browser_dir / "mcp.sock")
                 invocation.append(browser.FREEHAND_SOCKET)
             process_env.update(notification_env)
-            process_env.update(git_defaults)
-            invocation = [*invocation, *notification_env, *git_defaults]
+            invocation = [*invocation, *notification_env]
+            if agy_dir is not None:
+                selected = forwarded_user_values(config, process_env) | config.box.env.set
+                shell = agy_workflow_shell(selected, spec=spec)
+                invocation.extend(f"{name}={value}" for name, value in shell.items())
             # The first client seeds the shared server. Only TERM belongs
             # there. Deliver the rest to this pane after tmux starts it.
             terminal_env = [item for item in invocation if item.startswith("TERM=")]
@@ -5366,8 +5367,8 @@ def _runtime_main(
 
         def box_invocation():
             roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
-            grant = agy_workflow_git(config, workspace.cwd, box_git_environment(config), spec=spec) if agy_git else None
-            return invocation_for(roots, agy_grant=grant)
+            agy_dir = agy_workflow_git(config, workspace.cwd, box_git_environment(config), spec=spec) if agy_git else None
+            return invocation_for(roots, agy_dir=agy_dir)
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
@@ -7119,11 +7120,10 @@ def _host_main(
         elif agent == "agy":
             if (not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and config.workflow.enabled
                     and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest)):
-                if grant := agy_workflow_git(config, workspace.cwd, env):
-                    directory, git_defaults = grant
-                    roots = [directory]
-                    env.update(git_defaults)
-                    command = [command[0], *agy.workflow_git_args(command[1:], directory)]
+                roots = [directory] if (directory := agy_workflow_git(config, workspace.cwd, env)) else []
+                if roots:
+                    env.update(agy_workflow_shell(env))
+                    command = [command[0], *agy.workflow_git_args(command[1:], roots[0])]
             command = agy_bridge.command(command, browsers)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)

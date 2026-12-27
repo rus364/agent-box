@@ -680,60 +680,98 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.enterContext(mock.patch.object(runtime, "prepare_repository_guidance"))
         return primary / ".git", linked, env
 
-    def test_zero_umask_terminal_keeps_the_linked_index_private_across_host_launches(self):
-        """A new index must pass the next grant check without changing shell startup or other repositories."""
+    def test_zero_umask_terminal_keeps_the_linked_index_safe_across_host_launches(self):
+        """Git init and branch changes must preserve sharing policy and the next linked grant."""
         common, linked, env = self.linked_checkout()
         index = common / "worktrees/linked/index"
+        (common / "sharing.inc").write_text("[core]\nsharedRepository = 0644\n")
+        with (common / "config").open("a") as stream:
+            stream.write('[includeIf "onbranch:custom"]\npath = sharing.inc\n')
         saved = (common / "config").read_bytes()
-        startup = {"SHELL": "/bin/sh", "BASH_ENV": "/fixture/startup", "ENV": "/fixture/profile"}
-        self.config.box.env.set.update(startup)
+        self.config.box.env.set["SHELL"] = "/bin/bash"
         with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
               mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
               mock.patch.object(agy, "executable", return_value="/fixture/agy"),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            for change in ("first", "second"):
+            for change, command in (("first", "git init -q && git switch -qc custom && git config core.sharedRepository"),
+                                    ("second", "git switch -q linked")):
                 self.assertEqual(runtime.host_main("agy", ["--print", "fixture"], LaunchOptions(tmux=False)), 0)
                 self.assertEqual(call.call_args.args[0][1:3], ["--add-dir", str(common)])
                 terminal = call.call_args.kwargs["env"]
-                self.assertLessEqual(startup.items(), terminal.items())
+                self.assertEqual(terminal["SHELL"], "/bin/bash")
+                self.assertEqual({k: v for k, v in terminal.items() if k.startswith("GIT_")},
+                                 {k: v for k, v in env.items() if k.startswith("GIT_")})
                 (linked / "sample").write_text(change)
-                subprocess.run([terminal["SHELL"], "-c", "git add sample"], cwd=linked, env=terminal,
-                               check=True, umask=0)
-                self.assertEqual(index.stat().st_mode & 0o777, 0o600)
-        self.assertEqual((common / "config").read_bytes(), saved)
-        other = self.root / "other"
-        subprocess.run(["git", "init", "-q", str(other)], cwd=linked, env=terminal, check=True)
-        self.assertEqual(subprocess.run(["git", "config", "--get", "core.sharedRepository"],
-                                        cwd=other, env=env, capture_output=True).returncode, 1)
-        self.assertNotIn("GIT_CONFIG_COUNT", external_launch.builtin_environment(terminal))
+                # A Bash launcher can run before agy resets the terminal's mask.
+                result = subprocess.run(
+                    ["bash", "-c", 'umask 0000; exec bash -c "$1"', "agy", command + " && git add sample"],
+                    cwd=linked, env=terminal, text=True, capture_output=True, check=True, umask=0,
+                )
+                self.assertEqual(result.stdout.strip(), "0644" if change == "first" else "")
+                self.assertEqual(index.stat().st_mode & 0o022, 0)
+                self.assertEqual((common / "config").read_bytes(), saved)
+            self.assertEqual(runtime.agy_workflow_git(self.config, linked, env), common)
 
-    def test_named_agy_keeps_worktree_defaults_only_for_the_original_conversation(self):
-        """An explicit API environment or a nested role must not inherit a conflicting Git override."""
+    def test_workflow_bash_only_repairs_zero_and_keeps_stricter_launch_masks(self):
+        """A private launch and an already configured command shell both keep their masks."""
+        for launch, current, expected in ((0, 0, 0o022), (0o077, 0, 0o077), (0o022, 0o027, 0o027)):
+            with self.subTest(launch=launch, current=current):
+                previous = os.umask(launch)
+                try:
+                    shell = runtime.agy_workflow_shell({})
+                finally:
+                    os.umask(previous)
+                output = subprocess.check_output(["bash", "-c", "umask"], env=shell, umask=current)
+                self.assertEqual(int(output, 8), expected)
+
+    def test_named_agy_keeps_workflow_startup_only_for_the_original_conversation(self):
+        """The ordinary ext wrapper passes the hook through, while a nested role starts clean."""
         settings = agy_config()
-        defaults = agy.workflow_git_defaults(self.root / "metadata")
-        api = settings.agents.external_apis["lab"].agy
-        api.env["GIT_AUTHOR_NAME"] = "Fixture"
-        _, terminal = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, defaults)
-        self.assertLessEqual(defaults.items(), terminal.items())
-        self.assertEqual(terminal["GIT_AUTHOR_NAME"], "Fixture")
-        self.assertFalse(defaults.keys() & external_launch.builtin_environment(terminal).keys())
-        api.env["GIT_CONFIG_COUNT"] = "0"
-        _, explicit = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, defaults)
-        self.assertEqual(explicit["GIT_CONFIG_COUNT"], "0")
-        self.assertNotIn("GIT_CONFIG_KEY_0", explicit)
+        shell = runtime.agy_workflow_shell({})
+        _, terminal = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, shell)
+        self.assertLessEqual(shell.items(), terminal.items())
+        mask = subprocess.check_output(["bash", "-c", "umask"], env=terminal, umask=0)
+        self.assertEqual(int(mask, 8) & 0o022, 0o022)
+        self.assertFalse(shell.keys() & external_launch.builtin_environment(terminal).keys())
+        terminal["BASH_ENV"] = "/fixture/startup"
+        self.assertEqual(external_launch.builtin_environment(terminal)["BASH_ENV"], "/fixture/startup")
 
-    def test_linked_box_uses_its_own_git_policy_and_can_relaunch_after_add(self):
-        """The admission probe and the terminal see the same mounted package and private box config."""
+    def test_workflow_shell_preserves_startup_and_rejects_bash_expansion_without_losing_git(self):
+        """An optional startup file must never override the user's policy or run path substitutions."""
+        common, linked, _ = self.linked_checkout()
+        unsafe = self.root / "$(echo expansion)"
+        unsafe.mkdir()
+        (unsafe / agy.WORKFLOW_STARTUP).touch()
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for startup in ({"SHELL": "/bin/sh"}, {"BASH_ENV": ""}, {"BASH_ENV": "/custom"}, {"ENV": "/profile"}, {}):
+                with (self.subTest(startup=startup), mock.patch.dict(self.config.box.env.set, startup),
+                      mock.patch.object(paths, "PACKAGE_ROOT", paths.PACKAGE_ROOT if startup else unsafe),
+                      mock.patch.object(runtime, "warn") as warn):
+                    self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
+                    self.assertEqual(call.call_args.args[0][1:3], ["--add-dir", str(common)])
+                    terminal = call.call_args.kwargs["env"]
+                    self.assertLessEqual(startup.items(), terminal.items())
+                    self.assertEqual(terminal.get("BASH_ENV"), startup.get("BASH_ENV"))
+                    self.assertNotIn(agy.WORKFLOW_UMASK, terminal)
+                    self.assertIn("umask 0022", warn.call_args.args[0])
+
+    def test_linked_box_uses_its_own_startup_and_can_relaunch_after_add(self):
+        """The box uses its mounted script and selected environment, independent of host startup."""
         common, linked, env = self.linked_checkout()
         container = self.agy_container(self.root / "agents")
         container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL] = runtime.workspace_identity(
             Workspace(linked, linked))
         container["Mounts"] = [{"Type": "bind", "Destination": str(p), "Source": str(p), "RW": True}
                                for p in (linked, common)]
-        box_global = self.root / "gitconfig"
-        self.config.box.env.set["GIT_CONFIG_GLOBAL"] = str(box_global)
+        self.config.box.env.set["GIT_CONFIG_GLOBAL"] = str(self.root / "gitconfig")
         with mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)):
-            prepare = self.plan_launch(["agy", "--print", "fixture"]).kwargs["prepare_invocation"]
+            launch = self.plan_launch(["agy", "--print", "fixture"])
+        spec, prepare = launch.args[0], launch.kwargs["prepare_invocation"]
+        package = runtime.CONTAINER_LAUNCHER_ROOT / "agent_box"
+        source = spec.binds[package][0]
         run = subprocess.run
 
         def in_box(command, **kwargs):
@@ -743,7 +781,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             return run(command[command.index(container["Id"]) + 1:], **kwargs)
 
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              mock.patch.object(paths, "CONTAINER_LAUNCHER_ROOT", paths.PACKAGE_ROOT.parent),
+              mock.patch.dict(os.environ, BASH_ENV="/host/startup", SHELL="/bin/sh"),
               mock.patch.object(runtime.subprocess, "run", side_effect=in_box)):
             command, invocation, process, _ = prepare()
             self.assertEqual(command[1:3], ["--add-dir", str(common)])
@@ -751,19 +789,23 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             for item in invocation:
                 name, sep, value = item.partition("=")
                 terminal[name] = value if sep else process[name]
+            self.assertEqual(terminal["BASH_ENV"], str(package / agy.WORKFLOW_STARTUP))
+            terminal["BASH_ENV"] = str(source / agy.WORKFLOW_STARTUP)
             (linked / "sample").write_text("change")
-            run(["git", "add", "sample"], cwd=linked, env=terminal, check=True, umask=0)
-            self.assertEqual((common / "worktrees/linked/index").stat().st_mode & 0o777, 0o600)
-            with (mock.patch.object(paths, "CONTAINER_LAUNCHER_ROOT", self.root / "old-launcher"),
+            run(["bash", "-c", "git add sample"], cwd=linked, env=terminal, check=True, umask=0)
+            self.assertEqual((common / "worktrees/linked/index").stat().st_mode & 0o022, 0)
+            self.assertEqual(prepare()[0][1:3], ["--add-dir", str(common)])
+            with (mock.patch.dict(spec.binds, {package: (self.root / "old-launcher", True)}),
                   mock.patch.object(runtime, "warn") as warn):
                 command, invocation, *_ = prepare()
                 self.assertEqual(command[1:3], ["--add-dir", str(common)])
-                self.assertNotIn("GIT_CONFIG_COUNT", invocation)
+                self.assertFalse(any(item.startswith("BASH_ENV") for item in invocation))
                 self.assertIn("agent-box stop", warn.call_args.args[0])
-            box_global.write_text("[core]\nsharedRepository = 0640\n")
-            command, invocation, *_ = prepare()
+            self.config.box.env.forward.append("BASH_ENV")
+            with mock.patch.object(runtime, "warn"):
+                command, invocation, *_ = prepare()
             self.assertEqual(command[1:3], ["--add-dir", str(common)])
-            self.assertNotIn("GIT_CONFIG_COUNT", invocation)
+            self.assertEqual([item for item in invocation if item.startswith("BASH_ENV")], ["BASH_ENV"])
 
     def test_explicit_sharing_and_unsafe_index_are_left_to_the_owner(self):
         """A repository choice takes precedence, and an unsafe existing file needs manual recovery."""
@@ -772,7 +814,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env | {"GIT_CONFIG_COUNT": "0"}))
         subprocess.run(["git", "config", "core.sharedRepository", "false"], cwd=linked, env=env,
                        check=True, umask=0o022)
-        self.assertEqual(runtime.agy_workflow_git(self.config, linked, env), (common, {}))
+        self.assertEqual(runtime.agy_workflow_git(self.config, linked, env), common)
         index = common / "worktrees/linked/index"
         index.chmod(0o666)
         with mock.patch.object(runtime, "warn") as warn:
@@ -802,7 +844,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                     self.config.agents.agy.workflow_permissions = opt_in
                     self.assertEqual(runtime.host_main("agy", native, LaunchOptions(tmux=False)), 0)
                     self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", *expected])
-                    self.assertEqual("GIT_CONFIG_COUNT" in call.call_args.kwargs["env"], expected != native)
+                    self.assertEqual("BASH_ENV" in call.call_args.kwargs["env"], expected != native)
             self.config.agents.agy.remote_control = True
             with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
                   mock.patch.object(runtime, "remote_control_invocation", return_value=True),
@@ -821,9 +863,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             spec = replace(self.plan_launch(["shell"]).args[0], admitted_id=container["Id"])
             with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container) as inspect,
                   mock.patch.object(runtime, "running_box_checkout", return_value=(linked, metadata, common)) as probe,
-                  mock.patch.object(runtime, "_agy_git_defaults", return_value={}),
                   mock.patch.object(runtime, "warn") as warn):
-                self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, spec=spec), (common, {}))
+                self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, spec=spec), common)
                 inspect.assert_called_once_with(container["Id"])
                 probe.assert_called_once_with(container["Id"], linked, env)
                 warn.assert_not_called()

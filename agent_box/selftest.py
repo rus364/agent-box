@@ -81,7 +81,7 @@ def _checks() -> int:
 
     from .paths import PACKAGE_ROOT
     for asset in ("Containerfile", ".containerignore", "container-launcher", "nested_podman.py",
-                  "keeper.sh", "host_session.py", "tmux.conf", "completion.bash", "completion.zsh",
+                  "keeper.sh", "agy-umask.sh", "host_session.py", "tmux.conf", "completion.bash", "completion.zsh",
                   "skills/ab-work/SKILL.md"):
         check((PACKAGE_ROOT / asset).is_file(), True, f"packaged resource {asset}")
 

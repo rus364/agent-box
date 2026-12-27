@@ -136,13 +136,13 @@ terminal):
   mounts and recreate the box.
   A session with `--settings` keeps its own policy.
 
-  Antigravity can start terminal commands with `umask 0000`. On the host and
-  in boxes, agent-box sets `core.sharedRepository=0600` for the verified
-  worktree during that session so `git add` leaves a private index. An
-  existing sharing policy takes precedence. To reinitialize that worktree,
-  run `git init` from a separate shell because Git can save the session
-  value during reinitialization. If the index already allows group or other
-  writes, [check it before restoring access](integrations/antigravity.md#recover-a-linked-worktree).
+  Antigravity can start terminal commands with `umask 0000`. For a verified
+  linked worktree, ordinary host and box launches (including `ext`) use a
+  packaged Bash startup file to replace that zero with `0022` or your
+  stricter launch mask. This applies to files created by those Bash commands.
+  Nonzero terminal masks, Git sharing rules and your shell files stay unchanged.
+  If you use a custom shell or the index is already writable by others,
+  [check the terminal and index permissions](integrations/antigravity.md#recover-a-linked-worktree).
 
   Choose a dedicated directory you own, outside personal configuration, without
   links or shared writes. Use only ASCII letters, digits, spaces and `._-/`.

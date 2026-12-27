@@ -9,10 +9,11 @@
   New indexes use a multilingual model. Existing unbound local databases
   keep their data and model. Install `jq` on the host, save the setting
   and reopen host sessions. Run `agent-box stop` and relaunch affected boxes.
-- Antigravity workflow terminals now keep the Git index private in verified
-  linked worktrees with no explicit sharing policy. Reopen host sessions or
-  run `agent-box stop` and relaunch boxes. For an existing group- or world-writable
-  index, follow the [recovery steps](docs/integrations/antigravity.md#recover-a-linked-worktree).
+- Antigravity workflow launches in verified linked worktrees now correct a
+  zero Bash umask so `git add` can leave the index safe for the next launch.
+  Git sharing settings still apply. Reopen host sessions or run `agent-box stop`
+  and relaunch boxes. For custom shells or an index already writable by others,
+  follow the [recovery steps](docs/integrations/antigravity.md#recover-a-linked-worktree).
 
 ## 0.6.8
 

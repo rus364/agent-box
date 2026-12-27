@@ -31,6 +31,8 @@ KEYRING_SERVICE = "gemini"
 KEYRING_USERNAME = "antigravity"
 LOGIN_LOOKUP_TIMEOUT = 2
 LOGIN_SYNC_MARKER = ".agent-box-oauth-sync.json"
+WORKFLOW_STARTUP = "agy-umask.sh"
+WORKFLOW_UMASK = "AGENT_BOX_AGY_UMASK"
 
 COMMANDS = frozenset({
     "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout",
@@ -221,7 +223,7 @@ def workflow_git_candidate(args):
 
 
 def linked_git_directory(marker, environment, *, visible=lambda path: True):
-    """Verify both ends of the link and return the common and worktree Git directories."""
+    """Prove an ordinary linked worktree's two-way connection before granting its common .git."""
     if marker.is_dir() and not marker.is_symlink():
         return None
 
@@ -292,7 +294,7 @@ def linked_git_directory(marker, environment, *, visible=lambda path: True):
                     "commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates",
                 ))):
             raise ValueError
-        return common, gitdir
+        return common
     except AgentBoxError:
         raise
     except (OSError, RuntimeError, ValueError):
@@ -301,24 +303,11 @@ def linked_git_directory(marker, environment, *, visible=lambda path: True):
                             "its common .git directory with write access.") from None
 
 
-def workflow_git_defaults(gitdir, *, container=False):
-    # agy can start terminals with umask 0000. An unconditional override would
-    # also be saved by git init and git clone in unrelated repositories.
-    package = paths.CONTAINER_LAUNCHER_ROOT / "agent_box" if container else paths.PACKAGE_ROOT
-    # Git treats the gitdir condition as a glob, even for an absolute path.
-    pattern = re.sub(r"([\\*?\[])", r"\\\1", str(gitdir))
-    return {"AGENT_BOX_AGY_GIT_DIR": str(gitdir), "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"includeIf.gitdir:{pattern}.path",
-            "GIT_CONFIG_VALUE_0": str(package / "agy-git.conf")}
-
-
-def clear_workflow_git_defaults(environment):
-    """Remove only our unchanged include before a child launch or managed role."""
-    if gitdir := environment.get("AGENT_BOX_AGY_GIT_DIR"):
-        defaults = workflow_git_defaults(gitdir)
-        if defaults.items() <= environment.items():
-            for name in defaults:
-                del environment[name]
+def clear_workflow_shell(environment):
+    """A nested launch may have its own startup file or no workflow at all."""
+    if (environment.pop(WORKFLOW_UMASK, None) is not None
+            and environment.get("BASH_ENV") == str(paths.PACKAGE_ROOT / WORKFLOW_STARTUP)):
+        del environment["BASH_ENV"]
 
 
 def workflow_git_args(args, directory):

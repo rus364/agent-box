@@ -76,7 +76,7 @@ def codex_config_arguments(args):
     return clean, overrides
 
 
-def builtin_environment(environment, *, keep_agy_git=False):
+def builtin_environment(environment, *, keep_agy_shell=False):
     """Restore the environment before ext, including opt-in built-in API keys."""
     env = {k: v for k, v in environment.items() if not k.startswith(freehand.KEY_PREFIX)}
     baseline = env.pop(BASELINE_ENV, None)
@@ -104,8 +104,8 @@ def builtin_environment(environment, *, keep_agy_git=False):
                 env.pop("__MAVIS_RUNTIME_MANAGED", None)
             elif any(env.get(key) for key in aliases):
                 env["__MAVIS_RUNTIME_MANAGED"] = "1"
-    if not keep_agy_git:
-        agy.clear_workflow_git_defaults(env)
+    if not keep_agy_shell:
+        agy.clear_workflow_shell(env)
     return env
 
 
@@ -400,9 +400,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         else:
             explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
         model = checked_model(endpoint, cli, model or explicit_model, effort)
-    # _external is still starting the verified conversation. Later launches
-    # and managed roles must start with the user's own Git environment.
-    original = builtin_environment(environment, keep_agy_git=cli == 'agy' and not managed)
+    # _external is still starting the verified conversation.
+    original = builtin_environment(environment, keep_agy_shell=cli == 'agy' and not managed)
     from .herdr import IDENTITY_ENV
     for key in IDENTITY_ENV:
         original.pop(key, None)
@@ -458,8 +457,6 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if 'MAVIS_REGION' in original:
             custom_env.setdefault('MAVIS_REGION', original['MAVIS_REGION'])
     elif cli == 'agy':
-        if any(key.startswith('GIT_CONFIG_') for key in custom_env):
-            agy.clear_workflow_git_defaults(original)
         # Record all overrides, even originally absent ones, so nested
         # launches can restore the account before selecting another route.
         run = original.get('AGENT_BOX_RUNTIME_CONFIG') or directory
