@@ -790,26 +790,41 @@ def private_path_overrides(config, original, *, inherited=True):
     return paths
 
 
-def _mounted_private_paths(locations, binds):
+def worktree_names(locations, project, checkouts):
+    """The nearest registered checkout gives a private name's Git path, even after deletion."""
+    folded = folded_path(project)
+    for location in locations:
+        yield location
+        if checkouts:
+            base = next((p for p in folded_path(location).parents if p in checkouts), None)
+            if base is not None and base != folded:
+                yield project.joinpath(*location.parts[len(base.parts):])
+
+
+def _mounted_private_paths(locations, binds, families=()):
     """Translate in the source namespace. A closer mount can hide a retained store."""
     if not locations:
         return
     locations = {Path(name) for path in locations for name in (os.path.abspath(path), os.path.realpath(path))}
+    # Unmounted checkouts still share their history with a mounted sibling.
+    locations |= {name for project, roots in families for name in worktree_names(locations, project, roots)}
+    folded = {path: folded_path(path) for path in locations}
     for target, (source, _) in binds.items():
         # These destinations are already private in every box.
         if not source or target in (CONTAINER_FUNES, CONTAINER_FUNES_HOME / "memory"):
             continue
         for root in {source, Path(os.path.realpath(source))}:
-            for path in locations:
-                if root.is_relative_to(path):
+            base = folded_path(root)
+            for path, name in folded.items():
+                if base.is_relative_to(name):
                     yield str(target)
-                elif path.is_relative_to(root):
-                    mapped = target / path.relative_to(root)
+                elif name.is_relative_to(base):
+                    mapped = target.joinpath(*path.parts[len(base.parts):])
                     if next(p for p in (mapped, *mapped.parents) if p in binds) == target:
                         yield str(mapped)
 
 
-def session_private_paths(config, *, binds=None, standalone=()):
+def session_private_paths(config, *, binds=None, standalone=(), families=()):
     # Keep the spelling and the target even if a profile link disappears.
     # Arbitrary environment settings must never enter the snapshot.
     paths = private_path_overrides(config, os.environ, inherited=binds is None)
@@ -817,7 +832,7 @@ def session_private_paths(config, *, binds=None, standalone=()):
     if binds is not None:
         base = getattr(config, "_project_base", config)
         previous = set(map(Path, getattr(base, "_private_paths", ())))
-        names.update(_mounted_private_paths(previous.union(standalone), binds))
+        names.update(_mounted_private_paths(previous.union(standalone), binds, families))
     return sorted(names)
 
 

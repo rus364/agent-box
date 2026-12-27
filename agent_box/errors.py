@@ -57,6 +57,16 @@ class FunesRefreshError(AgentBoxError):
         return str(self)
 
 
+class FunesScopeError(AgentBoxError):
+    """Only the recovery instruction may cross the managed provider boundary."""
+
+    message = ("Cannot verify private Funes homes. Check the host Funes state and Git worktree access, "
+               "then relaunch this session.")
+
+    def __init__(self):
+        super().__init__(self.message)
+
+
 class FreehandRefreshError(AgentBoxError):
     """A Freehand profile problem can defer refresh without blocking other agents."""
 

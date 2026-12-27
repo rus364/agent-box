@@ -31,7 +31,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import pidfd, review_supervisor
 from .atomicio import atomic_write_bytes, atomic_write_json
-from .errors import AgentBoxError
+from .errors import AgentBoxError, FunesScopeError
 from .external_config import toml_string
 from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets,
                        report_fences, standalone_controls)
@@ -2284,8 +2284,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 sync_temp.mkdir(mode=0o700)
                 env["TMPDIR"] = str(sync_temp)
         except (AgentBoxError, OSError) as error:
-            exc = error if isinstance(error, ProviderFailure) else ProviderFailure(
-                "Cannot prepare private managed role configuration", "configuration", stage="preflight")
+            reason = (FunesScopeError.message if isinstance(error, FunesScopeError)
+                      else "Cannot prepare private managed role configuration")
+            exc = error if isinstance(error, ProviderFailure) else ProviderFailure(reason, "configuration", stage="preflight")
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.
             exc.stage, exc.reason = "preflight", str(exc)

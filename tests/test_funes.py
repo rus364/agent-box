@@ -214,21 +214,137 @@ else:
                                             binds={project: (project, False), alias: (None, False)})
             check(child, [local, default], [alias, hidden])
 
+    def test_box_scopes_exclude_other_worktrees_private_names_even_after_deletion(self):
+        """A box with only one checkout can read the whole family's Git history."""
+        from agent_box import git_workflow as gw, role_tools
+        from workflow_fixtures import repository
+
+        main = repository(self.root, remote=False)
+        linked = self.root / "area/linked"
+        sibling = self.root / "sibling"
+        nested = main / paths.MANAGED_WORKTREES / "1-task"
+        entries = ("history/memory/chunks.lance/entry", "archive/memory/chunks.lance/old")
+        for entry in entries:
+            self.add(main / entry)
+        (main / "credential").write_text("private login")
+        (main / "token").write_text("private token")
+        (main / "work.md").write_text("public work")
+        gw.git(main, "add", ".")
+        gw.git(main, "commit", "-m", "fixture")
+        head = gw.head_sha(main)
+        for checkout in (linked, sibling, nested):
+            gw.git(main, "worktree", "add", "--detach", checkout, head)
+        unrelated = self.root / "unrelated"
+        for home in (main / "history", sibling / "archive", unrelated):
+            with mock.patch.object(paths, "FUNES_HOME", home):
+                self.prepare()
+        self.settings.agents.funes = False
+        funes.reconcile(False)
+        self.settings._private_paths = (str(main / "credential"), str(nested / "token"), str(unrelated / "work.md"))
+        gw.git(sibling, "rm", "-r", "archive")
+        gw.git(nested, "rm", "token")
+
+        def check(project, workspace=None):
+            mount = workspace.host_root if workspace else project
+            binds = {mount: (mount, False)}
+            if project != main:
+                binds[main / ".git"] = (main / ".git", False)
+            directory = self.root / "session"
+            runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds, workspace=workspace)
+            snapshot = directory / "config.json"
+            self.assertNotIn(str(unrelated), snapshot.read_text())
+            self.assertNotIn(str(sibling), snapshot.read_text())
+            with (mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True)):
+                session = config.effective_config(include_project=False)
+                protected, _, git, _ = role_tools.project_scope(project, {}, session, os.defpath,
+                                                                 roots=(project,), history=True)
+            for name in (*entries, "credential", "token"):
+                with self.subTest(checkout=project, name=name, source="live"), self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(project, [], "inspect_path", {"path": name}, protected=protected)
+                with self.subTest(checkout=project, name=name, source="Git"), self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.history(project, {"entry": name}, git, review_head=head, protected=protected)
+            self.assertIn("public work", role_tools.file_tool(project, [], "inspect_path", {"path": "work.md"},
+                                                             protected=protected))
+            diff = role_tools.history(project, {"commit": head}, git, protected=protected)
+            self.assertIn("public work", diff)
+            self.assertNotIn("private login", diff)
+            self.assertNotIn("private token", diff)
+            self.assertNotIn("chunks.lance", diff)
+
+        check(linked)
+        check(main, Workspace(main, main))
+        check(nested, Workspace(nested, nested))
+        check(linked, Workspace(linked.parent, linked))
+
+    def test_worktree_lookup_failure_defers_scoped_tools_without_stopping_an_ordinary_launch(self):
+        from agent_box import git_workflow as gw, role_tools
+        from workflow_fixtures import repository
+
+        main = repository(self.root, remote=False)
+        linked = self.root / "linked"
+        gw.git(main, "worktree", "add", "--detach", linked)
+        binds = {path: (path, False) for path in (linked, main / ".git")}
+        self.settings.agents.funes = False
+        with mock.patch.object(gw, "worktree_inventory", side_effect=AgentBoxError("private detail")) as probe:
+            runtime.sync_tracker_runtime(self.settings, self.root / "ordinary", policy=True, binds=binds)
+            probe.assert_not_called()
+            self.settings._private_paths = (str(main / "credential"),)
+            runtime.sync_tracker_runtime(self.settings, self.root / "session", policy=True, binds=binds)
+        snapshot = self.root / "session/config.json"
+        self.assertNotIn("private detail", snapshot.read_text())
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)})):
+            session = config.effective_config(include_project=False)
+            self.assertFalse(session.agents.funes)
+            with self.assertRaisesRegex(AgentBoxError, "worktree.*relaunch"):
+                role_tools.project_scope(linked, {}, session, os.defpath, roots=(linked,))
+
+    def test_mounted_private_names_fold_source_components_and_keep_destination_spelling(self):
+        source = self.root / "Repo"
+        target = self.root / "Box"
+        locations = {self.root / "repo/History", self.root / "repo/hidden/store", self.root / "repo-notes",
+                     self.root / "other"}
+        binds = {target: (source, False), target / "hidden": (None, False),
+                 target / "Index": (source / "history/memory", True)}
+        self.assertEqual(set(paths._mounted_private_paths(locations, binds)),
+                         {str(target / "History"), str(target / "Index")})
+
     def test_unreadable_retained_homes_defer_only_scoped_access_in_a_box(self):
-        from agent_box import role_tools
-        project = self.launch_workspace()
+        from agent_box import provider_runner, role_tools
+        from workflow_fixtures import repository
+
+        project = repository(self.root, remote=False)
+        self.prepare()
         funes.reconcile(False)
         self.settings.agents.funes = False
         (self.private / "standalone.json").write_text("invalid")
         state = runtime.workspace_runtime_state(Workspace(project, project))
         snapshot = runtime.session_runtime(self.settings, runtime_state=state, binds={project: (project, False)})
         self.assertNotIn(str(self.private), snapshot.read_text())
+        route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["."]})
+        self.enterContext(mock.patch.object(provider_runner, "WORKFLOW_STATE", self.root / "state"))
+        start = self.enterContext(mock.patch.object(subprocess, "Popen"))
+        with self.assertRaisesRegex(provider_runner.ProviderFailure, "Funes.*relaunch") as host:
+            provider_runner.run(route, "worker", project, "brief")
         with (mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)})):
             session = config.effective_config(include_project=False)
             self.assertFalse(session.agents.funes)
             with self.assertRaisesRegex(AgentBoxError, "Funes.*relaunch"):
                 role_tools.project_scope(project, {}, session, os.defpath, roots=(project,))
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "Funes.*relaunch") as caught:
+                provider_runner.run(route, "worker", project, "brief")
+            failure = caught.exception
+            self.assertEqual((failure.stage, failure.category), ("preflight", "configuration"))
+            self.assertEqual(str(failure), host.exception.diagnostic["reason"])
+            self.assertEqual(failure.diagnostic["reason"], str(failure))
+            self.assertNotIn(str(self.private), json.dumps(failure.diagnostic))
+            with (mock.patch.object(role_tools, "server", side_effect=AgentBoxError("private provider detail")),
+                  self.assertRaisesRegex(provider_runner.ProviderFailure, "Cannot prepare private managed") as other):
+                provider_runner.run(route, "worker", project, "brief")
+            self.assertNotIn("private provider detail", json.dumps(other.exception.diagnostic))
+        start.assert_not_called()
 
     def test_wrong_checksum_retains_the_previous_program_and_can_retry(self):
         program = self.add(self.root / "program")

@@ -101,6 +101,32 @@ def git_environment():
                 GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
 
 
+def _checkout_roots(project, environment):
+    from .git_workflow import worktree_inventory
+    from .paths import folded_path
+    main, worktrees = worktree_inventory(project, environ=environment)
+    # The first record of a bare repository is its metadata directory.
+    roots = iter(worktrees)
+    if main is None:
+        next(roots, None)
+    return set(map(folded_path, roots))
+
+
+def mounted_worktrees(binds, workspace):
+    """Use the launch directory when a wider workspace or parent bind subsumes the checkout."""
+    from .paths import folded_path
+    if workspace is None:
+        projects = {source for source, _ in binds.values() if source}
+    else:
+        projects = (p for p in (workspace.cwd, *workspace.cwd.parents) if p.is_relative_to(workspace.host_root))
+    for project in projects:
+        marker = project / ".git"
+        if marker.is_file() or (marker / "worktrees").is_dir():
+            roots = _checkout_roots(project, git_environment())
+            if folded_path(project) in roots:
+                yield project, roots
+
+
 def git_path(private, environment):
     """Expose only the coordinator's Git to probes, scoped history and the tracker CLI."""
     from .paths import coordinator_path
@@ -142,7 +168,7 @@ def private_profile_paths(original, config):
 def private_locations(original, config, root):
     """Use the same private names for live tools, deleted paths and review inputs."""
     from .external_launch import BASELINE_ENV
-    from .errors import AgentBoxError
+    from .errors import AgentBoxError, FunesScopeError
     from .funes import standalone_paths
     from .paths import launcher_private_paths, private_path_overrides
     from .runtime import inside_box
@@ -150,11 +176,14 @@ def private_locations(original, config, root):
     if config is not None:
         paths.update(private_path_overrides(config, original))
     paths.update(private_profile_paths(original, config))
-    # Boxes receive only the exclusions visible through their binds.
+    # A box cannot recheck the host's private registry.
     if getattr(getattr(config, "_project_base", config), "_funes_unverified", False):
-        raise AgentBoxError("Cannot verify private Funes homes. Check the host Funes state and relaunch this session.")
+        raise FunesScopeError()
     if not inside_box():
-        paths.update(standalone_paths(config))
+        try:
+            paths.update(standalone_paths(config))
+        except (AgentBoxError, OSError):
+            raise FunesScopeError() from None
     if baseline := os.environ.get(BASELINE_ENV):
         paths.add(Path(baseline))
     # A deleted file can have no current target. Keep both spellings.
@@ -243,7 +272,7 @@ def nested_git_paths(root, search, excluded):
 
 def project_scope(root, original, config, search, *, roots=None, history=False, pages_only=False):
     """Share exclusions between scoped file tools and instruction imports."""
-    from .paths import folded_path, private_workflow_roots
+    from .paths import folded_path, private_workflow_roots, worktree_names
     from .workflow_state import WORKFLOW_STATE
     git = {}
     protected = []
@@ -258,14 +287,7 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
         return location
 
     def family_names(locations):
-        for location in locations:
-            yield location
-            if checkouts:
-                # Managed checkouts are nested in the main one. The nearest
-                # registered root gives the Git name, even after deletion.
-                base = next((p for p in folded_path(location).parents if p in checkouts), None)
-                if base is not None and base != folded:
-                    yield project.joinpath(*location.parts[len(base.parts):])
+        return worktree_names(locations, project, checkouts)
 
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
@@ -284,9 +306,7 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
                 local = git_dir(root, environ=probe).resolve()
                 common = git_dir(root, common=True, environ=probe).resolve()
             if os.path.lexists(common / "worktrees"):
-                from .git_workflow import worktree_inventory
-                _, worktrees = worktree_inventory(root, environ=probe)
-                checkouts = {folded_path(path) for path in worktrees if path != common}
+                checkouts = _checkout_roots(root, probe)
             protected = [str(local)]
             if common != local:
                 protected.append(str(common))
