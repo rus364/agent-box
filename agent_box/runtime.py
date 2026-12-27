@@ -51,6 +51,7 @@ from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FILE_RACE_DELAYS, FreehandRefreshError, HerdrApplyError,
                      HerdrStateUnavailable, LaunchRaced, ProfileRefreshError, SharedFileConflict, retried)
 from .external_config import has_toml_spelling, toml_string
+from .external_launch import value_options as external_value_options
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import CREDENTIAL_SELECTIONS, CREDENTIAL_SNAPSHOTS, LaunchOptions, ineffective
 from .mounts import (
@@ -7222,11 +7223,8 @@ def interactive_terminal(agent: str, rest: list[str]) -> bool:
     return host_interactive_invocation(agent, rest)
 
 
-_CODEX_VALUE_OPTIONS = {
-    "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
-    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
-    "--add-dir", "--enable", "--disable", "--local-provider", "--remote",
-    "--remote-auth-token-env",
+_CODEX_VALUE_OPTIONS = external_value_options("codex") | {
+    "-p", "--profile", "--local-provider", "--remote", "--remote-auth-token-env",
 }
 
 
@@ -7267,9 +7265,11 @@ def _codex_permission_args(rest, connection):
                 value = arg[2:]
             elif not equals:
                 value = rest[index + 1] if index + 1 < len(rest) else ""
-            # Only the TOML key matters here. Codex accepts bare string values too.
+            # Only parse the root as TOML. Codex accepts plugin IDs like name@market
+            # in later segments and bare strings as values.
+            root = re.match(r"""\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^.=]*)""", value)[1]
             try:
-                fields = tomllib.loads(value.partition("=")[0].strip() + "=0")
+                fields = tomllib.loads(root + "=0")
             except ValueError:
                 return rest
             if _CODEX_PERMISSION_SETTINGS.intersection(fields):

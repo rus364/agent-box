@@ -123,6 +123,16 @@ class ConfigMenuTests(unittest.TestCase):
                                     for frame in small.frames for row in frame.splitlines()))
         self.assertIn("no sandbox or approval prompts", config_menu.OPTION_HELP["agents.default"]["freehand"])
 
+    def test_bypass_help_names_native_policy_exceptions_in_both_modes(self):
+        """A profile or settings file can keep its policy even with bypass enabled."""
+        for agent, options in (("codex", ("--profile",)), ("claude", ("--safe-mode", "--settings")),
+                               ("agy", ("--mode", "--sandbox", "--settings"))):
+            for field in ("bypass_permissions", "host_bypass_permissions"):
+                with self.subTest(agent=agent, field=field):
+                    help_text = config_menu.help_for(("agents", agent, field))
+                    for option in options:
+                        self.assertIn(option, help_text)
+
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""
         self.assertEqual(config_menu.label_for("use_tiers", ("workflow",)), "Use tiers")

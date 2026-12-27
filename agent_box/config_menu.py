@@ -53,8 +53,8 @@ HELP = {
     "agents.funes": "All five CLIs on the host and in outer boxes can search local transcripts across projects, including sensitive tool output. Index Claude Code, Codex and Antigravity CLI in ~/.funes or FUNES_HOME. Bound homes and homes inside agent profiles or agent-box state get a separate local index. Requires jq and about 680 MiB of downloads. Off stops new refreshes and keeps data. Stop and relaunch existing boxes to change access.",
     "agents.claude": "Claude session settings, including --host, and its status line. A project file cannot set it.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
-    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude box sessions. Off keeps native permissions. Explicit permission options and --safe-mode win. Independent of --host and managed roles.",
-    "agents.claude.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude --host sessions unless you select --safe-mode." + _HOST_BYPASS,
+    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude box sessions unless you use --safe-mode or --settings. Off keeps native permissions. Explicit permission options win. Independent of --host and managed roles.",
+    "agents.claude.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Claude --host sessions unless you use --safe-mode or --settings." + _HOST_BYPASS,
     "agents.claude.statusline": "Activate the agent-box renderer in Claude. Existing user-owned status lines stay in place. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
     "agents.codex": "Codex session settings, including --host and exec.",
@@ -63,8 +63,8 @@ HELP = {
     "agents.mcode.host_bypass_permissions": "Add --permission full only to ordinary --host mcode exec. The TUI keeps its own policy." + _HOST_BYPASS,
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
     "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
-    "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity box sessions. Off keeps native permissions. Explicit permission options win. Independent of --host and workflow permissions.",
-    "agents.agy.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity --host sessions. Separate from workflow permissions." + _HOST_BYPASS,
+    "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity box sessions unless you use --mode, --sandbox or a --settings file. Off keeps native permissions. Explicit permission options win. Independent of --host and workflow permissions.",
+    "agents.agy.host_bypass_permissions": "Add --dangerously-skip-permissions to ordinary Antigravity --host sessions unless you use --mode, --sandbox or a --settings file. Separate from workflow permissions." + _HOST_BYPASS,
     "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations. Grant its sandbox read/write access to the dedicated workflow state directory. Existing ask and deny rules take precedence.",
     "agents.agy.statusline": "Add the agent-box line alongside Antigravity's native status display in the host and workspace. A native command keeps its slot. Use Antigravity's /statusline toggle to show or hide the custom line and Usage to choose its blocks.",
     "agents.codex.remote_control": (
@@ -73,8 +73,8 @@ HELP = {
         "Remote Control on the native Codex daemon. To use the native daemon for Remote Control again, "
         "turn this off and run codex app-server daemon enable-remote-control."
     ),
-    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex box sessions. Off keeps native permissions. Explicit permission options win. Can prevent remote /resume. Independent of --host and managed roles.",
-    "agents.codex.host_bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex --host sessions. Can prevent remote /resume." + _HOST_BYPASS,
+    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex box sessions unless you select a profile (--profile or -p). Off keeps native permissions. Explicit permission options win. Can prevent remote /resume. Independent of --host and managed roles.",
+    "agents.codex.host_bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to ordinary Codex --host sessions unless you select a profile (--profile or -p). Can prevent remote /resume." + _HOST_BYPASS,
     "agents.codex.native_agent_wait": "Cache-aware waiting for native Codex subagents in tracked workflow sessions. Global only.",
     "agents.codex.native_agent_wait.enabled": "Set the root coordinator's default wait interval for native subagents. Off leaves Codex's native wait default unchanged.",
     "agents.codex.native_agent_wait.interval_seconds": "Seconds between coordinator turns while native subagents are still running, from 10 through 3600. Default 1680 keeps each turn inside the 30-minute prompt-cache guarantee.",

@@ -173,12 +173,16 @@ class PermissionModesTests(IsolatedRuntimeTest):
             "codex": [
                 ["-m", "test", "login"], ["mcp", "list"], ["exec", "--help"], ["-V"], ["help", "exec"],
                 ["app-server"], ["mcp-server"], ["app"], ["sandbox", "linux", "true"],
-                ["--config", "model='x'", "features", "list"],
+                ["--config", "model='x'", "features", "list"], ["--effort", "high", "login"],
                 ["--full-auto"], ["--yolo"], ["--remote=unix:///fixture"], ["-p", "restricted"],
                 ["--sandbox=read-only"], ["-s", "read-only"], ["exec", "-sread-only", "prompt"],
                 ["--ask-for-approval", "untrusted"], ["-aon-request"], ["-a=never"],
                 ["exec", "--config", '"approval_policy"="on-request"'], ["--config=sandbox_mode=read-only"],
                 ["-cdefault_permissions='restricted'"], ["-c", 'permissions.test.extends=":read-only"'],
+                ["-c", "'permissions'.team@work.extends=':read-only'", "exec", "task"],
+                ["exec", r'--config="sandbox\u005fmode"=read-only', "task"],
+                ["exec", "--output-schema", "-schema.json", "-sread-only", "task"],
+                ["exec", "--output-schema=schema.json", "--sandbox", "read-only", "task"],
             ],
             "claude": [
                 ["-V"], ["--safe-mode", "-p", "task"], ["--permission-mode=plan"], ["--permission-mode", "default"],
@@ -215,6 +219,11 @@ class PermissionModesTests(IsolatedRuntimeTest):
             path.write_text(contents)
         cases = (
             ("codex", ["-c", "model='exec'", "exec", "--", "--sandbox"], 3),
+            ("codex", ["-c", "plugins.computer-use@openai-bundled.enabled=false", "exec", "task"], 3),
+            ("codex", ["--config", '"plugins.test".enabled=false', "exec", "task"], 3),
+            ("codex", ["exec", "--output-schema", "-schema.json", "task"], 1),
+            ("codex", ["exec", "-o", "-answer.txt", "task"], 1),
+            ("codex", ["review", "--title", "-proposal"], 0),
             ("codex", ["e", "resume", "--last"], 1),
             ("codex", ["resume", "fixture"], 0),
             ("claude", ["-p", "--", "--safe-mode"], 0),
