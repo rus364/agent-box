@@ -206,11 +206,21 @@ def state_mounted(mountinfo=Path("/proc/self/mountinfo")):
         raise AgentBoxError(f"Cannot verify the Antigravity CLI state mount: {exc}") from exc
 
 
-def container_args(args, *, bypass_permissions=False):
-    if (bypass_permissions and invocation(args).conversation
-            and not any(name == "dangerously-skip-permissions" for name, _ in native_options(args))):
-        return ["--dangerously-skip-permissions", *args]
-    return args
+def permission_args(args):
+    if not invocation(args).conversation:
+        return args
+    for name, value in native_options(args):
+        if name in {"dangerously-skip-permissions", "sandbox", "mode", "remote-agent"}:
+            return args
+        if name == "settings":
+            # Leave explicit policy files to the CLI without opening them here.
+            try:
+                settings = json.loads(value)
+            except (TypeError, ValueError, RecursionError):
+                return args
+            if not isinstance(settings, dict) or {"permissions", "sandbox", "mode"} & settings.keys():
+                return args
+    return ["--dangerously-skip-permissions", *args]
 
 
 def workflow_git_candidate(args):

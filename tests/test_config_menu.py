@@ -65,10 +65,11 @@ class ConfigMenuTests(unittest.TestCase):
         data.pop('version')
         expected = {
             (): ['agents', 'usage', 'box', 'credentials', 'tracker', 'workflow', 'host'],
-            ('agents',): ['default', 'funes', 'claude', 'codex', 'agy', 'proxy', 'host_env', 'external_apis'],
-            ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'workflow_permissions', 'statusline'],
-            ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
-            ('agents', 'claude'): ['remote_control', 'bypass_permissions', 'statusline'],
+            ('agents',): ['default', 'funes', 'claude', 'codex', 'agy', 'mcode', 'proxy', 'host_env', 'external_apis'],
+            ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'host_bypass_permissions', 'workflow_permissions', 'statusline'],
+            ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions', 'host_bypass_permissions'],
+            ('agents', 'claude'): ['remote_control', 'bypass_permissions', 'host_bypass_permissions', 'statusline'],
+            ('agents', 'mcode'): ['bypass_permissions', 'host_bypass_permissions'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links', 'tool_skills'],
@@ -94,6 +95,33 @@ class ConfigMenuTests(unittest.TestCase):
                     ("workflow", "review"): {"final_reviewer"}, ("host",): {"herdr_desktop"},
                 }.get(path, set())
                 self.assertCountEqual(keys, section.keys() - hidden)
+
+    def test_bypass_controls_name_the_target_and_explain_the_native_limits(self):
+        """A host grant must be a separate decision, including for MiniMax's exec-only option."""
+        import curses
+        for agent in ("claude", "codex", "agy", "mcode"):
+            path = ("agents", agent)
+            keys = [*select("agents"), "\n", *select(agent, ("agents",)), "\n",
+                    *select("host_bypass_permissions", path), " ", "\x1b", "\x1b",
+                    curses.KEY_END, curses.KEY_UP, "\n"]
+            with self.subTest(agent=agent):
+                result, screen = self.edit(Config(), keys)
+                settings = getattr(result.config.agents, agent)
+                self.assertTrue(settings.host_bypass_permissions)
+                self.assertFalse(settings.bypass_permissions)
+                frame = next(frame for frame in screen.frames if "Bypass permissions (--host)" in frame)
+                self.assertIn("Bypass permissions (container)", frame)
+                self.assertIn("your host permissions", config_menu.help_for((*path, "host_bypass_permissions")))
+                if agent == "mcode":
+                    self.assertIn("exec only", frame)
+                    self.assertIn("--permission full", config_menu.help_for((*path, "bypass_permissions")))
+                small = Screen(keys, sizes=[(8, 40)])
+                self.edit(Config(), [], screen=small)
+                self.assertTrue(any("Bypass permissions (--host)" in row and "[x]" in row
+                                    for frame in small.frames for row in frame.splitlines()))
+                self.assertTrue(any("Bypass permissions (container)" in row and "[ ]" in row
+                                    for frame in small.frames for row in frame.splitlines()))
+        self.assertIn("no sandbox or approval prompts", config_menu.OPTION_HELP["agents.default"]["freehand"])
 
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""

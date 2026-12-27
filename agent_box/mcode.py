@@ -118,12 +118,15 @@ class Invocation(NamedTuple):
     json: bool
     data_dir: str | None
     daemon_action: str | None
+    permission_index: int | None
 
 
 def invocation(args):
     """Read launch metadata without taking ownership of the CLI's arguments."""
     command = subcommand = profile = data_dir = daemon_action = None
     info = json_output = False
+    exec_start = None
+    explicit_permission = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -137,6 +140,7 @@ def invocation(args):
             break
         option, equals, value = arg.partition("=")
         index += 1
+        explicit_permission |= option == "--permission"
         if not equals and option in VALUE_OPTIONS:
             if index == len(args):
                 break
@@ -155,14 +159,17 @@ def invocation(args):
         elif not arg.startswith("-"):
             if command is None:
                 command = arg
+                if command == "exec":
+                    exec_start = index
             elif subcommand is None:
                 subcommand = arg
                 if command == "app-server" and arg in {"proxy", "daemon"}:
                     data_dir = None  # Nested commands only honor their own --data-dir.
             elif command == "app-server" and subcommand == "daemon" and daemon_action is None:
                 daemon_action = arg
+    # --permission belongs to exec. A leading --profile may itself be named "exec".
     return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output,
-                      data_dir, daemon_action)
+                      data_dir, daemon_action, None if info or explicit_permission else exec_start)
 
 
 def check_lifetime(args):
