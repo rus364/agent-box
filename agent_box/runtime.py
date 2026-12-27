@@ -2131,7 +2131,7 @@ def agy_workflow_shell(environment, *, spec=None):
     return {"BASH_ENV": str(startup), agy.WORKFLOW_UMASK: f"{mask:04o}"}
 
 
-def agy_workflow_git(config, cwd, environment, *, spec=None):
+def agy_workflow_git(config, cwd, environment, *, spec=None, box_shell=None):
     from .repo_binding import BINDING_FILE, repository_root
 
     admitted = None
@@ -2180,6 +2180,10 @@ def agy_workflow_git(config, cwd, environment, *, spec=None):
             if not verified:
                 raise AgentBoxError("Antigravity cannot verify linked-worktree Git metadata in the launch environment. "
                                     "Use an ordinary linked worktree with the common .git writable and visible.")
+            if admitted is not None and box_shell is not None:
+                # Both exec flags and the tmux pane overlay take precedence over the box's own startup.
+                box_shell.update(item.split("=", 1) for item in admitted["Config"].get("Env") or ()
+                                 if item.startswith(("SHELL=", "BASH_ENV=", "ENV=")))
         return directory
     except (AgentBoxError, OSError, ValueError) as exc:
         warn(str(exc))
@@ -5249,8 +5253,12 @@ def _runtime_main(
                 notification_env.update(grant)
                 yield
 
-        def invocation_for(roots, *, agy_dir=None):
+        def box_invocation():
             nonlocal provider_gate
+            roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
+            box_shell = {}
+            agy_dir = (agy_workflow_git(config, workspace.cwd, box_git_environment(config), spec=spec, box_shell=box_shell)
+                       if agy_git else None)
             prepare_local_codex()
             command = launch_command
             pane_env = None
@@ -5297,7 +5305,7 @@ def _runtime_main(
             process_env.update(notification_env)
             invocation = [*invocation, *notification_env]
             if agy_dir is not None:
-                selected = forwarded_user_values(config, process_env) | config.box.env.set
+                selected = box_shell | forwarded_user_values(config, process_env) | config.box.env.set
                 shell = agy_workflow_shell(selected, spec=spec)
                 invocation.extend(f"{name}={value}" for name, value in shell.items())
             # The first client seeds the shared server. Only TERM belongs
@@ -5377,11 +5385,6 @@ def _runtime_main(
                 notify_service.mark_pane(command, session.name, credentials, notification_env)
             return command, invocation, process_env, pane_env
 
-        def box_invocation():
-            roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
-            agy_dir = agy_workflow_git(config, workspace.cwd, box_git_environment(config), spec=spec) if agy_git else None
-            return invocation_for(roots, agy_dir=agy_dir)
-
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
         if not inside_box() and not information:
@@ -5424,7 +5427,7 @@ def _runtime_main(
                 if herdr_terminal:
                     herdr.clear_status()
         else:
-            command, invocation, process_env, pane_env = invocation_for([])
+            command, invocation, process_env, pane_env = box_invocation()
             if pane_env is not None:
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)

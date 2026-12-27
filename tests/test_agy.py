@@ -665,6 +665,13 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             with self.assertRaisesRegex(AgentBoxError, "mounted skills.*different directory"):
                 runtime.mounted_agy_skills(container)
 
+    def stage_workflow_startup(self):
+        # The checkout name can contain characters Bash must never expand in BASH_ENV.
+        package = self.root / "agent_box"
+        package.mkdir()
+        shutil.copy(paths.PACKAGE_ROOT / agy.WORKFLOW_STARTUP, package)
+        self.enterContext(mock.patch.object(paths, "PACKAGE_ROOT", package))
+
     def linked_checkout(self):
         primary = self.root / "primary [1]"
         env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -703,6 +710,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_zero_umask_terminal_keeps_the_linked_index_safe_across_host_launches(self):
         """Git init and branch changes must preserve sharing policy and the next linked grant."""
+        self.stage_workflow_startup()
         common, linked, env = self.linked_checkout()
         index = common / "worktrees/linked/index"
         (common / "sharing.inc").write_text("[core]\nsharedRepository = 0644\n")
@@ -735,6 +743,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_workflow_bash_only_repairs_zero_and_keeps_stricter_launch_masks(self):
         """A private launch and an already configured command shell both keep their masks."""
+        self.stage_workflow_startup()
         for launch, current, expected in ((0, 0, 0o022), (0o077, 0, 0o077), (0o022, 0o027, 0o027)):
             with self.subTest(launch=launch, current=current):
                 previous = os.umask(launch)
@@ -747,6 +756,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_named_agy_keeps_workflow_startup_only_for_the_original_conversation(self):
         """The ordinary ext wrapper passes the hook through, while a nested role starts clean."""
+        self.stage_workflow_startup()
         settings = agy_config()
         shell = runtime.agy_workflow_shell({})
         _, terminal = external_launch.prepare(["agy"], "lab", "agy", settings, self.root, shell)
@@ -779,14 +789,68 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                     self.assertNotIn(agy.WORKFLOW_UMASK, terminal)
                     self.assertIn("umask 0022", warn.call_args.args[0])
 
-    def test_linked_box_uses_its_own_startup_and_can_relaunch_after_add(self):
-        """The box uses its mounted script and selected environment, independent of host startup."""
-        common, linked, env = self.linked_checkout()
+    def linked_container(self, common, linked):
         container = self.agy_container(self.root / "agents")
         container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL] = runtime.workspace_identity(
             Workspace(linked, linked))
         container["Mounts"] = [{"Type": "bind", "Destination": str(p), "Source": str(p), "RW": True}
                                for p in (linked, common)]
+        return container
+
+    @staticmethod
+    def exec_environment(flags, process):
+        values = {}
+        for item in flags:
+            name, sep, value = item.partition("=")
+            values[name] = value if sep else process[name]
+        return values
+
+    def test_linked_box_preserves_shell_settings_for_direct_exec_and_tmux(self):
+        """The packaged startup must not replace a stricter image policy in either launch path."""
+        common, linked, _ = self.linked_checkout()
+        container = self.linked_container(common, linked)
+        startup = self.root / "private.sh"
+        startup.write_text("umask 0077\n")
+        packaged = str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box" / agy.WORKFLOW_STARTUP)
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
+              mock.patch.object(runtime, "running_box_checkout", return_value=(linked, common / "worktrees/linked", common)),
+              mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=3),
+              mock.patch.object(runtime, "warn")):
+            for tmux in (False, True):
+                for base, explicit, use_package in (
+                    ({}, {}, True),
+                    ({"BASH_ENV": str(startup)}, {}, False),
+                    ({"BASH_ENV": ""}, {}, False),
+                    ({"ENV": "/profile"}, {}, False),
+                    ({"SHELL": "/bin/sh"}, {}, False),
+                    ({"SHELL": "/bin/sh"}, {"SHELL": "/bin/bash"}, True),
+                    ({"BASH_ENV": "/image"}, {"BASH_ENV": str(startup)}, False),
+                ):
+                    with (self.subTest(tmux=tmux, base=base, explicit=explicit),
+                          mock.patch.dict(self.config.box.env.set, explicit)):
+                        launch = self.plan_launch(["agy"], LaunchOptions(tmux=tmux))
+                        container["Config"]["Env"] = ["UNRELATED=private", *(f"{k}={v}" for k, v in base.items())]
+                        with mock.patch.object(runtime, "inspect_workspace_container", return_value=container) as inspect:
+                            command, flags, process, pane = launch.kwargs["prepare_invocation"]()
+                        inspect.assert_called_once_with(launch.args[0].name)
+                        self.assertEqual(command[-2:], ["--add-dir", str(common)])
+                        overlay = pane[2] if tmux else self.exec_environment(flags, process)
+                        self.assertNotIn("UNRELATED", overlay)
+                        self.assertEqual(agy.WORKFLOW_UMASK in overlay, use_package)
+                        shell = {key: overlay[key] for key in ("SHELL", "BASH_ENV", "ENV") if key in overlay}
+                        self.assertEqual(shell, explicit | ({"BASH_ENV": packaged} if use_package else {}))
+                        terminal = base | overlay
+                        if terminal.get("BASH_ENV") == str(startup):
+                            mask = subprocess.check_output(["bash", "-c", "umask"], env=terminal, umask=0)
+                            self.assertEqual(int(mask, 8), 0o077)
+
+    def test_linked_box_uses_its_own_startup_and_can_relaunch_after_add(self):
+        """The box uses its mounted script and selected environment, independent of host startup."""
+        common, linked, env = self.linked_checkout()
+        container = self.linked_container(common, linked)
         self.config.box.env.set["GIT_CONFIG_GLOBAL"] = str(self.root / "gitconfig")
         package = runtime.CONTAINER_LAUNCHER_ROOT / "agent_box"
         run = subprocess.run
@@ -812,10 +876,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
               mock.patch.dict(os.environ, BASH_ENV="/host/startup", SHELL="/bin/sh")):
             invocation, process, source = prepare()
-            terminal = env.copy()
-            for item in invocation:
-                name, sep, value = item.partition("=")
-                terminal[name] = value if sep else process[name]
+            terminal = env | self.exec_environment(invocation, process)
             self.assertEqual(terminal["BASH_ENV"], str(package / agy.WORKFLOW_STARTUP))
             terminal["BASH_ENV"] = str(source / agy.WORKFLOW_STARTUP)
             (linked / "sample").write_text("change")
@@ -917,6 +978,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
         """The per-session snapshot must not change which checkouts get a common Git directory."""
+        self.stage_workflow_startup()
         common, linked, env = self.linked_checkout()
         primary = common.parent
         args = ["--add-dir", "/somewhere", "--", "--settings"]
