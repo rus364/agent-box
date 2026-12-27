@@ -146,12 +146,11 @@ def standalone_homes(root):
 
 
 def standalone_paths(config):
-    """A scoped checkout can itself be a home, so exclude its index separately."""
-    # The default is omitted from the registry but can appear at a different bind destination.
-    homes = {paths.DEFAULT_FUNES_HOME}
+    """A bound home stays private even when setup selects a separate store."""
+    homes = set()
     for directory in {paths.funes_root(), paths.funes_root(config)}:
         homes.update(standalone_homes(directory))
-    return {path for home in homes for path in (home, home / "memory")}
+    return set(paths.funes_private_paths(os.environ, homes))
 
 
 def protect_uninstall(roots):

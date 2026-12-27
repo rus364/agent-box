@@ -124,10 +124,17 @@ Clear the checkbox and save to stop new refreshes and remove the unchanged
 managed skill. If a refresh is still writing, wait for it to finish and
 retry the change or uninstall from a host terminal outside agent-box.
 Previously indexed turns can outlive their source transcripts. Scoped role
-tools exclude previously selected stores on the host and in boxes even after
-you switch stores or turn memory off. A box receives only the exclusions
-that apply to its mounts. Ordinary processes can still access files through
-independent mounts.
+tools exclude the default home, the current absolute `FUNES_HOME` (even if
+bound) and previously selected stores after you switch stores or turn memory
+off. A box receives only the exclusions that apply to its mounts. Ordinary
+processes can still access files through independent mounts.
+
+If the only known home in a Git repository was in a worktree that moved
+or disappeared, use the main checkout as the workspace root. While Git
+still lists the old worktree path, agent-box can match the same files
+in other checkouts. A shell started above the repository can miss this
+match because agent-box doesn't scan the workspace for repositories.
+
 `agent-box uninstall --purge` removes private state, including the separate
 index. It preserves standalone Funes homes. If a standalone home is inside
 a directory marked for deletion, move it elsewhere before retrying purge.

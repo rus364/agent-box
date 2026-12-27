@@ -735,13 +735,19 @@ def freehand_private_files(home):
         yield home / name
 
 
+def funes_private_paths(environ, homes=()):
+    """A checkout can itself be a Funes home, so exclude its index separately."""
+    current = env_path("FUNES_HOME", DEFAULT_FUNES_HOME, environ)
+    for home in {DEFAULT_FUNES_HOME, FUNES_HOME, current, *homes}:
+        if home.is_absolute():
+            yield from (home, home / "memory")
+
+
 def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
     if not overrides_only:
         yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT, CONTAINER_FUNES, CONTAINER_FUNES_HOME)
-        for home in {DEFAULT_FUNES_HOME, FUNES_HOME, env_path("FUNES_HOME", DEFAULT_FUNES_HOME, environ)}:
-            if home.is_absolute():
-                yield from (home, home / "memory")
+        yield from funes_private_paths(environ)
         yield from freehand_private_files(FREEHAND_HOME)
     # An inactive native profile still needs review and delegation exclusions.
     if value := environ.get("FREEHAND_HOME"):
@@ -801,21 +807,25 @@ def worktree_names(locations, project, checkouts):
                 yield project.joinpath(*location.parts[len(base.parts):])
 
 
-def _private_worktree_names(locations):
+def _private_worktree_names(locations, binds):
     """A shell can enter any mounted checkout after launch, including one below a bind."""
     from .git_workflow import _linked_worktree_gitdirs
     from .workspace import linked_checkout_common
 
-    # A retained home or credential may be gone. Only its checkout and
-    # Git's registrations are needed to find the same name in other trees.
+    # A missing checkout has no .git pointer. Look for its registration
+    # at bind roots too, without following unrelated mounts' pointer files.
     commons = set()
+    for source, _ in binds.values():
+        if source:
+            commons.add(source / ".git")
+            # A linked checkout can mount the common directory of a bare repository.
+            if (source / "HEAD").is_file() and (source / "objects").is_dir():
+                commons.add(source)
     for root in {parent for path in locations for parent in path.parents}:
-        marker = root / ".git"
-        if (marker / "worktrees").is_dir():
-            commons.add(marker)
-        elif common := linked_checkout_common(root):
-            commons.add(common)
+        commons.add(linked_checkout_common(root) or root / ".git")
     for common in commons:
+        if not (common / "worktrees").is_dir():
+            continue
         checkouts = {path for path, _ in _linked_worktree_gitdirs(common)}
         if common.name == ".git":
             checkouts.add(common.parent)
@@ -831,7 +841,7 @@ def mounted_private_paths(locations, binds):
     locations = {Path(name) for path in locations for name in (os.path.abspath(path), os.path.realpath(path))}
     # Every role already knows the default Funes home and its Git-relative names.
     if locations - {DEFAULT_FUNES_HOME, DEFAULT_FUNES_HOME / "memory"}:
-        locations |= set(_private_worktree_names(locations))
+        locations |= set(_private_worktree_names(locations, binds))
     folded = {path: folded_path(path) for path in locations}
     for target, (source, _) in binds.items():
         # These destinations are already private in every box.

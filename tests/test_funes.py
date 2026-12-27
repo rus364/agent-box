@@ -74,6 +74,16 @@ else:
         path.write_text("тест")
         return path
 
+    def box_scope(self, project, snapshot):
+        from agent_box import role_tools
+
+        with (contextlib.chdir(project), mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True)):
+            session = config.effective_config(include_project=False)
+            protected, _, git, _ = role_tools.project_scope(project, {}, session, os.defpath,
+                                                             roots=(project,), history=True)
+        return protected, git
+
     def test_disabled_default_and_project_settings_cannot_expose_transcripts(self):
         self.assertFalse(config.Config().agents.funes)
         self.assertFalse(config.Config.from_dict({"agents": {"funes": "true"}}).agents.funes)
@@ -258,11 +268,7 @@ else:
             rendered = snapshot.read_text()
             for name in (str(unrelated), str(sibling), "standalone.json"):
                 self.assertNotIn(name, rendered)
-            with (contextlib.chdir(project), mock.patch.object(runtime, "inside_box", return_value=True),
-                  mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True)):
-                session = config.effective_config(include_project=False)
-                protected, _, git, _ = role_tools.project_scope(project, {}, session, os.defpath,
-                                                                 roots=(project,), history=True)
+            protected, git = self.box_scope(project, snapshot)
             for name in (*entries, "credential", "Login", "token"):
                 with self.subTest(checkout=project, name=name, source="live"), self.assertRaises(role_tools.ScopeRejection):
                     role_tools.file_tool(project, [], "inspect_path", {"path": name}, protected=protected)
@@ -282,6 +288,46 @@ else:
         check(linked, Workspace(linked.parent, linked))
         # A shell can enter the repository after the snapshot has been rendered.
         check(main, Workspace(main.parent, main.parent))
+
+    def test_box_scopes_protect_the_only_retained_home_after_its_checkout_moves(self):
+        """The missing sibling's registration still identifies private files in the mounted checkout."""
+        from agent_box import git_workflow as gw, role_tools
+        from workflow_fixtures import repository
+
+        main = repository(self.root, remote=False)
+        entry = "history/memory/chunks.lance/entry"
+        self.add(main / entry)
+        (main / "work.md").write_text("public work")
+        gw.git(main, "add", ".")
+        gw.git(main, "commit", "-m", "fixture")
+        head = gw.head_sha(main)
+        sibling, linked = self.root / "sibling", self.root / "area/linked"
+        for checkout in (sibling, linked):
+            gw.git(main, "worktree", "add", "--detach", checkout, head)
+        with mock.patch.object(paths, "FUNES_HOME", sibling / "history"):
+            self.prepare()
+        self.settings.agents.funes = False
+        funes.reconcile(False)
+        sibling.rename(self.root / "moved")
+
+        for project, sources in ((main, (main,)), (linked, (linked.parent, main / ".git"))):
+            with self.subTest(project=project):
+                # A shell may enter the linked checkout later from the wider workspace.
+                binds = {path: (path, False) for path in sources}
+                directory = self.root / "session"
+                with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("launch-time Git probe")):
+                    runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds)
+                snapshot = directory / "config.json"
+                self.assertNotIn(str(sibling), snapshot.read_text())
+                protected, git = self.box_scope(project, snapshot)
+                with self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(project, [], "inspect_path", {"path": entry}, protected=protected)
+                with self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.history(project, {"entry": entry}, git, review_head=head, protected=protected)
+                self.assertIn("public work", role_tools.file_tool(project, [], "inspect_path", {"path": "work.md"},
+                                                                 protected=protected))
+                self.assertIn("public work", role_tools.history(project, {"entry": "work.md"}, git,
+                                                               review_head=head, protected=protected))
 
     def test_box_snapshot_works_when_only_the_coordinators_path_has_git(self):
         """A linked checkout with a private sibling needs Git only when the role opens it."""
@@ -348,6 +394,29 @@ else:
                  target / "Index": (source / "history/memory", True)}
         self.assertEqual(set(paths.mounted_private_paths(locations, binds)),
                          {str(target / "History"), str(target / "Index")})
+
+    def test_an_unrelated_mount_with_a_stale_git_pointer_does_not_disable_scoped_tools(self):
+        project, other = self.root / "project", self.root / "other"
+        other.mkdir()
+        (other / ".git").write_text("gitdir: missing\n")
+        binds = {path: (path, False) for path in (project, other)}
+        self.assertEqual(set(paths.mounted_private_paths({project / "history"}, binds)), {str(project / "history")})
+
+    def test_a_mounted_bare_repository_identifies_a_missing_sibling_in_a_remapped_checkout(self):
+        """The shared Git directory of a linked checkout need not be named .git."""
+        from agent_box import git_workflow as gw
+        from workflow_fixtures import repository
+
+        main = repository(self.root, remote=False)
+        common = self.root / "shared.git"
+        gw.git(main, "clone", "--bare", main, common)
+        linked, sibling = self.root / "linked", self.root / "sibling"
+        for checkout in (linked, sibling):
+            gw.git(common, "worktree", "add", "--detach", checkout)
+        sibling.rename(self.root / "moved")
+        target = self.root / "mounted"
+        binds = {target: (linked, False), common: (common, False)}
+        self.assertEqual(set(paths.mounted_private_paths({sibling / "history"}, binds)), {str(target / "history")})
 
     def test_unreadable_retained_homes_defer_only_scoped_access_in_a_box(self):
         from agent_box import provider_runner, role_tools
@@ -650,6 +719,32 @@ else:
             self.assertEqual(marker.read_text(), "тест")
             self.assertFalse((self.home / "memory").exists())
             marker.unlink()
+
+    def test_box_scopes_protect_the_current_bound_home_when_setup_selects_separate_storage(self):
+        """The host's FUNES_HOME can be absent in a box that sees its files at a different path."""
+        from agent_box import role_tools
+
+        source, project = self.root / "repo", self.root / "mounted"
+        home = source / "history"
+        marker = self.add(home / "bound")
+        entry = self.add(home / "memory/chunks.lance/entry")
+        self.add(source / "work.md")
+        shutil.copytree(source, project)
+        directory = self.root / "session"
+        with mock.patch.object(paths, "FUNES_HOME", home):
+            self.prepare()
+            self.assertEqual(funes._home(self.reader), self.private / "local")
+            runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds={project: (source, True)})
+        snapshot = directory / "config.json"
+        self.assertNotIn(str(source), snapshot.read_text())
+        protected, _ = self.box_scope(project, snapshot)
+        for path in (marker, entry):
+            with self.assertRaises(role_tools.ScopeRejection):
+                role_tools.file_tool(project, [], "inspect_path", {"path": path.relative_to(source)}, protected=protected)
+            self.assertEqual(path.read_text(), "тест")
+        self.assertIn(str(project / "history/memory"), protected)
+        role_tools.file_tool(project, [], "inspect_path", {"path": "work.md"}, protected=protected)
+        self.assertFalse(self.calls())
 
     def test_existing_store_without_transcripts_primes_the_model_for_offline_boxes(self):
         self.add(self.home / "memory/chunks.lance/existing")

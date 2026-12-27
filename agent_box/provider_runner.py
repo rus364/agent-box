@@ -2268,9 +2268,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     diagnostics.update(speed)
             if not private_profile:
                 env = managed_environment(env)
-            if api_config.agents.funes:
-                # Shell-capable roles can inherit the coordinator's session snapshot.
-                env["AGENT_BOX_MANAGED_ROLE"] = role
+            # Nested commands can inherit the coordinator's ordinary launch settings.
+            env["AGENT_BOX_MANAGED_ROLE"] = role
             if not (freehand or (antigravity and scoped)):
                 env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:

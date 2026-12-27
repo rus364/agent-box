@@ -294,6 +294,31 @@ class PermissionModesTests(IsolatedRuntimeTest):
                 for launch in (self.host_command, self.container_command):
                     self.assertNotIn(FLAGS.get(agent, "--permission"), launch(agent, config, args))
 
+    def test_worker_shell_never_inherits_the_ordinary_host_bypass_with_or_without_memory(self):
+        """A command-capable worker can start another CLI using the coordinator's settings."""
+        config = Config()
+        config.agents.codex.host_bypass_permissions = True
+        route = dict(provider="codex", model="fixture", effort="default")
+        args = ["exec", "task"]
+        explicit = ["exec", "--sandbox", "read-only", "task"]
+
+        def launch(command, **kwargs):
+            self.assertEqual(command[command.index("--sandbox") + 1], "workspace-write")
+            self.assertEqual(kwargs["env"]["AGENT_BOX_MANAGED_ROLE"], "worker")
+            Path(command[command.index("-o") + 1]).write_text("Done")
+            return mock.Mock(returncode=0)
+
+        for enabled in (False, True):
+            config.agents.funes = enabled
+            with (self.subTest(funes=enabled), mock.patch.object(config_module, "effective_config", return_value=config),
+                  mock.patch.object(provider_runner.subprocess, "Popen", side_effect=launch) as child):
+                self.assertEqual(provider_runner.run(route, "worker", self.workspace.cwd, "brief"), "Done")
+                with mock.patch.dict(os.environ, child.call_args.kwargs["env"], clear=True):
+                    self.assertEqual(runtime.permission_args("codex", args, config, host=True), args)
+                    self.assertEqual(runtime.permission_args("codex", explicit, config, host=True), explicit)
+                self.assertEqual(runtime.permission_args("codex", args, config, host=True), ["exec", FLAGS["codex"], "task"])
+                self.assertEqual(runtime.permission_args("codex", explicit, config, host=True), explicit)
+
     def test_freehand_has_no_permission_switch_or_added_flags(self):
         """Freehand always uses the permissions of its execution environment."""
         config = enabled_config()
