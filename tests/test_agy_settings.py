@@ -59,6 +59,41 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(profile), original)
         self.assertFalse(marker.exists())
 
+    def test_session_reads_never_replace_an_explicit_decision_or_a_malformed_profile(self):
+        """A native ask or deny for the exact path must not acquire a competing allow rule."""
+        config = Config()
+        config.agents.agy.workflow_permissions = True
+        snapshot = self.write(self.root.parent / "sessions" / ("1" * 32) / "config.json", {})
+        rule = f"read_file({snapshot})"
+        for policy in ({"allow": [rule]}, {"ask": [rule]}, {"deny": [rule]}, {"allow": "invalid"}):
+            with self.subTest(policy=policy):
+                profile = self.write(paths.agy_settings_path(), {"permissions": policy})
+                before = profile.read_bytes()
+                report = []
+                self.assertIsNone(settings.session_settings(config, [], snapshot, report=report))
+                self.assertEqual(bool(report), policy.get("allow") == "invalid")
+                self.assertEqual(profile.read_bytes(), before)
+                self.assertEqual(list(snapshot.parent.iterdir()), [snapshot])
+
+    def test_malformed_workspace_permissions_direct_diagnostics_to_the_box(self):
+        """The launching terminal would check an independent, healthy host profile."""
+        config = Config()
+        config.agents.agy.workflow_permissions = True
+        snapshot = self.write(self.root.parent / "sessions/config.json", {})
+        self.write(paths.agy_settings_path(), {"permissions": {}})
+        workspace = self.root.with_name("workspace")
+        profile = self.write(paths.agy_settings_path(workspace), {"permissions": {"deny": "invalid"}})
+        original = profile.read_bytes()
+        spec = mock.Mock(admitted_id="", binds={self.root: (workspace, False)})
+        for inside in (False, True):
+            with (self.subTest(inside=inside), mock.patch("agent_box.runtime.inside_box", return_value=inside),
+                  mock.patch.object(paths, "CONTAINER_AGY_ROOT", workspace if inside else self.root)):
+                report = []
+                self.assertIsNone(settings.session_settings(config, [], snapshot, spec=None if inside else spec,
+                                                            report=report))
+                self.assertIn("Inside the workspace box, run agent-box config check agy", report[0])
+                self.assertEqual(profile.read_bytes(), original)
+
     def test_box_rules_use_fixed_destination_despite_unrelated_host_path(self):
         """Rules use the box mount path even when its host counterpart redirects."""
         self.workflow.mkdir(mode=0o700)

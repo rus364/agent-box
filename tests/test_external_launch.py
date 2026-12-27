@@ -9,7 +9,7 @@ import tomllib
 import unittest
 from unittest.mock import ANY, patch, Mock
 
-from agent_box import agy, agy_bridge, cli as cli_module, external_launch as ext, runtime, provider_runner
+from agent_box import agy, agy_bridge, cli as cli_module, external_launch as ext, paths, runtime, provider_runner
 from agent_box.config import AGENT_PROXY_ACTIVE, AgentProxyConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -82,6 +82,53 @@ class ExternalProcessTests(unittest.TestCase):
                                  {key: value for key, value in original.items() if key != 'ANTHROPIC_API_KEY'})
                 self.assertNotIn('private-agy-key', str(other) + str(second_env))
                 self.assertEqual(ext.builtin_environment(second_env), original)
+
+    def test_agy_snapshot_shares_one_private_settings_file_with_named_billing(self):
+        """Native permission rules must survive API selection without copying other profile fields or keys."""
+        config = agy_config()
+        config.agents.agy.workflow_permissions = True
+        with tempfile.TemporaryDirectory() as temp, patch.object(paths, 'CONTAINER_AGY_ROOT', Path(temp) / 'profile'):
+            native = {'allow': ['command(git status)'], 'ask': ['command(git add)'], 'deny': ['read_file(/secret)']}
+            profile = paths.agy_settings_path()
+            profile.parent.mkdir(parents=True)
+            profile.write_text(json.dumps({'permissions': native, 'modelProvider': 'other', 'token': 'personal'}))
+            before = profile.read_bytes()
+            snapshot = Path(temp) / 'policy/sessions' / ('1' * 32) / 'config.json'
+            snapshot.parent.mkdir(parents=True)
+            snapshot.write_text('{"token":"private-agy-key"}')
+            for model, role in ((None, ''), ('actor', ''), (None, 'worker')):
+                with self.subTest(model=model, role=role):
+                    source = {'AGENT_BOX_RUNTIME_CONFIG': str(snapshot), 'AGENT_BOX_MANAGED_ROLE': role}
+                    command, env = ext.prepare(['agy', '--print', 'prompt'], 'lab', 'agy', config, temp, source, model=model)
+                    self.assertEqual(command.count('--settings'), 1)
+                    overlay = Path(command[command.index('--settings') + 1])
+                    expected = agy.external_settings('actor')
+                    if not model and not role:
+                        expected['permissions'] = {**native, 'allow': [*native['allow'], f'read_file({snapshot})']}
+                    self.assertEqual(json.loads(overlay.read_text()), expected)
+                    self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(env[agy.API_KEY_ENV], 'private-agy-key')
+                    self.assertNotIn('private-agy-key', str(command) + overlay.read_text())
+                    self.assertEqual(profile.read_bytes(), before)
+
+    def test_managed_agy_does_not_import_session_reads_into_the_private_profile(self):
+        """Managed scouts use their assigned tools even when their coordinator enabled both integrations."""
+        from agent_box import agy_launch
+
+        config = agy_config()
+        config.agents.agy.workflow_permissions = config.agents.funes = True
+        route = dict(provider='agy', model='actor', api_provider='lab', effort='default')
+        with tempfile.TemporaryDirectory() as temp:
+            private = Path(temp)
+            snapshot = private / 'config.json'
+            snapshot.write_text('{}')
+            with (patch.object(agy_launch, 'role_environment', return_value=('agy', {}, private)),
+                  patch('agent_box.role_tools.server', return_value=({'type': 'stdio'}, None))):
+                command, *_ = agy_launch.managed(route, 'scout', config, private,
+                                                {'AGENT_BOX_RUNTIME_CONFIG': str(snapshot)}, private, (), redactions=set())
+            profile = paths.agy_settings_path(private / paths.CONTAINER_AGY_ROOT.name)
+            self.assertEqual(json.loads(profile.read_text())['permissions']['allow'], ['mcp(scope/*)'])
+            self.assertNotIn('--settings', command)
 
     def test_agy_named_launch_refuses_settings_switches_services_and_duplicate_flags(self):
         """A named launch cannot change its billing source, reuse a session or inject a model path."""

@@ -58,6 +58,31 @@ If you trust the index and intend private use, run
 deliberately shared repository, check your sharing policy before changing
 permissions. The automatic grant requires that only you can write the index.
 
+## Native sandbox reads
+
+For ordinary `agent-box` conversations, either
+[workflow permissions](../configuration.md#antigravity-cli) or
+[Funes search](funes.md#setup-and-search) lets Antigravity read the current
+launch's `AGENT_BOX_RUNTIME_CONFIG` file. Tracker, workflow and Funes commands
+load it before they run. **This snapshot can contain credentials for enabled
+tracker and API connections.** The rule covers only this file. Funes adds
+its own local reads and does not enable workflow or Git permissions.
+
+Host and box launches pass the current native permission rules and the extra
+`read_file` entries in a private session settings file. Named API launches
+use their existing settings file. The saved profile stays unchanged. Native
+ask and deny rules still apply, and Antigravity can ask before running a
+terminal command. Managed roles use their own policy.
+
+On a built-in launch, agent-box warns and skips the extra reads if you
+supply `--settings`, change the profile directory or use `--remote-agent`.
+Omit those options to use automatic rules. `ext NAME agy` owns its settings
+and rejects a second `--settings`.
+
+Use absolute paths without symlinks and with only ASCII letters, digits,
+spaces and `._-/` for the state directory and local memory. Agent-box skips
+paths with a `.git` component or characters that could act as permission patterns.
+
 ## Capability matrix
 
 Use the command fragments below after `agent-box`. Launch and resume commands also
@@ -69,7 +94,7 @@ Resume in the original mode, directory and account.
 | Start | `claude` | `codex` | `mcode` | `agy` | `freehand`, needs `box.tools.freehand` in a box |
 | Login and state | Host `~/.claude` | Host `~/.codex` | Host `auth/` shared, other state per workspace | Host token copied, state per workspace | Host `~/.freehand` when granted |
 | Resume after a crash | `claude --resume ID` | `codex resume ID` | `mcode --session ID` | `agy --conversation ID` | `freehand -c` or `freehand --resume ID` |
-| Box permission bypass | Setting | Setting | `/permission full` or profile | Setting; workflow allow rules | Commands run with your permissions; the box isolates |
+| [Permission bypass](../configuration.md#defaults) | Separate host and container opt-ins | Separate host and container opt-ins | Host and container opt-ins for `exec` only. Use `/permission full` manually in the TUI | Separate host and container opt-ins, independent of workflow rules | No switch |
 | Named API | `ext NAME claude` | `ext NAME codex` | `ext NAME mcode` | `ext NAME agy` (Gateway or Gemini) | `ext NAME freehand` |
 | [Shared Funes memory](funes.md) | Search and index | Search and index | Search only | Search and index | Search only |
 | Workflow roles | Native or managed | Native or managed | Native scout, otherwise managed | Managed only | Managed only |

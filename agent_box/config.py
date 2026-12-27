@@ -2032,6 +2032,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                 base._private_paths = tuple(exclusions)
                 base._session_container = bool(rendered.get("container", False))
                 base._funes_nested = rendered.get("funes_nested") is True
+                base._funes_stale = rendered.get("funes_stale") is True
                 if "funes_profile" in rendered:
                     if base._session_container or not re.fullmatch(r"[0-9a-f]{64}", rendered["funes_profile"]):
                         raise ValueError

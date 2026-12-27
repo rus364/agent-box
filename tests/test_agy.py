@@ -17,6 +17,7 @@ from agent_box import (
     agy, agy_settings, cli, config, external_launch, herdr, launch_options, mcode, migrations, paths,
     personal_config, project_config, runtime, upgrades,
 )
+from agent_box import remote_control
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -680,6 +681,26 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.enterContext(mock.patch.object(runtime, "prepare_repository_guidance"))
         return primary / ".git", linked, env
 
+    def assert_host_session(self, call, expected):
+        command = call.args[0]
+        self.assertEqual(command[:2], [expected[0], "--settings"])
+        self.assertEqual(command[3:], expected[1:])
+        snapshot = call.kwargs["env"]["AGENT_BOX_RUNTIME_CONFIG"]
+        self.assertEqual(json.loads(Path(command[2]).read_text()),
+                         {"permissions": {"allow": [f"read_file({snapshot})"]}})
+
+    def assert_box_session(self, spec, command, flags, args, native):
+        self.assertEqual(command[:2], [agy.BINARY, "--settings"])
+        self.assertEqual(command[3:], args)
+        target = Path(next(flag.split("=", 1)[1] for flag in flags if flag.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+        mount = runtime.CONTAINER_TRACKER_RUNTIME_DIR
+        source, readonly = spec.binds[mount]
+        self.assertTrue(readonly)
+        overlay = source / Path(command[2]).relative_to(mount)
+        self.assertEqual(json.loads(overlay.read_text()), {"permissions": {
+            **native, "allow": [*native.get("allow", []), f"read_file({target})"]}})
+        self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
+
     def test_zero_umask_terminal_keeps_the_linked_index_safe_across_host_launches(self):
         """Git init and branch changes must preserve sharing policy and the next linked grant."""
         common, linked, env = self.linked_checkout()
@@ -696,7 +717,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             for change, command in (("first", "git init -q && git switch -qc custom && git config core.sharedRepository"),
                                     ("second", "git switch -q linked")):
                 self.assertEqual(runtime.host_main("agy", ["--print", "fixture"], LaunchOptions(tmux=False)), 0)
-                self.assertEqual(call.call_args.args[0][1:3], ["--add-dir", str(common)])
+                self.assert_host_session(call.call_args, ["/fixture/agy", "--add-dir", str(common), "--print", "fixture"])
                 terminal = call.call_args.kwargs["env"]
                 self.assertEqual(terminal["SHELL"], "/bin/bash")
                 self.assertEqual({k: v for k, v in terminal.items() if k.startswith("GIT_")},
@@ -751,7 +772,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                       mock.patch.object(paths, "PACKAGE_ROOT", paths.PACKAGE_ROOT if startup else unsafe),
                       mock.patch.object(runtime, "warn") as warn):
                     self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
-                    self.assertEqual(call.call_args.args[0][1:3], ["--add-dir", str(common)])
+                    self.assert_host_session(call.call_args, ["/fixture/agy", "--add-dir", str(common)])
                     terminal = call.call_args.kwargs["env"]
                     self.assertLessEqual(startup.items(), terminal.items())
                     self.assertEqual(terminal.get("BASH_ENV"), startup.get("BASH_ENV"))
@@ -767,11 +788,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         container["Mounts"] = [{"Type": "bind", "Destination": str(p), "Source": str(p), "RW": True}
                                for p in (linked, common)]
         self.config.box.env.set["GIT_CONFIG_GLOBAL"] = str(self.root / "gitconfig")
-        with mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)):
-            launch = self.plan_launch(["agy", "--print", "fixture"])
-        spec, prepare = launch.args[0], launch.kwargs["prepare_invocation"]
         package = runtime.CONTAINER_LAUNCHER_ROOT / "agent_box"
-        source = spec.binds[package][0]
         run = subprocess.run
 
         def in_box(command, **kwargs):
@@ -780,11 +797,21 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             kwargs["cwd"] = linked
             return run(command[command.index(container["Id"]) + 1:], **kwargs)
 
-        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              mock.patch.dict(os.environ, BASH_ENV="/host/startup", SHELL="/bin/sh"),
-              mock.patch.object(runtime.subprocess, "run", side_effect=in_box)):
-            command, invocation, process, _ = prepare()
-            self.assertEqual(command[1:3], ["--add-dir", str(common)])
+        def prepare(*, old_launcher=False):
+            # Each launch owns a fresh snapshot and creates its settings file exactly once.
+            launch = self.plan_launch(["agy", "--print", "fixture"])
+            spec = launch.args[0]
+            if old_launcher:
+                spec.binds[package] = (self.root / "old-launcher", True)
+            with mock.patch.object(runtime.subprocess, "run", side_effect=in_box):
+                command, invocation, process, _ = launch.kwargs["prepare_invocation"]()
+            self.assert_box_session(spec, command, invocation, ["--add-dir", str(common), "--print", "fixture"], {})
+            return invocation, process, spec.binds[package][0]
+
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.dict(os.environ, BASH_ENV="/host/startup", SHELL="/bin/sh")):
+            invocation, process, source = prepare()
             terminal = env.copy()
             for item in invocation:
                 name, sep, value = item.partition("=")
@@ -794,17 +821,15 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             (linked / "sample").write_text("change")
             run(["bash", "-c", "git add sample"], cwd=linked, env=terminal, check=True, umask=0)
             self.assertEqual((common / "worktrees/linked/index").stat().st_mode & 0o022, 0)
-            self.assertEqual(prepare()[0][1:3], ["--add-dir", str(common)])
-            with (mock.patch.dict(spec.binds, {package: (self.root / "old-launcher", True)}),
-                  mock.patch.object(runtime, "warn") as warn):
-                command, invocation, *_ = prepare()
-                self.assertEqual(command[1:3], ["--add-dir", str(common)])
+            invocation, *_ = prepare()
+            self.assertIn(f"BASH_ENV={package / agy.WORKFLOW_STARTUP}", invocation)
+            with mock.patch.object(runtime, "warn") as warn:
+                invocation, *_ = prepare(old_launcher=True)
                 self.assertFalse(any(item.startswith("BASH_ENV") for item in invocation))
                 self.assertIn("agent-box stop", warn.call_args.args[0])
             self.config.box.env.forward.append("BASH_ENV")
             with mock.patch.object(runtime, "warn"):
-                command, invocation, *_ = prepare()
-            self.assertEqual(command[1:3], ["--add-dir", str(common)])
+                invocation, *_ = prepare()
             self.assertEqual([item for item in invocation if item.startswith("BASH_ENV")], ["BASH_ENV"])
 
     def test_explicit_sharing_and_unsafe_index_are_left_to_the_owner(self):
@@ -825,8 +850,73 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertIn("chmod go-w", message)
         self.assertEqual(index.stat().st_mode & 0o777, 0o666)
 
+    def test_workflow_snapshot_uses_the_final_workspace_profile_and_visible_mount(self):
+        """A fresh profile can gain Git rules during admission, or lose them before the next launch."""
+        self.config.workflow.enabled = True
+        self.config.agents.agy.workflow_permissions = True
+        common = self.root / "main/.git"
+        profile = paths.agy_settings_path(self.state)
+        native = {"allow": ["command(git status)", "command(private argument)"],
+                  "ask": ["command(git add)"], "deny": ["read_file(/private)"]}
+        args = ["-p", "status"]
+        with (mock.patch.object(runtime, "prepare_repository_guidance"),
+              mock.patch.object(runtime, "agy_workflow_git", return_value=common) as check):
+            launch = self.plan_launch(["agy", *args])
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text(json.dumps({"permissions": native, "theme": "personal"}))
+            original = profile.read_bytes()
+            command, flags, _, _ = launch.kwargs["prepare_invocation"]()
+        check.assert_called_once()
+        self.assert_box_session(launch.args[0], command, flags, ["--add-dir", str(common), *args], native)
+        self.assertNotIn("private argument", str(command))
+        self.assertEqual(profile.read_bytes(), original)
+
+    def test_session_reads_leave_explicit_settings_and_non_conversations_alone(self):
+        """A native policy override owns the entire session, even with both read integrations enabled."""
+        self.config.agents.agy.workflow_permissions = self.config.agents.funes = True
+        with (mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime.funes, "launch", return_value=[]),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call,
+              mock.patch.object(runtime, "warn") as warn):
+            for args in (["--settings", "user.json"], ["-settings={\"permissions\":{}}"], ["--gemini_dir", "other"],
+                         ["--help"], ["models"], ["login"], ["acp", "--login"], ["conversations", "list"]):
+                with self.subTest(args=args):
+                    warn.reset_mock()
+                    runtime.host_main("agy", args, LaunchOptions(tmux=False))
+                    self.assertEqual(call.call_args.args[0], ["/fixture/agy", *args])
+                    self.assertEqual("Omit it" in str(warn.call_args_list), agy.invocation(args).conversation)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_MANAGED_ROLE": "worker"}):
+                runtime.host_main("agy", ["--print", "task"], LaunchOptions(tmux=False))
+                self.assertEqual(call.call_args.args[0], ["/fixture/agy", "--print", "task"])
+                self.assertEqual(self.plan_launch(["agy"]).args[2], [agy.BINARY])
+
+    def test_generated_settings_reach_remote_control_after_native_eligibility_checks(self):
+        """A generated policy must not turn off Remote Control or install a browser registration."""
+        self.config.agents.agy.workflow_permissions = self.config.agents.agy.remote_control = True
+        with (mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call,
+              mock.patch.object(agy, "api_key_billing", return_value=False),
+              mock.patch.object(runtime.host_k3s, "register_provider"),
+              mock.patch.object(os, "execvp", side_effect=SystemExit(0)) as execute):
+            runtime.host_main("agy", [], LaunchOptions(tmux=False))
+            session = runtime.helper_arguments(call.call_args.args[0], container=False)
+            self.assertEqual(session[:2], ["_session", "agy"])
+            prefix, provider = runtime.agy_bridge.split_command(remote_control.agy_command(session[2:]))
+            with self.assertRaises(SystemExit):
+                runtime.agy_bridge.start(prefix[-1], provider)
+            command = execute.call_args.args[1]
+            self.assertEqual(command[:2], ["/fixture/agy", "--settings"])
+            self.assertEqual(command[3:], ["--remote-control"])
+            snapshot = call.call_args.kwargs["env"]["AGENT_BOX_RUNTIME_CONFIG"]
+            self.assertEqual(json.loads(Path(command[2]).read_text()),
+                             {"permissions": {"allow": [f"read_file({snapshot})"]}})
+            self.assertFalse(paths.agy_config_dir().exists())
+
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
-        """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
+        """The per-session snapshot must not change which checkouts get a common Git directory."""
         common, linked, env = self.linked_checkout()
         primary = common.parent
         args = ["--add-dir", "/somewhere", "--", "--settings"]
@@ -843,15 +933,20 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                       mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
                     self.config.agents.agy.workflow_permissions = opt_in
                     self.assertEqual(runtime.host_main("agy", native, LaunchOptions(tmux=False)), 0)
-                    self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", *expected])
+                    if opt_in and native == args:
+                        self.assert_host_session(call.call_args, ["/usr/sbin/agy", *expected])
+                    else:
+                        self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", *expected])
                     self.assertEqual("BASH_ENV" in call.call_args.kwargs["env"], expected != native)
             self.config.agents.agy.remote_control = True
             with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
                   mock.patch.object(runtime, "remote_control_invocation", return_value=True),
                   mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
                 self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
-                self.assertEqual(runtime.helper_arguments(call.call_args.args[0], container=False),
-                                 ["_session", "agy", "/usr/sbin/agy", "--add-dir", str(common)])
+                session = runtime.helper_arguments(call.call_args.args[0], container=False)
+                self.assertEqual(session[:2], ["_session", "agy"])
+                _, native = runtime.agy_bridge.split_command(session[2:])
+                self.assertEqual(native, ["/usr/sbin/agy", "--add-dir", str(common)])
                 self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"],
                                  str(runtime.WORKFLOW_STATE))
             metadata = common / "worktrees/linked"

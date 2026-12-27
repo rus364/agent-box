@@ -469,6 +469,15 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     env[BASELINE_ENV] = str(baseline)
     env.update(custom_env)
     if cli == 'agy':
+        snapshot = original.get('AGENT_BOX_RUNTIME_CONFIG')
+        if snapshot and not managed and not original.get('AGENT_BOX_MANAGED_ROLE'):
+            from .agy_settings import session_permissions
+            from .runtime import warn
+            report = []
+            if permissions := session_permissions(config, agy_args, Path(snapshot), report=report):
+                agy_settings['permissions'] = permissions
+            for problem in report:
+                warn(problem)
         path = directory / 'agy-settings.json'
         atomic_write_json(path, agy_settings, 0o600)
         flags = ['--settings', str(path), '--model', agy_model]
