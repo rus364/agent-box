@@ -41,6 +41,16 @@ model IDs, effort and fallback:
 [managed Antigravity roles](workflow.md#managed-antigravity-roles). Claude and Codex
 candidates in the same list can still run as native subagents.
 
+### Recover a linked worktree
+
+If the launch warning names a group- or world-writable index, stop writers
+and run `git rev-parse --git-path index` in that worktree on the host. Check
+that the file is yours and review the staged changes with `git diff --cached`.
+If you trust the index and intend private use, run
+`chmod go-w -- "$(git rev-parse --git-path index)"` and relaunch. For a
+deliberately shared repository, check your sharing policy before changing
+permissions. The automatic grant requires that only you can write the index.
+
 ## Capability matrix
 
 Use the command fragments below after `agent-box`. Launch and resume commands also

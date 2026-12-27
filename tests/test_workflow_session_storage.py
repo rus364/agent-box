@@ -168,7 +168,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertIsNone(runtime.workflow_mount_source(binds, task, git_paths))
 
             common = git_paths[-1]
-            self.assertEqual(runtime.agy_workflow_git(config, task, os.environ), common)
+            self.assertEqual(runtime.agy_workflow_git(config, task, os.environ)[0], common)
             container = {
                 "Id": "a" * 64, "State": {"Status": "running"},
                 "Mounts": [{"Destination": str(main), "Source": str(main), "Type": "bind", "RW": True}],
@@ -178,8 +178,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 patch.object(runtime, "_container_belongs_to_workspace", return_value=True),
                 patch.object(runtime, "verify_mounted_object"),
                 patch.object(runtime, "running_box_checkout", return_value=git_paths),
+                patch.object(runtime, "_agy_git_defaults", return_value={}),
             ):
-                self.assertEqual(runtime.agy_workflow_git(config, task, os.environ, spec=spec), common)
+                self.assertEqual(runtime.agy_workflow_git(config, task, os.environ, spec=spec), (common, {}))
 
     def test_new_box_uses_the_effective_workflow_bind_for_handoffs(self):
         """Explicit mounts take precedence over the configured source, including read-only binds."""

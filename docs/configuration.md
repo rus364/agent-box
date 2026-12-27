@@ -135,6 +135,15 @@ terminal):
   fails, launch can continue without the grant. Remove covering read-only
   mounts and recreate the box.
   A session with `--settings` keeps its own policy.
+
+  Antigravity can start terminal commands with `umask 0000`. On the host and
+  in boxes, agent-box sets `core.sharedRepository=0600` for the verified
+  worktree during that session so `git add` leaves a private index. An
+  existing sharing policy takes precedence. To reinitialize that worktree,
+  run `git init` from a separate shell because Git can save the session
+  value during reinitialization. If the index already allows group or other
+  writes, [check it before restoring access](integrations/antigravity.md#recover-a-linked-worktree).
+
   Choose a dedicated directory you own, outside personal configuration, without
   links or shared writes. Use only ASCII letters, digits, spaces and `._-/`.
   Set `AGENT_BOX_WORKFLOW_STATE` in the host shell before

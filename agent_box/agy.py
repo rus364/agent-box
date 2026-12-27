@@ -221,17 +221,23 @@ def workflow_git_candidate(args):
 
 
 def linked_git_directory(marker, environment, *, visible=lambda path: True):
-    """Prove an ordinary linked worktree's two-way connection before granting its common .git."""
+    """Verify both ends of the link and return the common and worktree Git directories."""
     if marker.is_dir() and not marker.is_symlink():
         return None
 
     def checked(path, mode, *, write=True):
         info = path.lstat()
         if (path.resolve(strict=True) != path or not mode(info.st_mode)
-                or info.st_uid != os.getuid() or info.st_mode & 0o022
-                or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
-                or not visible(path)
-                or not os.access(path, os.R_OK | (os.W_OK if write else 0))):
+                or info.st_uid != os.getuid() or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+            raise ValueError
+        if info.st_mode & 0o022:
+            raise AgentBoxError(
+                f"Antigravity cannot share linked-worktree Git metadata. {str(path)!r} "
+                f"allows group or other writes (mode {stat.S_IMODE(info.st_mode):04o}). "
+                "Inspect it on the host. If you trust it and intend private use, run chmod go-w -- PATH "
+                "on that entry and relaunch."
+            )
+        if not visible(path) or not os.access(path, os.R_OK | (os.W_OK if write else 0)):
             raise ValueError
         return info
 
@@ -286,11 +292,33 @@ def linked_git_directory(marker, environment, *, visible=lambda path: True):
                     "commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates",
                 ))):
             raise ValueError
-        return common
+        return common, gitdir
+    except AgentBoxError:
+        raise
     except (OSError, RuntimeError, ValueError):
         raise AgentBoxError("Antigravity could not verify writable linked-worktree Git metadata. "
                             "Use a host launch with an ordinary linked worktree or explicitly share "
                             "its common .git directory with write access.") from None
+
+
+def workflow_git_defaults(gitdir, *, container=False):
+    # agy can start terminals with umask 0000. An unconditional override would
+    # also be saved by git init and git clone in unrelated repositories.
+    package = paths.CONTAINER_LAUNCHER_ROOT / "agent_box" if container else paths.PACKAGE_ROOT
+    # Git treats the gitdir condition as a glob, even for an absolute path.
+    pattern = re.sub(r"([\\*?\[])", r"\\\1", str(gitdir))
+    return {"AGENT_BOX_AGY_GIT_DIR": str(gitdir), "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"includeIf.gitdir:{pattern}.path",
+            "GIT_CONFIG_VALUE_0": str(package / "agy-git.conf")}
+
+
+def clear_workflow_git_defaults(environment):
+    """Remove only our unchanged include before a child launch or managed role."""
+    if gitdir := environment.get("AGENT_BOX_AGY_GIT_DIR"):
+        defaults = workflow_git_defaults(gitdir)
+        if defaults.items() <= environment.items():
+            for name in defaults:
+                del environment[name]
 
 
 def workflow_git_args(args, directory):
