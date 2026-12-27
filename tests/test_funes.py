@@ -142,6 +142,94 @@ else:
                 self.assertNotIn(str(path), snapshot)
             self.assertNotIn("standalone.json", [item.name for item in self.reader.iterdir()])
 
+    def test_box_scopes_follow_visible_retained_homes_after_opt_out_on_creation_and_join(self):
+        """A joined box can expose a different subset of the retained homes at different paths."""
+        from agent_box import role_tools
+        project = self.launch_workspace()
+        local = project / "history"
+        external = self.root / "external"
+        hidden = project / "overlaid"
+        unrelated = self.root / "elsewhere"
+        turns = "memory/chunks.lance/turns"
+        self.add(self.home / turns)
+        for home in (local, external, hidden, unrelated):
+            with mock.patch.object(paths, "FUNES_HOME", home):
+                self.prepare()
+            self.add(home / turns)
+        self.settings.agents.funes = False
+        funes.reconcile(False)
+        public = self.add(project / "history-notes")
+        alias = project / "mounted"
+        default = project / "other-index"
+        self.add(alias / turns)
+        self.add(default / turns)
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "current", return_value=({}, [])))
+        self.enterContext(mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture"))
+
+        def launch(existing=None):
+            with (mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
+                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as start,
+                  self.assertRaises(SystemExit) as result):
+                runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
+            self.assertEqual(result.exception.code, 0)
+            spec, _, _, flags, _ = start.call_args.args
+            target = Path(next(s.split("=", 1)[1] for s in flags if s.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+            mount = runtime.CONTAINER_POLICY_RUNTIME_DIR
+            return spec, spec.binds[mount][0] / target.relative_to(mount)
+
+        spec, fresh = launch()
+        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
+            creation = config.apply_box_policy(config.Config(), runtime.workspace_box_policy(spec))
+        binds = spec.binds | {alias: (external, True), hidden: (None, False),
+                              default / "memory": (self.home / "memory", True)}
+        _, joined = launch(replace(spec, creation_config=creation, admitted_id="running", binds=binds))
+
+        def check(snapshot, homes, neighbors):
+            text = snapshot.read_text()
+            for path in (external, unrelated, self.home, self.private):
+                self.assertNotIn(str(path), text)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True):
+                session = config.effective_config(include_project=False)
+                protected, *_ = role_tools.project_scope(project, {}, session, os.defpath, roots=(project,))
+            for home in homes:
+                for tool in ("inspect_path", "save_file"):
+                    with self.subTest(home=home, tool=tool), self.assertRaises(role_tools.ScopeRejection):
+                        role_tools.file_tool(project, [], tool, dict(path=home / turns, text="changed"), ["."], protected)
+                self.assertEqual((home / turns).read_text(), "тест")
+            for neighbor in neighbors:
+                self.assertNotIn(str(neighbor), text)
+                role_tools.file_tool(project, [], "inspect_path", dict(path=neighbor / turns), protected=protected)
+            role_tools.file_tool(project, [], "save_file", dict(path=public, text="ordinary"), ["."], protected)
+            self.assertIn("ordinary", role_tools.file_tool(project, [], "inspect_path", dict(path=public), protected=protected))
+            return session
+
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(paths, "funes_root", side_effect=AssertionError("host selection in box"))):
+            check(fresh, [local, hidden], [alias, default])
+            outer = check(joined, [local, alias, default], [hidden])
+            check(runtime.session_runtime(outer, container=False), [local, alias, default], [hidden])
+            child = runtime.session_runtime(outer, runtime_state=spec.runtime_state,
+                                            binds={project: (project, False), alias: (None, False)})
+            check(child, [local, default], [alias, hidden])
+
+    def test_unreadable_retained_homes_defer_only_scoped_access_in_a_box(self):
+        from agent_box import role_tools
+        project = self.launch_workspace()
+        funes.reconcile(False)
+        self.settings.agents.funes = False
+        (self.private / "standalone.json").write_text("invalid")
+        state = runtime.workspace_runtime_state(Workspace(project, project))
+        snapshot = runtime.session_runtime(self.settings, runtime_state=state, binds={project: (project, False)})
+        self.assertNotIn(str(self.private), snapshot.read_text())
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)})):
+            session = config.effective_config(include_project=False)
+            self.assertFalse(session.agents.funes)
+            with self.assertRaisesRegex(AgentBoxError, "Funes.*relaunch"):
+                role_tools.project_scope(project, {}, session, os.defpath, roots=(project,))
+
     def test_wrong_checksum_retains_the_previous_program_and_can_retry(self):
         program = self.add(self.root / "program")
         original = program.read_text()
@@ -277,6 +365,34 @@ else:
         self.assertIn("Refresh complete", (self.reader / "status").read_text())
         self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"],
                          ["two.jsonl", "rollout-missed.jsonl", "one.jsonl"])
+
+    def test_unlistable_workspace_state_keeps_host_imports_and_retries_only_the_missed_workspace(self):
+        """Listing workspace profiles can fail before the first transcript walk."""
+        if os.geteuid() == 0:
+            self.skipTest("root can list a directory regardless of its mode")
+        self.prepare()
+        self.add(paths.CODEX_HOME / "sessions/rollout-host.jsonl")
+        self.add(paths.CLAUDE_HOME / "projects/work/host.jsonl")
+        workspace = paths.agy_state_root(paths.STATE_ROOT, "a" * 16)
+        for root, session in ((paths.CONTAINER_AGY_ROOT, "host"), (workspace, "workspace")):
+            self.add(root / f"antigravity-cli/brain/{session}/.system_generated/logs/transcript_full.jsonl")
+        workspace.parent.chmod(0o100)
+        try:
+            funes.refresh()
+        finally:
+            workspace.parent.chmod(0o700)
+        status = (self.reader / "status").read_text()
+        self.assertIn("workspace", status)
+        self.assertIn("retries", status)
+        first = self.calls()
+        self.assertEqual([name for name, *_ in first], ["codex", "claude", "agy", "funes"])
+        self.assertEqual(first[2][1][:2], ["--session-id", "host"])
+        self.assertEqual(first[3][1][0], "index")
+        funes.refresh()
+        retry = self.calls()[len(first):]
+        self.assertEqual([name for name, *_ in retry], ["agy", "funes"])
+        self.assertEqual(retry[0][1][:2], ["--session-id", "workspace"])
+        self.assertIn("Refresh complete", (self.reader / "status").read_text())
 
     def test_linked_homes_and_transcript_directories_report_skips_and_import_healthy_neighbors(self):
         self.prepare()
@@ -1162,6 +1278,20 @@ else:
         self.assertTrue(received[2].startswith(args[2]))
         self.assertIn("agent-box funes recall", received[2])
         self.assertEqual(len(received), 3)
+
+    def test_returning_to_an_empty_default_claude_profile_gets_a_hint_until_the_skill_is_linked(self):
+        """The package can be current even when apply last ran for an alternate profile."""
+        self.add(runtime.AGENT_SKILLS_DIR / "ab-memory/SKILL.md")
+        with mock.patch.object(runtime, "CLAUDE_HOME", self.root / "alternate"):
+            runtime.claude_skill_links(self.settings)
+        with mock.patch.object(paths, "DEFAULT_CLAUDE_HOME", paths.CLAUDE_HOME):
+            profile = funes.profile_paths(self.root)
+            args = funes.claude_arguments([], profile)
+            self.assertEqual(args[0], "--append-system-prompt")
+            self.assertIn("agent-box funes recall", args[1])
+            self.assertFalse((paths.CLAUDE_HOME / "skills").exists())
+            runtime.claude_skill_links(self.settings)
+            self.assertEqual(funes.claude_arguments([], profile), [])
 
     def test_sessions_get_the_switch_and_no_host_memory_path_or_token(self):
         self.prepare()

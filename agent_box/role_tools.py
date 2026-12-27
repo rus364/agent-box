@@ -142,18 +142,19 @@ def private_profile_paths(original, config):
 def private_locations(original, config, root):
     """Use the same private names for live tools, deleted paths and review inputs."""
     from .external_launch import BASELINE_ENV
-    from .funes import standalone_homes
-    from .paths import funes_root, launcher_private_paths, private_path_overrides
+    from .errors import AgentBoxError
+    from .funes import standalone_paths
+    from .paths import launcher_private_paths, private_path_overrides
     from .runtime import inside_box
     paths = set(launcher_private_paths(original))
     if config is not None:
         paths.update(private_path_overrides(config, original))
     paths.update(private_profile_paths(original, config))
-    # Only the host knows which standalone stores still contain history.
+    # Boxes receive only the exclusions visible through their binds.
+    if getattr(getattr(config, "_project_base", config), "_funes_unverified", False):
+        raise AgentBoxError("Cannot verify private Funes homes. Check the host Funes state and relaunch this session.")
     if not inside_box():
-        for directory in {funes_root(), funes_root(config)}:
-            for home in standalone_homes(directory):
-                paths.update((home, home / "memory"))
+        paths.update(standalone_paths(config))
     if baseline := os.environ.get(BASELINE_ENV):
         paths.add(Path(baseline))
     # A deleted file can have no current target. Keep both spellings.

@@ -773,11 +773,11 @@ def cli_private_paths(environ, minimax=None, *, overrides_only=False):
         yield from mcode_private_files(home)
 
 
-def private_path_overrides(config, original):
+def private_path_overrides(config, original, *, inherited=True):
     """A later launch can override an account without declassifying its files."""
     from .aws_cloud import private_cache_paths
     base = getattr(config, "_project_base", config)
-    paths = set(map(Path, getattr(base, "_private_paths", ())))
+    paths = set(map(Path, getattr(base, "_private_paths", ()))) if inherited else set()
     # A directory exclusion alone misses the target of a selected file link.
     for layer in (base, config):
         paths.update(KUBECONFIG_DIR / name for name in layer.credentials.kubernetes.files)
@@ -790,11 +790,35 @@ def private_path_overrides(config, original):
     return paths
 
 
-def session_private_paths(config):
+def _mounted_private_paths(locations, binds):
+    """Translate in the source namespace. A closer mount can hide a retained store."""
+    if not locations:
+        return
+    locations = {Path(name) for path in locations for name in (os.path.abspath(path), os.path.realpath(path))}
+    for target, (source, _) in binds.items():
+        # These destinations are already private in every box.
+        if not source or target in (CONTAINER_FUNES, CONTAINER_FUNES_HOME / "memory"):
+            continue
+        for root in {source, Path(os.path.realpath(source))}:
+            for path in locations:
+                if root.is_relative_to(path):
+                    yield str(target)
+                elif path.is_relative_to(root):
+                    mapped = target / path.relative_to(root)
+                    if next(p for p in (mapped, *mapped.parents) if p in binds) == target:
+                        yield str(mapped)
+
+
+def session_private_paths(config, *, binds=None, standalone=()):
     # Keep the spelling and the target even if a profile link disappears.
     # Arbitrary environment settings must never enter the snapshot.
-    paths = private_path_overrides(config, os.environ)
-    return sorted({name for path in paths for name in (os.path.abspath(path), os.path.realpath(path))})
+    paths = private_path_overrides(config, os.environ, inherited=binds is None)
+    names = {name for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
+    if binds is not None:
+        base = getattr(config, "_project_base", config)
+        previous = set(map(Path, getattr(base, "_private_paths", ())))
+        names.update(_mounted_private_paths(previous.union(standalone), binds))
+    return sorted(names)
 
 
 # Registry and Helm logins, read where podman and Helm read them: their own

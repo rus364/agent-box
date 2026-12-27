@@ -145,6 +145,15 @@ def standalone_homes(root):
     return homes
 
 
+def standalone_paths(config):
+    """A scoped checkout can itself be a home, so exclude its index separately."""
+    # The default is omitted from the registry but can appear at a different bind destination.
+    homes = {paths.DEFAULT_FUNES_HOME}
+    for directory in {paths.funes_root(), paths.funes_root(config)}:
+        homes.update(standalone_homes(directory))
+    return {path for home in homes for path in (home, home / "memory")}
+
+
 def protect_uninstall(roots):
     """Check before even the credential cleanup, which runs without --purge too."""
     root = paths.funes_root()
@@ -292,12 +301,11 @@ def profile_paths(cwd, *layers):
 
 
 def claude_arguments(args, profiles):
-    """An alternate Claude home may never have received the shared skill link."""
+    """Config apply may have linked the skill in a different Claude home."""
     home = profiles["CLAUDE_CONFIG_DIR"]
     if os.environ.get("AGENT_BOX_MANAGED_ROLE") or {"--safe-mode", "--bare", "--disable-slash-commands"}.intersection(args):
         return args
-    if home == paths.CLAUDE_HOME and (home == paths.DEFAULT_CLAUDE_HOME
-                                      or os.path.isfile(home / "skills" / SKILL_NAME / "SKILL.md")):
+    if home == paths.CLAUDE_HOME and os.path.isfile(home / "skills" / SKILL_NAME / "SKILL.md"):
         return args
     hint = (f'In ordinary sessions only, use {SKILL_NAME} or `agent-box funes recall "project and topic"` '
             'for past decisions, preferences, fixes or where we left off. Verify results and keep secrets private. '
@@ -427,8 +435,16 @@ def _environment(reader, home):
             "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def _sources():
+def _agy_roots(skip):
     from .agy_settings import workspace_states
+    yield paths.CONTAINER_AGY_ROOT
+    try:
+        yield from workspace_states(paths.STATE_ROOT)
+    except (AgentBoxError, OSError):
+        skip("agy", "Check permissions on the Antigravity workspace state directory on the host.")
+
+
+def _sources(skip):
     # An explicit empty selector from launch skips an unmapped box profile.
     # Falling back to the host default here would index a different account.
     if os.environ.get("CODEX_HOME") != "":
@@ -436,7 +452,7 @@ def _sources():
             yield "codex", paths.CODEX_HOME, (folder,), "rollout-*.jsonl"
     if os.environ.get("CLAUDE_CONFIG_DIR") != "":
         yield "claude", paths.CLAUDE_HOME, (*_CLAUDE_HISTORY, "*"), "*.jsonl"
-    for root in (paths.CONTAINER_AGY_ROOT, *workspace_states(paths.STATE_ROOT)):
+    for root in _agy_roots(skip):
         if str(root) != os.environ.get("AGENT_BOX_FUNES_SKIP_AGY"):
             yield "agy", root, ("antigravity-cli", "brain", "*", ".system_generated", "logs"), "transcript_full.jsonl"
 
@@ -463,7 +479,7 @@ def _walk(root, onerror, mounted):
 
 
 def _transcripts(skip, mounted):
-    for agent, root, folders, filename in _sources():
+    for agent, root, folders, filename in _sources(skip):
         def onerror(exc):
             if exc.errno == errno.ESTALE:
                 skip(agent, _STALE_MOUNT)

@@ -1287,7 +1287,7 @@ def container_tracker_url(raw: str) -> str:
 
 
 def sync_tracker_runtime(config: Config, directory: Path | None = None, *, policy=False, container=True,
-                         freehand_connection="") -> None:
+                         freehand_connection="", binds=None) -> None:
     """Render only explicitly enabled capabilities; directory mounts see atomic updates."""
     guidance = getattr(config, "_workflow_guidance", None)
     launch = getattr(config, "_launch", {})
@@ -1303,7 +1303,15 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     browser_enabled = config.box.browser.active()
     network = config.box.network.to_dict()
     isolated_network = container and config.box.network.mode != "host"
-    private_paths = session_private_paths(config) if policy else []
+    standalone = ()
+    unverified = False
+    if policy and container and binds is not None and not inside_box():
+        try:
+            standalone = funes.standalone_paths(config)
+        except (AgentBoxError, OSError):
+            # Defer the error to scoped tools. Ordinary sessions can still run.
+            unverified = True
+    private_paths = session_private_paths(config, binds=binds, standalone=standalone) if policy else []
     # Nested agents need the grant names. The values stay in the session environment.
     env_forward = [*getattr(config, "_env_forward", ()), *config.box.env.forward]
     env_forward.extend(name for name, value in config.box.env.set.items() if value)
@@ -1393,6 +1401,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     if policy and not container and not inside_box():
         # Scoped roles still need to exclude retained stores after opt-out.
         rendered["funes_profile"] = paths.funes_profile(config)
+    if unverified or getattr(config, "_funes_unverified", False):
+        rendered["funes_unverified"] = True
     if config.agents.funes and not config.host.claude_skill_links:
         # A nested launch must also respect the owner's discovery opt-out.
         rendered["host"] = {"claude_skill_links": False}
@@ -1409,7 +1419,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
-def session_runtime(config, *, container=True, runtime_state=None, freehand_connection=""):
+def session_runtime(config, *, container=True, runtime_state=None, freehand_connection="", binds=None):
     """Snapshots survive detached sessions; later launches never replace their file."""
     import uuid
     if container:
@@ -1419,7 +1429,8 @@ def session_runtime(config, *, container=True, runtime_state=None, freehand_conn
     else:
         root = TRACKER_RUNTIME_DIR if config.tracker.enabled or config.workflow.enabled else POLICY_RUNTIME_DIR
     directory = root / "sessions" / uuid.uuid4().hex
-    sync_tracker_runtime(config, directory, policy=True, container=container, freehand_connection=freehand_connection)
+    sync_tracker_runtime(config, directory, policy=True, container=container, freehand_connection=freehand_connection,
+                         binds=binds)
     path = directory / "config.json"
     return path
 
@@ -5132,7 +5143,7 @@ def _runtime_main(
         extra_env.append(f"{off}=1")
     elif agent == "codex" and off not in config.box.env.set and (inherited_off := os.environ.get(off)):
         extra_env.append(f"{off}={inherited_off}")
-    snapshot = session_runtime(config, runtime_state=runtime_state, freehand_connection=freehand_connection)
+    snapshot = session_runtime(config, runtime_state=runtime_state, freehand_connection=freehand_connection, binds=binds)
     snapshot_root, snapshot_destination, _ = tracker_mounts(config, runtime_state)[0]
     snapshot_target = snapshot_destination / snapshot.relative_to(snapshot_root)
     workflow_env = [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]

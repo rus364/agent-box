@@ -40,10 +40,12 @@ hits are sparse. New indexes use the multilingual model. Existing local
 indexes keep their own model.
 
 Keep Claude skill links and MiniMax external skill discovery enabled for
-automatic discovery. With an alternate `CLAUDE_CONFIG_DIR`, agent-box can
-append a short search hint to the Claude session without installing links
-in that profile. If you also pass `--append-system-prompt-file`, combining
-the two [prompt options](https://code.claude.com/docs/en/cli-reference#system-prompt-flags)
+automatic discovery. If the Claude profile lacks the `ab-memory` skill,
+agent-box can append a short search hint for that session without changing
+the profile. This also works when you return to the default profile after
+applying settings with a different `CLAUDE_CONFIG_DIR`. If you also pass
+`--append-system-prompt-file`, combining the two
+[prompt options](https://code.claude.com/docs/en/cli-reference#system-prompt-flags)
 requires Claude Code 2.1.283 or newer. Resumed chats can keep their earlier
 prompt until compaction. If you prefer to leave discovery off, give the
 agent the commands directly. Freehand gets its own copy in its normal skills directory.
@@ -121,9 +123,11 @@ the Funes home and apply again.
 Clear the checkbox and save to stop new refreshes and remove the unchanged
 managed skill. If a refresh is still writing, wait for it to finish and
 retry the change or uninstall from a host terminal outside agent-box.
-Previously indexed turns can outlive their source transcripts. The host keeps
-the locations of previously selected stores private from scoped role tools
-after you switch stores or turn memory off.
+Previously indexed turns can outlive their source transcripts. Scoped role
+tools exclude previously selected stores on the host and in boxes even after
+you switch stores or turn memory off. A box receives only the exclusions
+that apply to its mounts. Ordinary processes can still access files through
+independent mounts.
 `agent-box uninstall --purge` removes private state, including the separate
 index. It preserves standalone Funes homes. If a standalone home is inside
 a directory marked for deletion, move it elsewhere before retrying purge.
