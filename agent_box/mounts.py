@@ -139,6 +139,15 @@ def shielded_read_only(target: Path | None, source: Path, protected_path: Path, 
     return False
 
 
+def check_funes_sources(writable, shared):
+    """Read-only destinations cannot protect the same files at a writable alias."""
+    for source in writable:
+        for path in shared:
+            if _is_within(path, source) or _is_within(source, path):
+                raise MountError(f"Writable mount {source} already shares part or all of the Funes mount {path}. "
+                                 "Choose a narrower workspace, remove the writable mount or move the Funes home.")
+
+
 def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=(),
                            notify_workspace_source=None):
     """Check both directions of a bind overlap, including resolved aliases."""
@@ -199,6 +208,9 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"could not verify mount source {source}: {exc}") from exc
         resolved_entries.append((target, original, resolved, read_only))
     read_only_binds = [(target, resolved) for target, _, resolved, read_only in resolved_entries if read_only]
+    if funes_targets:
+        check_funes_sources((source for _, _, source, ro in resolved_entries if not ro),
+                           [source for target, source in read_only_binds if target in funes_targets])
     for target, original, source, read_only in resolved_entries:
         # Only the launcher maps a directory to this distinct destination.
         # Explicit mounts, including the browser's, always use identical paths.

@@ -54,6 +54,8 @@ elif args[0] == "index":
     (Path(env["HF_HOME"]) / 'hub').mkdir(parents=True, exist_ok=True)
 elif args[0] in ("recall", "get", "sessions"):
     assert args[1:3] == ["--memory", "local"]
+    if args[0] == "recall" and args[3:5] == ["--candidates", "1"]:
+        (Path(env["HF_HOME"]) / 'hub').mkdir(parents=True, exist_ok=True)
 else:
     raise AssertionError()
 """)
@@ -175,17 +177,96 @@ else:
         self.assertFalse(funes.mounts())
         self.assertTrue(source.exists())
 
+    def test_a_failed_converter_cannot_import_partial_turns_with_a_healthy_neighbor(self):
+        self.prepare()
+        bad = self.add(paths.CLAUDE_HOME / "projects/work/bad.jsonl")
+        good = self.add(bad.with_name("good.jsonl"))
+        good.write_text("healthy")
+        imports = []
+        execute = subprocess.run
+
+        def convert(command, **kwargs):
+            if command[0] == str(self.private / "claude") and command[-2].name == bad.name:
+                command[-1].write_text("partial")
+                raise subprocess.CalledProcessError(1, command)
+            if command[1] == "index":
+                imports.extend(path.read_text() for path in command[-1].iterdir())
+            return execute(command, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=convert):
+            funes.refresh()
+        self.assertEqual(imports, ["healthy"])
+        self.assertIn("claude", (self.reader / "status").read_text())
+        funes.refresh()
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name == "claude"],
+                         [good.name, bad.name])
+
+    def test_unreadable_directories_report_partial_refresh_and_retry_only_missed_transcripts(self):
+        self.prepare()
+        self.add(paths.CLAUDE_HOME / "projects/blocked/one.jsonl")
+        self.add(paths.CLAUDE_HOME / "projects/open/two.jsonl")
+        self.add(paths.CODEX_HOME / "sessions/rollout-missed.jsonl")
+        original = os.open
+
+        def deny(path, *args, **kwargs):
+            if path == "blocked" or path == str(paths.CODEX_HOME):
+                raise PermissionError("transcript directory")
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=deny):
+            funes.refresh()
+        status = (self.reader / "status").read_text()
+        self.assertIn("claude, codex", status)
+        self.assertIn("file access", status)
+        self.assertIn("retries", status)
+        self.assertEqual([row[0] for row in self.calls()], ["claude", "funes"])
+        funes.refresh()
+        self.assertIn("Refresh complete", (self.reader / "status").read_text())
+        self.assertEqual([Path(args[-2]).name for name, args, _ in self.calls() if name != "funes"],
+                         ["two.jsonl", "rollout-missed.jsonl", "one.jsonl"])
+
+    def test_revoking_during_index_blocks_more_work_and_store_switch_until_the_writer_exits(self):
+        self.add(self.home / "memory/chunks.lance/saved")
+        self.prepare()
+        self.add(paths.CLAUDE_HOME / "projects/sample/c.jsonl")
+        replacement = self.root / "replacement"
+        execute = subprocess.run
+
+        def revoke(command, **kwargs):
+            if command[1] == "index":
+                with self.assertRaisesRegex(FunesRefreshError, "still running"):
+                    funes.reconcile(False)
+                self.assertFalse(funes.mounts())
+                with mock.patch.object(paths, "FUNES_HOME", replacement):
+                    with self.assertRaisesRegex(FunesRefreshError, "still running"):
+                        self.prepare()
+                self.assertFalse(replacement.exists())
+            return execute(command, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=revoke):
+            funes.refresh()
+        # Even a delayed helper with a still-enabled configuration cannot
+        # start another import or prime the old store after revocation.
+        funes.refresh()
+        self.assertEqual([row[0] for row in self.calls()], ["claude", "funes"])
+        self.assertFalse(list(self.private.glob("indexed-*")))
+        with mock.patch.object(paths, "FUNES_HOME", replacement):
+            self.prepare()
+        self.assertEqual(funes._home(self.reader), replacement)
+        self.assertFalse((self.reader / "status").exists())
+
     def test_existing_local_memory_keeps_its_model_and_plugins(self):
         self.add(self.home / "memory/chunks.lance/saved")
         plugin = self.add(self.home / "agents/claude.json")
         self.prepare()
         self.add(paths.CLAUDE_HOME / "projects/sample/c.jsonl")
         funes.refresh()
-        self.assertNotIn("--multilingual", self.calls()[-1][1])
+        index, = [args for name, args, _ in self.calls() if name == "funes" and args[0] == "index"]
+        self.assertNotIn("--multilingual", index)
         self.assertEqual(plugin.read_text(), "тест")
         self.add(self.home / "bound")
         self.assertFalse(funes.mounts())
-        with self.assertRaisesRegex(AgentBoxError, "config apply"):
+        with self.assertRaisesRegex(AgentBoxError, "config apply.*host terminal outside agent-box"):
             funes.main(["sessions"])
 
     def test_bound_and_legacy_homes_remain_untouched(self):
@@ -206,9 +287,41 @@ else:
         self.assertEqual(self.calls(), [])
         funes.refresh()
         self.assertEqual(self.calls()[0][1][:3], ["recall", "--memory", "local"])
-        (self.reader / "hf/hub").mkdir(parents=True)
+        self.assertIn("Refresh complete", (self.reader / "status").read_text())
         funes.refresh()
         self.assertEqual(len(self.calls()), 1)
+
+    def test_switch_to_existing_store_primes_its_model_even_if_all_imports_are_duplicates(self):
+        self.prepare()
+        self.add(paths.CLAUDE_HOME / "projects/work/a.jsonl")
+        funes.refresh()
+        self.add(self.reader / "hf/hub/other-model")
+        existing = self.root / "different"
+        self.add(existing / "memory/chunks.lance/existing")
+        with mock.patch.object(paths, "FUNES_HOME", existing):
+            self.prepare()
+        execute = subprocess.run
+
+        def offline(command, **kwargs):
+            if command[1] == "recall":
+                raise subprocess.CalledProcessError(1, command)
+            return execute(command, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=offline):
+            funes.refresh()
+        self.assertIn("retries", (self.reader / "status").read_text())
+        funes.refresh()
+        self.assertEqual([args[0] for name, args, env in self.calls()
+                          if name == "funes" and env["FUNES_HOME"] == str(existing)],
+                         ["index", "index", "recall"])
+        count = len(self.calls())
+        funes.refresh()
+        self.assertEqual(len(self.calls()), count)
+        # The first store still has its import receipt, but this cache
+        # might now hold only the other model.
+        self.prepare()
+        funes.refresh()
+        self.assertEqual([args[0] for _, args, _ in self.calls()[count:]], ["recall"])
 
     def test_a_rendered_host_environment_cannot_select_a_new_memory(self):
         self.prepare()
@@ -218,6 +331,19 @@ else:
             self.prepare()
         self.assertFalse(redirected.exists())
         self.assertEqual(funes._home(self.reader), self.home)
+
+    def test_switch_retires_the_old_selection_before_waiting_for_a_writer(self):
+        self.prepare()
+        other = self.root / "other"
+        with mock.patch.object(paths, "FUNES_HOME", other):
+            with (self.private / "refresh.lock").open("r") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(FunesRefreshError, "still running"):
+                    self.prepare()
+                self.assertFalse(funes.mounts())
+                self.assertFalse(other.exists())
+            self.prepare()
+        self.assertEqual(funes._home(self.reader), other)
 
     def test_only_the_read_only_index_and_reader_cross_into_the_box(self):
         self.prepare()
@@ -238,6 +364,66 @@ else:
         self.assertFalse(funes.launch(True, None, binds=selected))
         self.settings.agents.funes = False
         self.assertFalse(selected.keys() & runtime.workspace_binds(workspace, [], runtime.PACKAGE_ROOT, self.settings).keys())
+
+    def test_provider_homes_keep_their_own_memory_separate_from_the_shared_index(self):
+        for provider in ("CODEX_HOME", "CLAUDE_HOME", "FREEHAND_HOME", "CONTAINER_AGY_ROOT"):
+            writable = self.root / provider
+            personal = writable / "personal"
+            original = self.add(personal / "memory/chunks.lance/saved")
+            link = self.root / (provider + "-link")
+            link.symlink_to(writable)
+            with (self.subTest(provider=provider),
+                  mock.patch.multiple(paths, FUNES_HOME=personal, **{provider: link})):
+                self.assertIn("write access", " ".join(self.prepare()))
+                self.assertEqual(funes._home(self.reader), self.private / "local")
+                self.assertEqual(original.read_text(), "тест")
+
+    def test_writable_aliases_cannot_bypass_read_only_memory_but_unrelated_mounts_still_work(self):
+        self.prepare()
+        memory = self.home / "memory"
+        dataset = memory / "chunks.lance"
+        dataset.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(memory)
+        workspace = Workspace(self.root / "project", self.root / "project")
+        selected = funes.mounts()
+        boundaries = dict(protected_sources=(paths.HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
+        for source in (self.home, memory, dataset, alias):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(mounts.MountError, "Writable mount.*Funes"):
+                    mounts.check_mount_boundaries(selected | {"/alias": (str(source), False)}, **boundaries)
+                with self.assertRaisesRegex(AgentBoxError, "Writable mount.*Funes"):
+                    runtime.workspace_binds(workspace, [mounts.MountSpec(source, False)], runtime.PACKAGE_ROOT, self.settings)
+        with self.assertRaisesRegex(AgentBoxError, "Writable mount.*Funes"):
+            runtime.workspace_binds(Workspace(self.home, self.home), [], runtime.PACKAGE_ROOT, self.settings)
+        with (mock.patch.object(runtime, "CODEX_HOME", alias),
+              self.assertRaisesRegex(AgentBoxError, "Writable mount.*Funes")):
+            runtime.workspace_binds(workspace, [], runtime.PACKAGE_ROOT, self.settings)
+        mounts.check_mount_boundaries(selected | {"/alias": (str(alias), True)}, **boundaries)
+        mounts.check_mount_boundaries(selected | {"/other": (str(self.root / "local-backup"), False)}, **boundaries)
+        self.settings.agents.funes = False
+        independent = runtime.workspace_binds(workspace, [mounts.MountSpec(self.home, False)],
+                                              runtime.PACKAGE_ROOT, self.settings)
+        self.assertEqual(independent[self.home], (self.home, False))
+        self.assertFalse(selected.keys() & independent.keys())
+
+    def test_nested_boxes_direct_reads_to_the_outer_workspace_but_host_mode_keeps_its_mounts(self):
+        self.prepare()
+        self.add(self.home / "memory/chunks.lance/saved")
+        workspace = Workspace(self.root / "project", self.root / "project")
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.multiple(paths, CONTAINER_FUNES=self.reader, CONTAINER_FUNES_HOME=self.home)):
+            self.assertEqual(funes.launch(True, "codex"), [])
+            runtime.sync_tracker_runtime(self.settings, self.root / "host", policy=True, container=False)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(self.root / "host/config.json")}):
+                self.assertEqual(funes.main(["sessions"]), 0)
+            binds = runtime.workspace_binds(workspace, [], runtime.PACKAGE_ROOT, self.settings)
+            self.assertNotIn(paths.CONTAINER_FUNES, binds)
+            self.assertIn("outer workspace", " ".join(funes.launch(True, "claude", binds=binds)))
+            runtime.sync_tracker_runtime(self.settings, self.root / "nested", policy=True, container=True)
+            with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(self.root / "nested/config.json")}),
+                  self.assertRaisesRegex(AgentBoxError, "Nested boxes.*outer workspace")):
+                funes.main(["status"])
 
     def test_host_and_box_read_commands_never_accept_remote_or_write_options(self):
         self.prepare()

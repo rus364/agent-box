@@ -1097,17 +1097,20 @@ def config_apply() -> None:
     """
     from . import runtime, upgrades
     session = session_snapshot_only()
-    if session and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
-        die("config apply requires a rendered session configuration inside a workspace box; run agent-box config apply on the host")
+    rendered = bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+    if session and not rendered:
+        die("config apply requires a rendered session configuration inside a workspace box. "
+            "Run agent-box config apply from a host terminal outside agent-box")
     config = effective_config() if session else load_config()
     if session:
         print(f"agent-box: applying the rendered session configuration "
               f"{effective_config_source()['path']}: skills and profiles. "
               "Host-only integrations are untouched")
-    elif os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
-        print("agent-box: apply Antigravity settings from a host terminal outside the rendered session")
+    if rendered:
+        print("agent-box: skipping Antigravity settings and Funes setup in this session. "
+              "Run agent-box config apply from a host terminal outside agent-box")
     report = runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)
-    for line in report or ["configuration applied"]:
+    for line in report or ([] if rendered else ["configuration applied"]):
         print(f"agent-box: {line}")
     from .external_config import model_warnings
     for problem in (runtime.tracker_warnings(config) + runtime.audio_warnings(config)

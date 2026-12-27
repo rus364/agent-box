@@ -12,6 +12,7 @@ file, which is where the Telegram and Vikunja tokens live.
 """
 import contextlib
 import errno
+import fcntl
 import io
 import json
 import os
@@ -53,6 +54,9 @@ class UninstallTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_LOCK_ROOT", self.root / "host-locks"))
         runtime.herdr.paths.HOST_LOCK_ROOT.mkdir(mode=0o700)
         self.config_root = self.root / "config"
+        self.enterContext(mock.patch.multiple(paths, CONFIG_ROOT=self.config_root,
+                                              DEFAULT_FUNES_HOME=self.root / "home/.funes",
+                                              FUNES_HOME=self.root / "home/.funes"))
         self.credentials = self.state / "runtime/tracker"
         self.notify_credentials = self.state / "runtime/notify.json"
         self.shared.mkdir(parents=True)
@@ -1668,6 +1672,83 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 self._uninstall("--purge", "--yes")
             self.assertEqual(self._uninstall("--purge", "--yes"), 0)
         self.assertEqual(auth.read_text(), "saved sign-in")
+
+    def test_conflicting_standalone_funes_homes_survive_opt_out_and_later_purge_from_another_shell(self):
+        """The active path alone loses the standalone location as soon as a fallback is selected."""
+        self._installed_state()
+        fallback = paths.funes_root() / "local"
+        for directory in (self.state, self.config_root, paths.host_private_state(), paths.launch_state()):
+            home = directory / "personal"
+            home.mkdir(parents=True)
+            plugin = home / "plugin.json"
+            plugin.write_text("personal")
+            with (self.subTest(directory=directory), mock.patch.object(paths, "FUNES_HOME", home),
+                  mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/jq"),
+                  mock.patch.object(runtime.funes, "_install")):
+                report = runtime.funes.reconcile(True)
+                self.assertIn("separate local memory", " ".join(report))
+                self.assertTrue((fallback / "memory").is_dir())
+                self.assertFalse((home / "memory").exists())
+            runtime.funes.reconcile(False)
+            with self.assertRaisesRegex(AgentBoxError, "standalone Funes home"):
+                self._uninstall("--purge", "--yes")
+            self.assertEqual(plugin.read_text(), "personal")
+            self.assertTrue(self.credentials.exists())
+            home.rename(self.root / ("saved-" + directory.parent.name + "-" + directory.name))
+        (fallback / "memory/chunks.lance").mkdir()
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertFalse(fallback.exists())
+
+    def test_uninstall_checks_active_funes_home_before_removing_rendered_credentials(self):
+        self._installed_state()
+        home = self.credentials / "personal"
+        home.mkdir()
+        plugin = home / "plugin.json"
+        plugin.write_text("personal")
+        marker = paths.funes_root() / "read/active"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(str(home))
+        with self.assertRaisesRegex(AgentBoxError, "standalone Funes home"):
+            self._uninstall()
+        self.assertTrue(marker.is_file())
+        runtime.funes.reconcile(False)
+        self.assertFalse(marker.exists())
+        with self.assertRaisesRegex(AgentBoxError, "standalone Funes home"):
+            self._uninstall("--purge", "--yes")
+        self.assertEqual(plugin.read_text(), "personal")
+
+    def test_purge_recognizes_a_standalone_funes_index_predating_this_state_profile(self):
+        self._installed_state()
+        data = self.state / "personal/memory/chunks.lance/saved"
+        data.parent.mkdir(parents=True)
+        data.write_text("prior turns")
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertIn("standalone Funes index", report.getvalue())
+        self.assertEqual(data.read_text(), "prior turns")
+        neighbor = self.root / "state-backup"
+        data.parents[2].rename(neighbor)
+        with mock.patch.object(paths, "FUNES_HOME", neighbor):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertEqual((neighbor / "memory/chunks.lance/saved").read_text(), "prior turns")
+
+    def test_purge_waits_for_an_in_flight_funes_refresh_even_after_the_marker_is_gone(self):
+        self._installed_state()
+        root = paths.funes_root()
+        active = root / "read/active"
+        active.parent.mkdir(parents=True)
+        active.write_text(str(root / "local"))
+        with (root / "refresh.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as report:
+                    self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+                self.assertIn("still running", report.getvalue())
+                self.assertFalse(active.exists())
+                self.assertTrue((root / "refresh.lock").is_file())
+                self.assertTrue(self.config_root.exists())
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertFalse(root.exists())
 
     def test_purge_cannot_remove_the_directory_that_coordinates_other_profiles(self):
         """Replacing a locked inode could admit new launches while purge is still running."""

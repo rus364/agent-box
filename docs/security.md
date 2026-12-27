@@ -44,6 +44,9 @@ projects. Freehand itself provides no sandbox.
   profiles can block launches.
 - Workspace, extra and browser mounts cannot overlap the Freehand home, even
   before it exists. Keep it outside the project and use a real directory.
+- When sharing Funes, keep writable mounts clear of the reader and index.
+  A writable alias would let the box modify the same files. Disabling Funes
+  leaves independently mounted directories accessible.
 - Workspace and browser mounts cannot include Herdr Core, private host recovery
   paths or the host coordination locks in `/dev/shm`, including before they
   exist. A bind of a parent directory includes future files beneath it. If the
@@ -51,7 +54,8 @@ projects. Freehand itself provides no sandbox.
   from the project folder or pass `--workspace PATH`. A `--host` launch may run
   from the home directory.
 - Purge refuses configuration or state roots that overlap the Freehand home or
-  agent-box's shared runtime and private state directories.
+  agent-box's shared runtime and private state directories. Move any standalone
+  Funes home out of directories scheduled for purge before retrying.
 
 Persistent MiniMax accounts need writable private storage under your home or an
 explicit custom account directory.

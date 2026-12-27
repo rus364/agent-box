@@ -35,6 +35,10 @@ Keep Claude skill links and MiniMax external skill discovery enabled for
 automatic discovery. If you prefer to leave those off, give the agent the
 commands directly. Freehand gets its own copy in its normal skills directory.
 
+A workspace box started inside another box gets no Funes mounts. Search in
+the outer workspace or on the host. Running `agent-box --host` inside the
+outer workspace uses that workspace's existing read-only mounts.
+
 ## What gets indexed
 
 Ordinary launches, including `ext NAME`, start a background refresh on the
@@ -46,18 +50,27 @@ thinking blocks are skipped. MiniMax Code and Freehand only search. Managed
 workflow roles don't start refreshes. Native helpers can share the ordinary
 session's history.
 
-An initial import can take time. Searches use the index built so far. A launch
-during another refresh leaves it running. Changes since the scan, including
-your current conversation, are picked up on a later launch. If a download or
-setup fails, check disk space, network access and `jq`, then run
-`agent-box config apply` on the host. Indexing failures retry on the next launch.
+An initial import can take time. When you select an existing index, the
+first refresh also checks its model in the local cache for use in boxes.
+Searches use the index built so far. A launch during another refresh leaves
+it running. Changes since the scan, including your current conversation,
+are picked up on a later launch. Check `agent-box funes status` for errors.
+If some files cannot be read or converted, the others can still be indexed.
+Fix file and directory permissions or install `jq`, then launch again.
+
+If setup fails, check disk space, network access and `jq`, then run
+`agent-box config apply` **from a host terminal outside agent-box**.
+That command skips Funes setup inside a session, including a `--host` session.
 
 ## Storage and turning it off
 
 Host setup selects the local `~/.funes` or the absolute `FUNES_HOME` in the
-host environment. A bound, redirected or unsupported store is left alone and
-gets a separate local index. Check `agent-box funes status` on the host for
-the chosen path. Apply again if you change the host path or bind the store.
+host environment. A bound, redirected or unsupported store is left alone.
+agent-box also uses a separate local index for homes inside agent-box
+configuration, state or agent profiles. An independent writable mount of a
+profile can still expose its contents, even with shared memory off.
+Check `agent-box funes status` on the host for the chosen path. Apply again
+if you change the host path or bind the store.
 agent-box never binds or pushes a memory. Your own Funes integrations stay
 in place and can independently publish a store if you later bind it.
 
@@ -66,12 +79,17 @@ live under `~/.local/state/agent-box-private/<profile>/funes`, keyed by the
 agent-box state directory. Boxes get read-only mounts of the reader with its
 cache and the selected `memory/` directory. The integration shares no Hub
 credentials, standalone plugin registry or raw Antigravity directories.
+If a workspace or writable mount also covers all or part of the shared
+index, narrow the workspace or mount, use `:ro` for an extra mount or move
+the Funes home and apply again.
 
-Clear the checkbox and save to stop automatic refreshes and remove the
-unchanged managed skill. This keeps existing data. Previously indexed turns
-can outlive their source transcripts. `agent-box uninstall --purge` removes
-agent-box private state, including the separate index. The standalone
-Funes home stays in place.
+Clear the checkbox and save to stop new refreshes and remove the unchanged
+managed skill. If a refresh is still writing, wait for it to finish and
+retry the change or uninstall from a host terminal outside agent-box.
+Previously indexed turns can outlive their source transcripts.
+`agent-box uninstall --purge` removes private state, including the separate
+index. It preserves standalone Funes homes. If a standalone home is inside
+a directory marked for deletion, move it elsewhere before retrying purge.
 
 After changing access, save your work and run `agent-box stop` in each
 affected workspace, then relaunch. Running boxes retain their original

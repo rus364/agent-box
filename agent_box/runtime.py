@@ -54,7 +54,7 @@ from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import CREDENTIAL_SELECTIONS, CREDENTIAL_SNAPSHOTS, LaunchOptions, ineffective
 from .mounts import (
-    MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
+    MountError, MountSpec, RecoveryOverlap, check_funes_sources, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
 )
 from .usage_config import checked_layout
@@ -1388,6 +1388,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["agy_state"] = agy_state
     if freehand_state is not None:
         rendered["freehand_state"] = freehand_state
+    if config.agents.funes and (container and inside_box() or getattr(config, "_funes_nested", False)):
+        # A nested --host still reads the mounts of the box it runs in.
+        rendered["funes_nested"] = True
     if personal := getattr(config, "_personal", None):
         from .personal_config import snapshot as personal_snapshot
         rendered["personal"] = personal_snapshot(personal, container=container)
@@ -1980,8 +1983,13 @@ def workspace_binds(
         if paths.FREEHAND_HOME in binds:
             raise AgentBoxError("A managed mount conflicts with the Freehand home")
         binds[paths.FREEHAND_HOME] = (paths.FREEHAND_HOME, False)
-    if config.agents.funes and not inside_box():
-        for target, bind in funes.mounts().items():
+    if config.agents.funes and not inside_box() and (shared := funes.mounts()):
+        try:
+            check_funes_sources((src.resolve() for src, ro in binds.values() if not ro),
+                                [src.resolve() for src, _ in shared.values()])
+        except (MountError, OSError, RuntimeError) as exc:
+            raise AgentBoxError(f"Cannot share read-only Funes memory. {exc}") from exc
+        for target, bind in shared.items():
             if any(dst.is_relative_to(target) or target.is_relative_to(dst) for dst in binds):
                 raise AgentBoxError(f"A mount overlaps shared Funes memory at {target}")
             binds[target] = bind
@@ -6461,6 +6469,10 @@ def _uninstall_tree(root, *, remove, credentials=False, directory=None):
         start = len(errors)
         with os.scandir(folder) as entries:
             names = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
+        # A standalone index can predate this profile or a change of FUNES_HOME.
+        if (directory.name in {"memory", "store"} and names.get("chunks.lance")
+                and directory != paths.funes_root() / "local/memory"):
+            raise AgentBoxError(f"Move the standalone Funes index at {directory} outside agent-box state before removal")
         # Both credential stores preserve arbitrary host filenames, even a
         # pair named "agents" and ".agent-box-mcode.lock". Still descend
         # into directories and check for actual roles and recovery copies.
@@ -6534,6 +6546,10 @@ def _report_uninstall(done, cleanup_errors, profile_errors):
 def _uninstall(purge: bool, assume_yes: bool, done: list[str],
                cleanup_errors: list[str], profile_errors: list[str]) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
+    private = paths.host_private_state()
+    transient = paths.launch_state()
+    purge_roots = (transient, private, STATE_ROOT, CONFIG_ROOT)
+    funes.protect_uninstall(rendered_credential_roots() + (purge_roots if purge else ()))
     herdr.require_no_foreign_recovery()
     admissions = host_k3s.uninstall_admissions()
     # Check all private roots before revoking recovery, including the last one.
@@ -6573,6 +6589,10 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str],
             done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     from . import upgrades
+    try:
+        done.extend(funes.reconcile(False))
+    except funes.FunesRefreshError as exc:
+        profile_errors.append(str(exc))
     herdr.retire_records()
     cleanup_errors.extend(retire_abandoned_host_environments())
     upgrades.forget()
@@ -6620,10 +6640,6 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str],
         profile_errors.append(str(exc))
 
     disabled = Config()
-    try:
-        done.extend(funes.reconcile(False))
-    except funes.FunesRefreshError as exc:
-        profile_errors.append(str(exc))
     if include_freehand:
         _freehand_integrations(None, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False
@@ -6650,10 +6666,6 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str],
         print("Keeping agent-box configuration and state until profile cleanup succeeds.")
         purge = False
     if purge:
-        from .paths import host_private_state, launch_state
-        private = host_private_state()
-        transient = launch_state()
-        purge_roots = (transient, private, STATE_ROOT, CONFIG_ROOT)
         if clusters or podman_data:
             local, other = [], []
             for label, workspaces, name_for in (("k3s cluster data", clusters, k3s.name),

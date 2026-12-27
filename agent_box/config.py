@@ -2002,6 +2002,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                     raise ValueError
                 base._private_paths = tuple(exclusions)
                 base._session_container = bool(rendered.get("container", False))
+                base._funes_nested = rendered.get("funes_nested") is True
                 if isinstance(rendered.get("workflow_guidance"), dict):
                     base._workflow_guidance = rendered["workflow_guidance"]
                 if "network" in rendered.get("box", {}):

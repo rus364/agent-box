@@ -2217,6 +2217,24 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("renewed", (runtime.TRACKER_RUNTIME_DIR / "config.json").read_text())
         self.assertEqual(output.getvalue(), "agent-box: configuration applied\n")
 
+    def test_rendered_host_apply_names_skipped_funes_setup_even_when_no_other_changes_are_reported(self):
+        """An agent session cannot retry provisioning or infer a trusted FUNES_HOME."""
+        saved = Config()
+        saved.agents.funes = True
+        config_module.save_config(saved)
+        snapshot = runtime.session_runtime(saved, container=False)
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              mock.patch.object(runtime.funes, "reconcile") as setup,
+              mock.patch.object(runtime, "MANAGED_SKILLS_SOURCE", runtime.PACKAGE_ROOT / "skills"),
+              contextlib.redirect_stdout(io.StringIO())):
+            cli.config_apply()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                cli.config_apply()
+        setup.assert_not_called()
+        self.assertIn("Antigravity settings and Funes setup", output.getvalue())
+        self.assertIn("agent-box config apply from a host terminal outside agent-box", output.getvalue())
+        self.assertNotIn("configuration applied", output.getvalue())
+
     def test_saved_defaults_make_setup_available_without_workflow(self):
         """A regular session can discover setup after the first save, even on a tracker-free host."""
         with (mock.patch.object(upgrades, "in_session", return_value=False),
@@ -2284,6 +2302,7 @@ class ApplyConfigTests(unittest.TestCase):
         })
         self.assertIn(f"applying the rendered session configuration {snapshot}", output.getvalue())
         self.assertIn("Host-only integrations are untouched", output.getvalue())
+        self.assertIn("Funes setup", output.getvalue())
 
     def test_session_apply_renders_shared_profiles_from_the_saved_layer_not_a_project_overlay(self):
         """Profiles live in the host-backed agent homes and are matched against saved lists at launch.
