@@ -84,6 +84,46 @@ else:
                                                              roots=(project,), history=True)
         return protected, git
 
+    def check_box_exclusions(self, project, snapshot, head, entries):
+        from agent_box import role_tools
+
+        protected, git = self.box_scope(project, snapshot)
+        for name in entries:
+            for tool in ("inspect_path", "save_file"):
+                with self.subTest(name=name, source=tool), self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(project, [], tool, dict(path=name, text="changed"), ["."], protected)
+            with self.subTest(name=name, source="Git"), self.assertRaises(role_tools.ScopeRejection):
+                role_tools.history(project, {"entry": name}, git, review_head=head, protected=protected)
+        role_tools.file_tool(project, [], "save_file", dict(path="work.md", text="updated"), ["."], protected)
+        self.assertIn("updated", role_tools.file_tool(project, [], "inspect_path", dict(path="work.md"), protected=protected))
+        self.assertIn("public work", role_tools.history(project, {"entry": "work.md"}, git,
+                                                       review_head=head, protected=protected))
+
+    def box_sessions(self, *, mounts=(), overlays=None):
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
+        self.enterContext(mock.patch.object(personal_config, "current", return_value=({}, [])))
+        self.enterContext(mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture"))
+
+        def launch(existing=None):
+            with (mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
+                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as start,
+                  self.assertRaises(SystemExit) as result):
+                options = runtime.LaunchOptions(tmux=False, mounts=[] if existing else list(mounts))
+                runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, options)
+            self.assertEqual(result.exception.code, 0)
+            spec, _, _, flags, _ = start.call_args.args
+            target = Path(next(s.split("=", 1)[1] for s in flags if s.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+            mount = runtime.CONTAINER_POLICY_RUNTIME_DIR
+            return spec, spec.binds[mount][0] / target.relative_to(mount)
+
+        spec, fresh = launch()
+        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
+            creation = config.apply_box_policy(config.Config(), runtime.workspace_box_policy(spec))
+        binds = spec.binds | (overlays or {})
+        _, joined = launch(replace(spec, creation_config=creation, admitted_id="running", binds=binds))
+        return spec, fresh, joined
+
     def test_disabled_default_and_project_settings_cannot_expose_transcripts(self):
         self.assertFalse(config.Config().agents.funes)
         self.assertFalse(config.Config.from_dict({"agents": {"funes": "true"}}).agents.funes)
@@ -173,28 +213,8 @@ else:
         default = project / "other-index"
         self.add(alias / turns)
         self.add(default / turns)
-        self.enterContext(mock.patch.object(runtime, "load_config", return_value=self.settings))
-        self.enterContext(mock.patch.object(project_config, "load", return_value={}))
-        self.enterContext(mock.patch.object(personal_config, "current", return_value=({}, [])))
-        self.enterContext(mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture"))
-
-        def launch(existing=None):
-            with (mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
-                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as start,
-                  self.assertRaises(SystemExit) as result):
-                runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
-            self.assertEqual(result.exception.code, 0)
-            spec, _, _, flags, _ = start.call_args.args
-            target = Path(next(s.split("=", 1)[1] for s in flags if s.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
-            mount = runtime.CONTAINER_POLICY_RUNTIME_DIR
-            return spec, spec.binds[mount][0] / target.relative_to(mount)
-
-        spec, fresh = launch()
-        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
-            creation = config.apply_box_policy(config.Config(), runtime.workspace_box_policy(spec))
-        binds = spec.binds | {alias: (external, True), hidden: (None, False),
-                              default / "memory": (self.home / "memory", True)}
-        _, joined = launch(replace(spec, creation_config=creation, admitted_id="running", binds=binds))
+        spec, fresh, joined = self.box_sessions(overlays={
+            alias: (external, True), hidden: (None, False), default / "memory": (self.home / "memory", True)})
 
         def check(snapshot, homes, neighbors):
             text = snapshot.read_text()
@@ -291,10 +311,11 @@ else:
 
     def test_box_scopes_protect_the_only_retained_home_after_its_checkout_moves(self):
         """The missing sibling's registration still identifies private files in the mounted checkout."""
-        from agent_box import git_workflow as gw, role_tools
+        from agent_box import git_workflow as gw
         from workflow_fixtures import repository
 
-        main = repository(self.root, remote=False)
+        main = repository(self.root / "code", remote=False)
+        self.launch_workspace(main)
         entry = "history/memory/chunks.lance/entry"
         self.add(main / entry)
         (main / "work.md").write_text("public work")
@@ -310,24 +331,29 @@ else:
         funes.reconcile(False)
         sibling.rename(self.root / "moved")
 
-        for project, sources in ((main, (main,)), (linked, (linked.parent, main / ".git"))):
-            with self.subTest(project=project):
-                # A shell may enter the linked checkout later from the wider workspace.
-                binds = {path: (path, False) for path in sources}
+        spec, fresh, joined = self.box_sessions(mounts=[str(main.parent)])
+        self.assertIn(main.parent, spec.binds)
+        self.assertNotIn(main, spec.binds)
+        for snapshot in (fresh, joined):
+            with self.subTest(snapshot=snapshot):
+                self.assertNotIn(str(sibling), snapshot.read_text())
+                self.check_box_exclusions(main, snapshot, head, [entry])
+
+        subdir = main / "src"
+        subdir.mkdir()
+        # A shell may enter the linked checkout later from the wider workspace.
+        for project, workspace in ((main, Workspace(main, main)), (main, Workspace(main.parent, subdir)),
+                                   (linked, Workspace(linked.parent, linked.parent))):
+            with self.subTest(workspace=workspace):
+                binds = {workspace.host_root: (workspace.host_root, False)}
+                if project == linked:
+                    binds[main / ".git"] = (main / ".git", False)
                 directory = self.root / "session"
                 with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("launch-time Git probe")):
-                    runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds)
+                    runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds=binds, workspace=workspace)
                 snapshot = directory / "config.json"
                 self.assertNotIn(str(sibling), snapshot.read_text())
-                protected, git = self.box_scope(project, snapshot)
-                with self.assertRaises(role_tools.ScopeRejection):
-                    role_tools.file_tool(project, [], "inspect_path", {"path": entry}, protected=protected)
-                with self.assertRaises(role_tools.ScopeRejection):
-                    role_tools.history(project, {"entry": entry}, git, review_head=head, protected=protected)
-                self.assertIn("public work", role_tools.file_tool(project, [], "inspect_path", {"path": "work.md"},
-                                                                 protected=protected))
-                self.assertIn("public work", role_tools.history(project, {"entry": "work.md"}, git,
-                                                               review_head=head, protected=protected))
+                self.check_box_exclusions(project, snapshot, head, [entry])
 
     def test_box_snapshot_works_when_only_the_coordinators_path_has_git(self):
         """A linked checkout with a private sibling needs Git only when the role opens it."""
@@ -746,6 +772,38 @@ else:
         role_tools.file_tool(project, [], "inspect_path", {"path": "work.md"}, protected=protected)
         self.assertFalse(self.calls())
 
+    def test_checkout_used_as_a_funes_home_keeps_only_its_sensitive_entries_private(self):
+        """The checkout itself cannot be excluded from the review or a worker's write grant."""
+        from agent_box import git_workflow as gw, workflow
+        from workflow_fixtures import repository
+
+        source = repository(self.root, remote=False)
+        entries = ("bound", "memory/chunks.lance/entry", "store/old", "state.json", "index-coverage.json")
+        with mock.patch.object(paths, "FUNES_HOME", source):
+            self.prepare()
+            for name in entries:
+                self.add(source / name).write_text("private " + name)
+            (source / "work.md").write_text("public work")
+            gw.git(source, "add", ".")
+            gw.git(source, "commit", "-m", "fixture")
+            head = gw.head_sha(source)
+            self.prepare()
+            self.assertEqual(funes._home(self.reader), self.private / "local")
+            private = workflow.private_inputs(source, self.settings)
+
+        self.settings.agents.funes = False
+        funes.reconcile(False)
+        project = self.root / "mounted"
+        shutil.copytree(source, project)
+        directory = self.root / "session"
+        runtime.sync_tracker_runtime(self.settings, directory, policy=True, binds={project: (source, False)})
+        snapshot = directory / "config.json"
+        self.assertNotIn(str(source), snapshot.read_text())
+        for name in entries:
+            self.assertTrue(workflow.private_input(source / name, private), name)
+        self.assertFalse(workflow.private_input(source / "work.md", private))
+        self.check_box_exclusions(project, snapshot, head, entries)
+
     def test_existing_store_without_transcripts_primes_the_model_for_offline_boxes(self):
         self.add(self.home / "memory/chunks.lance/existing")
         self.prepare()
@@ -1004,9 +1062,10 @@ else:
             funes.launch(False, "mcode")
             self.assertEqual(start.call_count, 1)
 
-    def launch_workspace(self):
-        project = self.root / "project"
-        project.mkdir()
+    def launch_workspace(self, project=None):
+        if project is None:
+            project = self.root / "project"
+            project.mkdir()
         workspace = Workspace(project, project)
         self.prepare()
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))

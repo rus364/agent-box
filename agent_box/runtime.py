@@ -1287,7 +1287,7 @@ def container_tracker_url(raw: str) -> str:
 
 
 def sync_tracker_runtime(config: Config, directory: Path | None = None, *, policy=False, container=True,
-                         freehand_connection="", binds=None) -> None:
+                         freehand_connection="", binds=None, workspace=None) -> None:
     """Render only explicitly enabled capabilities; directory mounts see atomic updates."""
     guidance = getattr(config, "_workflow_guidance", None)
     launch = getattr(config, "_launch", {})
@@ -1311,7 +1311,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
             retained = set(map(Path, getattr(base, "_private_paths", ())))
             if not inside_box():
                 retained.update(funes.standalone_paths(config))
-            private_paths.update(paths.mounted_private_paths(retained, binds))
+            private_paths.update(paths.mounted_private_paths(retained, binds, workspace=workspace))
         except (OSError, RuntimeError, ValueError):
             # Defer the error to scoped tools. Ordinary sessions can still run.
             unverified = True
@@ -1422,7 +1422,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
-def session_runtime(config, *, container=True, runtime_state=None, freehand_connection="", binds=None):
+def session_runtime(config, *, container=True, runtime_state=None, freehand_connection="", binds=None, workspace=None):
     """Snapshots survive detached sessions; later launches never replace their file."""
     import uuid
     if container:
@@ -1433,7 +1433,7 @@ def session_runtime(config, *, container=True, runtime_state=None, freehand_conn
         root = TRACKER_RUNTIME_DIR if config.tracker.enabled or config.workflow.enabled else POLICY_RUNTIME_DIR
     directory = root / "sessions" / uuid.uuid4().hex
     sync_tracker_runtime(config, directory, policy=True, container=container, freehand_connection=freehand_connection,
-                         binds=binds)
+                         binds=binds, workspace=workspace)
     path = directory / "config.json"
     return path
 
@@ -5146,7 +5146,8 @@ def _runtime_main(
         extra_env.append(f"{off}=1")
     elif agent == "codex" and off not in config.box.env.set and (inherited_off := os.environ.get(off)):
         extra_env.append(f"{off}={inherited_off}")
-    snapshot = session_runtime(config, runtime_state=runtime_state, freehand_connection=freehand_connection, binds=binds)
+    snapshot = session_runtime(config, runtime_state=runtime_state, freehand_connection=freehand_connection,
+                               binds=binds, workspace=workspace)
     snapshot_root, snapshot_destination, _ = tracker_mounts(config, runtime_state)[0]
     snapshot_target = snapshot_destination / snapshot.relative_to(snapshot_root)
     workflow_env = [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
