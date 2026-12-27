@@ -40,7 +40,7 @@ _CONVERTERS = {
             "590bae2f7a699c03cb76a7006937f4eed427797eb2b2a63f0acc3c3a4a63e116"),
 }
 _RETRY = "Run agent-box config apply from a host terminal outside agent-box to retry."
-_RESTART = "Save your sessions, run agent-box stop and relaunch to change Funes access."
+_RESTART = "Save your sessions, run agent-box stop on the host and relaunch to change Funes access."
 NESTED_BOX = ("Nested boxes have no Funes mounts. Run agent-box funes status in the outer workspace "
               "or on the host. Use agent-box --host in the outer workspace to keep its mounts.")
 BOX_MEMORY_UNAVAILABLE = (f"This box lacks the current Funes memory. {_RESTART} "

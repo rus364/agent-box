@@ -196,7 +196,10 @@ def _funes_reads(config, spec, report):
     base = getattr(config, "_project_base", config)
     nested = getattr(base, "_funes_nested", False)
     if nested or getattr(base, "_funes_stale", False):
-        if spec is None and inside_box():
+        # The named API wrapper reads the snapshot the box launcher already warned about.
+        # Built-in --host uses a project overlay whose base describes the parent box.
+        already_reported = nested and base is config and getattr(base, "_session_container", False)
+        if spec is None and inside_box() and not already_reported:
             report.append(funes.NESTED_BOX if nested else funes.BOX_MEMORY_UNAVAILABLE)
         return ()
     reader, memory = paths.CONTAINER_FUNES, paths.CONTAINER_FUNES_HOME / "memory"
