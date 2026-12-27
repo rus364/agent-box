@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased
+
+- Fixed HTTP 400 errors that could occur before the first Codex subagent
+  launch in 0.6.7. Interactive workflow sessions now leave the reserved
+  `spawn_agent` schema to Codex. Reopen host sessions and run `agent-box stop`
+  before relaunching existing boxes.
+
 ## 0.6.7
 
 - **Keep a managed review running if the waiting command exits.** Use

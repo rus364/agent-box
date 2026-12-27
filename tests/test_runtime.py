@@ -615,6 +615,17 @@ class CodexRuntimeOverridesTests(IsolatedRuntimeTest):
             "exec", "hello",
         ])
 
+    def test_box_leaves_the_reserved_spawn_schema_to_codex_and_the_user(self):
+        """Changing the schema can invalidate a request before any child is spawned."""
+        config = Config()
+        config.workflow.enabled = True
+        key = "features.multi_agent_v2.expose_spawn_agent_service_tier"
+        command = runtime.codex_command([], config)
+        self.assertFalse(any(key in arg for arg in command))
+        for value in ("true", "false"):
+            args = ["-c", f"{key}={value}"]
+            self.assertEqual(runtime.codex_command(args, config), [*command, *args])
+
     def test_native_wait_override_is_only_for_interactive_workflow_sessions(self):
         """Batch commands and either disabled switch must retain ordinary Codex argv."""
         config = Config()
@@ -929,7 +940,6 @@ class HostModeTests(IsolatedRuntimeTest):
                 "/usr/bin/codex", "-c",
                 "agents.max_concurrent_threads_per_session=6", "-c",
                 "features.multi_agent_v2.max_concurrent_threads_per_session=7", "-c",
-                "features.multi_agent_v2.expose_spawn_agent_service_tier=true", "-c",
                 "features.multi_agent_v2.default_wait_timeout_ms=1680000",
             ])
 

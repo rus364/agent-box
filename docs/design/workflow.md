@@ -400,12 +400,12 @@ These are local fixtures; token savings need matched reviewer runs.
 - The menu, session pins and one-launch `--model` accept the same choices.
   Parse speed before effort so a final `:default` protects a literal suffix.
   `inherit` adds no override. Keep CLI and endpoint checks at launch.
-- Interactive Codex workflow launches expose
-  `features.multi_agent_v2.expose_spawn_agent_service_tier`. Pass `priority`
-  for Fast and `default` for standard in the fresh child's `spawn_options`.
-  The profile cannot override the root speed. A missing tool field can silently
-  inherit the root setting, so use `managed_retry` before spawning in that case.
-  Codex itself checks the selected model and tier.
+- Leave the reserved `collaboration.spawn_agent` schema to Codex on the host
+  and in boxes. Forcing an extra field can cause HTTP 400 before any spawn.
+  For explicit speed, pass `service_tier` from `spawn_options` (`priority` for
+  Fast, `default` for standard) when the tool offers it. Codex checks the
+  selected model and tier. If the field is missing, use `managed_retry` before
+  spawning because the profile cannot override the root speed.
 - Managed Codex sets `service_tier` and `features.fast_mode`. For named APIs,
   include priority only for the selected Fast model in the temporary catalog.
   Otherwise Codex filters the field out of the outgoing request. Keep all
@@ -429,7 +429,8 @@ These are local fixtures; token savings need matched reviewer runs.
   both directions and with the field omitted. On Codex 0.180.0 the Fast
   request carried `priority` and standard omitted the tier. On Claude Code
   2.1.358 a same-model child followed its parent's `speed` in both directions.
-  These checks cover requests only. Availability and billing depend on the provider.
+  A loopback endpoint cannot verify that a hosted model accepts the tool
+  schema. Availability and billing depend on the provider.
 
 See [Codex spawn options](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/features/src/feature_configs.rs),
 [child tier validation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/agent/child_config.rs),
